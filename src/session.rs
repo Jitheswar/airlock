@@ -81,6 +81,14 @@ pub fn git_rewind(root: &Path, store: &SessionStore, turn: u64) -> TResult<Strin
     Ok(tree)
 }
 
+/// Live notice emitted during a turn (used by the interactive UI to show
+/// what the model is doing, Claude-Code style).
+#[derive(Clone)]
+pub enum TurnNotice {
+    Exec { code: String, outcome: SandboxOutcome },
+}
+pub type TurnObserver = std::sync::Arc<dyn Fn(&TurnNotice) + Send + Sync>;
+
 pub fn render_ledger_value(out: &SandboxOutcome) -> Value {
     json!({
         "texts": out.texts,
@@ -141,6 +149,10 @@ impl Runner {
     }
 
     pub fn run_prompt(&self, prompt: &str) -> TResult<String> {
+        self.run_prompt_observed(prompt, None)
+    }
+
+    pub fn run_prompt_observed(&self, prompt: &str, observer: Option<TurnObserver>) -> TResult<String> {
         self.store.append("user", json!({"text": prompt}))?;
         let mut history = events_to_history(&self.store.read_all()?);
         let kv = self.store.kv();
@@ -174,6 +186,9 @@ impl Runner {
             // Snapshot before the (potentially mutating) exec turn.
             let _ = git_snapshot(&self.root, &self.store, turn);
             let outcome = Sandbox::new(self.broker.clone(), kv.clone(), self.limits.clone()).run(&code);
+            if let Some(obs) = &observer {
+                obs(&TurnNotice::Exec { code: code.clone(), outcome: outcome.clone() });
+            }
             let result = render_ledger_value(&outcome);
             let is_err = outcome.error.is_some();
             last_error = is_err;

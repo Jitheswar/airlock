@@ -1,7 +1,7 @@
 //! MCP integration, both directions:
 //! * Client: lazy-loaded external servers over stdio JSON-RPC and Streamable
 //!   HTTP (with SSE-framed responses parsed from the POST body stream).
-//! * Server: airlockd exposes exactly one tool — `exec(code)` — as a local
+//! * Server: airlock exposes exactly one tool — `exec(code)` — as a local
 //!   MCP server. This is the Subscription CLI Bridge core: claude/codex/
 //!   opencode are spawned with their built-in tools disabled and pointed at
 //!   this server, so the subscription model runs entirely through our sandbox.
@@ -271,7 +271,7 @@ where F: Fn() -> (Broker, DiskKv, SandboxLimits) {
                 "jsonrpc":"2.0","id":id,"result":{
                     "protocolVersion": PROTOCOL,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "airlockd", "version": env!("CARGO_PKG_VERSION")}}})),
+                    "serverInfo": {"name": "airlock", "version": env!("CARGO_PKG_VERSION")}}})),
             "notifications/initialized" | "notifications/cancelled" => None,
             "ping" => Some(json!({"jsonrpc":"2.0","id":id,"result":{}})),
             "tools/list" => Some(json!({

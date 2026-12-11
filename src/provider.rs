@@ -403,7 +403,7 @@ impl<'a> DeviceFlow<'a> {
 /// Build (program, args) for a subscription CLI pointed at our MCP server
 /// with built-in tools disabled. `mcp_config` is a JSON file written by
 /// `write_bridge_mcp_config`.
-pub fn bridge_command(cli: &str, mcp_config: &Path, prompt: &str, airlockd_bin: &str, root: &Path) -> TResult<(String, Vec<String>)> {
+pub fn bridge_command(cli: &str, mcp_config: &Path, prompt: &str, server_bin: &str, root: &Path) -> TResult<(String, Vec<String>)> {
     let cfg = mcp_config.to_string_lossy().into_owned();
     match cli {
         "claude" => Ok(("claude".into(), vec![
@@ -414,8 +414,8 @@ pub fn bridge_command(cli: &str, mcp_config: &Path, prompt: &str, airlockd_bin: 
         ])),
         "codex" => Ok(("codex".into(), vec![
             "exec".into(), prompt.into(),
-            "-c".into(), format!("mcp_servers.airlock.command=\"{airlockd_bin}\""),
-            "-c".into(), "mcp_servers.airlock.args=[\"mcp-serve\"]".into(),
+            "-c".into(), format!("mcp_servers.airlock.command=\"{server_bin}\""),
+            "-c".into(), "mcp_servers.airlock.args=[\"__mcp-serve\"]".into(),
             "-c".into(), format!("mcp_servers.airlock.env.AIRLOCK_ROOT=\"{}\"", root.display()),
             "--sandbox".into(), "read-only".into(),
         ])),
@@ -427,11 +427,11 @@ pub fn bridge_command(cli: &str, mcp_config: &Path, prompt: &str, airlockd_bin: 
     }
 }
 
-pub fn write_bridge_mcp_config(dir: &Path, airlockd_bin: &str, root: &Path) -> TResult<PathBuf> {
+pub fn write_bridge_mcp_config(dir: &Path, server_bin: &str, root: &Path) -> TResult<PathBuf> {
     std::fs::create_dir_all(dir).map_err(|e| ToolError::new("io", e.to_string()))?;
     let cfg = json!({"mcpServers": {"airlock": {
-        "command": airlockd_bin,
-        "args": ["mcp-serve", "--root", root.to_string_lossy()],
+        "command": server_bin,
+        "args": ["__mcp-serve", "--root", root.to_string_lossy()],
     }}});
     let p = dir.join("bridge-mcp.json");
     std::fs::write(&p, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| ToolError::new("io", e.to_string()))?;

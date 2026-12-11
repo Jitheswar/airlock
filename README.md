@@ -1,198 +1,158 @@
 # 🔒 airlock
 
-**One tool. Total control. A much smaller token bill.**
+**An AI coding agent that lives in your terminal — like Claude Code, Codex, or Pi, in one small binary.**
 
-Most AI coding agents hand the model dozens of tools — read, write, edit,
-shell, search, git, browser… — each with a long schema the model has to carry
-in every single prompt. It works, but it's expensive, noisy, and it puts a
-lot of power in places it doesn't belong.
+You run it inside your project, ask for what you want, and watch it read
+files, make edits, and run commands — with you approving anything risky,
+and a one-command undo if it goes sideways.
 
-**airlock flips that.** The model gets exactly **one** tool:
-
-```
-exec(code)   →   JavaScript, running in a locked-down sandbox
-```
-
-From inside that sandbox, the model calls real capabilities (`tools.fs.read`,
-`tools.git.diff`, `tools.sh.run`, MCP servers…) through a host-side broker
-that validates everything, blocks secrets, and asks you before anything
-risky. Small prompt, small bill, same capability — and the dangerous stuff
-never touches the model directly.
+Under the hood there's a twist: instead of giving the model dozens of
+tools, airlock gives it exactly **one** — `exec(code)`, JavaScript in a
+locked-down sandbox. Everything the model does crosses a host-side
+broker that validates requests, blocks secrets, and asks you first when
+something looks dangerous. Small prompt, small bill, same power.
 
 ---
 
-## 👋 Quick start
+## 🚀 Install (60 seconds)
 
-You need Rust. That's basically it.
-
-```sh
-# build
-cargo build --release
-
-# try the sandbox — no API key needed
-./target/release/airlock --root . exec 'const f = await tools.fs.read({path: "README.md"}); text(f.content.slice(0, 200));'
-
-# add your key once (stored in your OS keychain)
-./target/release/airlock login anthropic
-
-# chat with it
-./target/release/airlock run "summarise this repo and list the biggest files"
-```
-
-Want it to survive a 429 from your main provider? Chain providers — it fails
-over automatically, mid-conversation:
+You need [Rust](https://rustup.rs) installed. Then:
 
 ```sh
-./target/release/airlock run "fix the failing tests" \
-  --provider anthropic \
-  --provider openrouter:gpt-5-mini
+git clone https://github.com/Jitheswar/airlock.git
+cd airlock
+cargo install --path . --locked     # puts `airlock` on your PATH
 ```
 
-Made a mess? Every mutating turn is snapshotted with git, so you can rewind:
+No install step for the daemon, no config files to babysit — it's a single
+binary. (Prefer building by hand? `cargo build --release` and copy
+`target/release/airlock` wherever you like.)
+
+Then log in once (stored in your OS keychain):
 
 ```sh
-./target/release/airlock rewind 3        # back to turn 3, instantly
-./target/release/airlock sessions        # see your saved sessions
-./target/release/airlock resume <id> "now update the docs"
+airlock login anthropic     # or: openai · grok · glm · minimax · openrouter · gemini · muse
 ```
 
-That's really all there is to using it. The rest of this README explains
-*why* it's built the way it is.
+…or just set the provider's env var, e.g. `ANTHROPIC_API_KEY=…`, and skip
+the login entirely.
 
----
+## 👋 Use it
 
-## 💡 Why one tool?
+Just like the agents you already know:
 
-Think of `exec(code)` like giving the model a tiny, safe workshop instead of
-a giant toolbox:
-
-```js
-const file = await tools.fs.read({path: "src/main.rs"});
-const hits = await tools.fs.grep({pattern: "TODO|FIXME"});
-
-setPlan(`reading ${hits.matches.length} flagged spots`);
-text(file.content.slice(0, 2000));   // only what you text() shows up in chat
+```sh
+cd your-project
+airlock                        # opens an interactive session, right here
 ```
 
-- **Nothing leaks by accident.** Only what the code explicitly emits with
-  `text()` / `image()` / `audio()` reaches the model. The sandbox has no
-  filesystem, no network, no environment variables, not even `import`.
-- **Tool calls are lazy.** `tools.fs.edit(...)` only *registers* a call; it
-  runs when the code actually `await`s it. Forgot to await? The call is
-  cancelled before it does anything, and reported as `[ABORTED_ORPHAN]`.
-  Calls that did run are reported as `[DONE]` in a little ledger each turn.
-- **It can't run forever.** CPU, memory, stack and wall-clock limits are
-  enforced inside the sandbox — and time spent waiting for *your* approval
-  doesn't count against the clock.
-- **Errors are friendly.** Tool failures come back as catchable JS errors
-  (`{code, message, retryable, details}`) with line numbers mapped 1:1 to
-  the model's own code. No host stack traces, ever.
+```
+🔒 airlock
+  session s1712… · workspace /home/you/your-project
+  ask for anything — edits are snapshotted, /rewind undoes them. /help lists commands.
+
+❯ fix the failing test in src/parser.rs and run cargo test
+  › exec   const t = await tools.fs.read({path:"src/parser.rs"}); …
+    [DONE] fs.edit
+changed files:
+  M src/parser.rs
+  (snapshot taken — /rewind <turn> to undo)
+```
+
+Prefer one-shot mode? Same thing, no REPL:
+
+```sh
+airlock "add a --json flag to the CLI and update the README"
+```
+
+It continues your most recent session by default; add `--new` for a fresh
+one. You can also pick/failover providers mid-flight:
+`airlock --provider anthropic --provider openrouter:gpt-5-mini "…"`.
+
+### Inside the session
+
+| Type this | What happens |
+|---|---|
+| anything else | sent to the model as your prompt |
+| `/help` | list commands |
+| `/new` | start a fresh session |
+| `/sessions` · `/resume <id>` | browse / jump back into a conversation |
+| `/rewind <turn>` | undo the workspace to that turn's snapshot |
+| `/status` · `/diff` | git status / diffstat, right here |
+| `/providers` · `/model <provider>` | see configured providers / switch |
+| `/login <provider>` | save an API key without leaving the session |
+| `/exec <js>` | run sandbox JS directly, no LLM involved |
+| `/clear` · `/quit` | clear screen · exit (or Ctrl-D) |
+
+Up-arrow recalls your prompt history. End a line with `\` to keep typing
+on the next line. Ctrl-C cancels the current prompt and keeps you in the
+session.
 
 ## 🛡️ Safety, in plain English
 
-The model is smart, but it shouldn't be trusted with your SSH keys. So:
-
-- `.env` files, SSH keys, `*.pem`/`*.key` files and vault paths are
-  **hard-blocked** — tools can't even see them.
-- File tools can only touch your workspace; `../` escapes are refused.
-- `sh.run` runs with **no network** by default (`unshare --net`), unless a
-  call explicitly asks for it.
-- If the model reads something from an untrusted source (a web page, an
-  email-style MCP server…), the session gets "tainted": from then on,
-  anything that *changes* files or *sends* data stops and asks **you** first.
-  That's the CaMeL idea — poisoned input can't quietly turn into actions.
-- API keys live in your OS keychain (or an AES-256-GCM encrypted file if no
-  keychain is available) and **never** enter the sandbox.
+- The sandbox has **no filesystem, no network, no env vars, no `import`** —
+  the model can only act through brokered tools, and only what it
+  explicitly prints with `text()` reaches the chat.
+- `.env` files, SSH keys, `*.pem`/`*.key`, and vault paths are
+  **hard-blocked**. File tools can't escape your workspace.
+- Shell commands run **network-jailed** by default.
+- If the model reads untrusted content (a web page, an email-style MCP
+  server), the session is "tainted" and every later mutation or send-out
+  stops for **your approval** first.
+- Every mutating turn is snapshotted with git before it runs:
+  `/rewind <turn>` puts the workspace back, instantly.
+- API keys live in your OS keychain (AES-256-GCM file fallback) and never
+  enter the sandbox.
+- Un-awaited tool calls simply never happen. Infinite loops get cut off
+  by CPU/wall-clock limits — time spent waiting for *your* approval
+  doesn't count against them.
 
 ## 💸 Why it's cheap
 
-- A locked ~120-token system prompt and a stable tool prefix, so providers'
-  prompt caches actually hit.
-- Tool schemas are compiled to one-line signatures like
-  `tools.fs.read({path:string}):Promise<...>` — and when there are more than
-  20 tools, the model just searches for them on demand (`tools.search()`).
-- Long outputs spill to disk instead of clogging the context; the model gets
-  a `load("key")` reference and fetches details only when needed.
-- When a conversation grows past a high-water mark, old tool outputs are
-  *masked* into disk references — never summarised away by another LLM call.
-  Errors and your instructions are always kept, word for word.
-- Sub-agents (`tools.agent.run`) run on your cheap/fast model with strict
-  bounds, and reasoning effort adapts per turn instead of always maxing out.
+- One tool schema, a locked ~120-token system prompt, and a stable tool
+  prefix — so provider prompt caches actually hit.
+- Tool signatures are one-liners; with many tools the model searches for
+  them on demand instead of carrying them all.
+- Long outputs spill to disk and come back as `load("key")` references.
+  Old outputs are *masked* to disk refs above a context high-water mark —
+  never lossily summarised by another LLM call.
+- Sub-agents run on your cheap/fast model; reasoning effort adapts per turn.
 
-## 🔌 Providers & logins
+## 🔌 Providers & other ways in
 
-Three ways in, pick your favourite:
+API keys (above), GitHub Copilot via `airlock copilot-login` (OAuth device
+flow), or your existing subscription: `airlock bridge claude "…"` spawns
+`claude` / `codex` / `opencode` pointed at airlock's single
+`exec` MCP tool with their own built-in tools disabled — your
+subscription runs entirely through this sandbox. `airlock providers`
+shows what's configured.
 
-| Lane | How | Notes |
-|---|---|---|
-| **API keys** | `airlock login <provider>` | Anthropic, OpenAI, Grok, GLM, MiniMax, Muse, OpenRouter, Gemini |
-| **OAuth** | `airlock copilot-login` | GitHub device flow for Copilot |
-| **Your subscription** | `airlock bridge claude "…"` | Spawns `claude` / `codex` / `opencode` pointed at airlock's one-tool MCP server, with *their* built-in tools disabled — your subscription runs entirely through this sandbox |
-
-`airlock providers` shows what's configured. Provider env vars
-(`ANTHROPIC_API_KEY`, …) work too — no login needed.
-
-## 🧰 Command cheat sheet
+## 🧑‍💻 Develop
 
 ```sh
-airlock run "<prompt>" [--provider p[:model] ...] [--session id] [--max-turns 25]
-airlock resume <id|latest> "<prompt>"
-airlock exec "<js code>" [--session id] [--daemon <sock>]   # sandbox, no LLM
-airlock rewind <turn> [--session id]
-airlock sessions | providers
-airlock login <provider> [--api-key …] | logout <provider> | copilot-login
-airlock bridge <claude|codex|opencode> "<prompt>"
-airlock mcp-serve                     # serve exec() as an MCP server (stdio)
-airlockd serve --socket <path>        # the daemon (Unix socket)
-airlockd mcp-serve                    # same MCP server, via the daemon binary
-```
-
-Global flags: `--root <dir>` (workspace, default `.`) and
-`--hitl prompt|allow|deny` (how approvals are handled).
-
-## 🗺️ How it fits together
-
-```
-   you ──► airlock (CLI) ──► provider ──► model ──► exec(code)
-                                                        │
-                              ┌─────────────────────────▼────────────────────┐
-                              │  QuickJS sandbox: no fs · no net · no env    │
-                              │  tools.*  text()  store()/load()  setPlan()  │
-                              └─────────────────────────┬────────────────────┘
-                                                        │  brokered calls only
-                              ┌─────────────────────────▼────────────────────┐
-                              │  host broker: schema checks · taint/HITL     │
-                              │  fs · sh · git · MCP servers · subagents     │
-                              └──────────────────────────────────────────────┘
-```
-
-Sessions live in `.airlock/sessions/<id>/` as an append-only
-`events.jsonl` plus a small disk KV — `resume` and `rewind` are just reading
-that back (rewind uses `git write-tree` snapshots taken before mutating turns).
-
-## 🧑‍💻 For developers
-
-```sh
-cargo test            # 44 tests: sandbox, taint/HITL, KV spill, masking,
-                      # failover, snapshots, MCP bridge, daemon, e2e…
+cargo test             # 44 tests — sandbox, taint/HITL, masking, failover,
+                       # snapshots/rewind, MCP bridge, daemon, e2e, REPL parsing
 cargo clippy --all-targets
-cargo build --release # → target/release/airlock + airlockd
+cargo build --release  # → target/release/airlock (that's the whole install)
 ```
 
 | File | What's in it |
 |---|---|
-| `src/sandbox.rs` | The QuickJS isolate, lazy calls, limits, ledger |
-| `src/tools.rs` | The broker: built-in tools, taint, HITL, secret blocking |
-| `src/schema.rs` | JSON Schema validation + TS micro-signatures |
-| `src/ir.rs` | Provider-agnostic message format + per-provider compilers |
-| `src/provider.rs` | Provider chains, failover, vault, device flow, CLI bridge |
+| `src/main.rs` | The CLI: interactive REPL, one-shot mode, approvals UI |
+| `src/sandbox.rs` | QuickJS isolate, lazy calls, limits, turn ledger |
+| `src/tools.rs` | Broker: fs/sh/git tools, taint, HITL, secret blocking |
+| `src/schema.rs` | JSON Schema validation + one-line TS signatures |
+| `src/ir.rs` | Provider-agnostic messages + Anthropic/OpenAI/Gemini compilers |
+| `src/provider.rs` | Provider chains + 429 failover, vault, device flow, CLI bridge |
 | `src/mcp.rs` | MCP clients (stdio + HTTP/SSE) and the one-tool MCP server |
-| `src/kv.rs` | Disk KV, session log, observation masking |
-| `src/session.rs` | The turn loop, git snapshots/rewind, subagents |
-| `src/daemon.rs` | Unix-socket daemon + client, HITL relay |
+| `src/kv.rs` | Disk KV spill, session log, observation masking |
+| `src/session.rs` | Turn loop, git snapshots/rewind, subagents |
+| `src/daemon.rs` | Internal Unix-socket daemon (auto-started when needed) |
 
-Status: v1.0.0, actively usable today. Built with Rust, QuickJS
-(`rquickjs`), and a stubborn belief that agents should be *small*.
+Sessions live in `.airlock/sessions/<id>/` inside your project — delete
+that folder and airlock forgets everything.
+
+Status: v1.0.0, actively usable today.
 
 ## 📄 License
 

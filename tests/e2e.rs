@@ -13,12 +13,12 @@ fn tmp_root(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn airlockd_mcp_serve_exposes_only_exec() {
+fn mcp_serve_exposes_only_exec() {
     let root = tmp_root("mcp");
     std::fs::write(root.join("hello.txt"), "from-mcp").unwrap();
-    let bin = env!("CARGO_BIN_EXE_airlockd");
+    let bin = env!("CARGO_BIN_EXE_airlock");
     let mut child = Command::new(bin)
-        .args(["--root", &root.to_string_lossy(), "mcp-serve"])
+        .args(["--root", &root.to_string_lossy(), "__mcp-serve"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -31,7 +31,7 @@ fn airlockd_mcp_serve_exposes_only_exec() {
         serde_json::from_str(&line).unwrap()
     };
     let init = send(&mut stdin, &mut reader, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}));
-    assert_eq!(init["result"]["serverInfo"]["name"], "airlockd");
+    assert_eq!(init["result"]["serverInfo"]["name"], "airlock");
     let list = send(&mut stdin, &mut reader, json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1, "exactly one tool must be exposed");
@@ -93,7 +93,7 @@ fn mock_provider_http_end_to_end() {
     std::env::set_var("OPENAI_API_KEY", "test-key");
     let bin = env!("CARGO_BIN_EXE_airlock");
     let out = Command::new(bin)
-        .args(["--root", &root.to_string_lossy(), "run", "say via http",
+        .args(["--root", &root.to_string_lossy(), "say via http",
                "--provider", &format!("openai:gpt-test:http://{addr}/v1")])
         .output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -103,7 +103,7 @@ fn mock_provider_http_end_to_end() {
 }
 
 #[test]
-fn mcp_stdio_client_against_airlockd() {
+fn mcp_stdio_client_against_airlock() {
     use airlock::mcp::McpStdio;
     use airlock::sandbox::{Sandbox, SandboxLimits};
     use airlock::tools::{Broker, McpClientDyn};
@@ -111,8 +111,8 @@ fn mcp_stdio_client_against_airlockd() {
     use std::sync::Arc;
     let root = tmp_root("mcpclient");
     std::fs::write(root.join("hello.txt"), "via-mcp-client").unwrap();
-    let bin = env!("CARGO_BIN_EXE_airlockd");
-    let client = McpStdio::spawn("ext", bin, &["--root".into(), root.to_string_lossy().into_owned(), "mcp-serve".into()], Some(&root), &BTreeMap::new()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_airlock");
+    let client = McpStdio::spawn("ext", bin, &["--root".into(), root.to_string_lossy().into_owned(), "__mcp-serve".into()], Some(&root), &BTreeMap::new()).unwrap();
     let tools = client.list_tools().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "exec");
