@@ -380,6 +380,10 @@ impl Broker {
         }
         let def = self.inner.tools.lock().unwrap().get(&full).cloned()
             .ok_or_else(|| ToolError::new("not_found", format!("unknown tool {full}")))?;
+        // Validate positional arguments before normalization can discard bad options.
+        if full == "sh.run" && (args.is_array() || args.get("async").is_some()) {
+            crate::schema::validate(args, &def.input_schema)?;
+        }
         let (call_args, want_async) = Self::normalize_call_args(&full, args);
         crate::schema::validate(&call_args, &def.input_schema)?;
         if self.deadline.is_some_and(|d| Instant::now() >= d) {

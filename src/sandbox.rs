@@ -94,6 +94,9 @@ const PRELUDE: &str = r#"
 const __byId = new Map();
 function __make(ns, fn) {
   return function(args) {
+    if (ns === "sh" && fn === "run" && (typeof args === "string" || arguments.length > 1)) {
+      args = Array.from(arguments);
+    }
     const id = __host_register(ns, fn, JSON.stringify(args === undefined ? null : args));
     let p = null;
     const thenable = {
@@ -546,6 +549,23 @@ mod tests {
         assert_eq!(out.texts, vec!["world".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn shell_shorthand_passes_options_and_rejects_malformed_calls() {
+        let (root, broker, kv) = setup();
+        let sb = Sandbox::new(broker.with_boundary(crate::security::Boundary::External), kv, SandboxLimits::default());
+        let out = sb.run(r#"
+            text((await tools.sh.run("echo one")).stdout.trim());
+            const job = await tools.sh.run("echo two", {async:true, timeoutMs:5000});
+            text((await wait(job.handle)).stdout.trim());
+            for (const args of [["echo bad", null], ["echo bad", {}, {}], ["echo bad", {async:"yes"}]]) {
+                try { await tools.sh.run(...args); } catch(e) { text(e.code); }
+            }
+        "#);
+        assert!(out.error.is_none(), "{:?}", out.ledger);
+        assert_eq!(out.texts, ["one", "two", "validation", "validation", "validation"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn no_ambient_authority() {
         let (root, b, kv) = setup();
