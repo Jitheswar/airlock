@@ -35,12 +35,43 @@ function Test-IsManaged([string]$Path) {
   return $resolved.StartsWith($InstallDir)
 }
 
+# Animated step (uninstall parity with install.sh's spinner): runs the
+# step, cycles spinner frames for a minimum beat so quick removals still
+# read as progress, then settles on a ✓ line.
+function Invoke-AnimateStep([string]$Label, [scriptblock]$Action) {
+  $esc = [char]27
+  & $Action
+  $frames = @('⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏')
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $i = 0
+  try { [Console]::CursorVisible = $false } catch {}
+  try {
+    while ($sw.ElapsedMilliseconds -lt 350) {
+      Write-Host -NoNewline "`r$esc[K  $($frames[$i % $frames.Length]) $Label…"
+      $i++
+      Start-Sleep -Milliseconds 90
+    }
+  } finally {
+    try { [Console]::CursorVisible = $true } catch {}
+  }
+  Say "  ✓ $Label"
+}
+
 function Uninstall-Airlock {
-  if (Test-Path $Launcher) { Remove-Item $Launcher -Force }
-  $current = Join-Path $InstallDir 'current-version.txt'
-  if (Test-Path $current)  { Remove-Item $current -Force }
-  if (Test-Path $ReleaseRoot) { Remove-Item $ReleaseRoot -Recurse -Force }
+  Say ""
+  Say "uninstalling airlock…"
+  Invoke-AnimateStep "removing launcher" {
+    if (Test-Path $Launcher) { Remove-Item $Launcher -Force }
+  }
+  Invoke-AnimateStep "removing version pointer" {
+    $current = Join-Path $InstallDir 'current-version.txt'
+    if (Test-Path $current) { Remove-Item $current -Force }
+  }
+  Invoke-AnimateStep "removing installed releases" {
+    if (Test-Path $ReleaseRoot) { Remove-Item $ReleaseRoot -Recurse -Force }
+  }
   Say "`nairlock was uninstalled successfully (from $InstallDir)."
+  Say "kept: your config/history and any workspace .airlock sessions."
 }
 
 function Read-MenuKey {

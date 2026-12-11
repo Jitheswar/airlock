@@ -155,6 +155,37 @@ run_with_spinner() {
   fi
 }
 
+# animate_step <label> <logfile> <command...>
+# Like run_with_spinner, plus a minimum on-screen time so quick steps
+# (uninstall removals) still visibly animate, and a ✓ line on success.
+# Install steps animate for as long as the download/build really takes.
+animate_step() {
+  label="$1"; log="$2"; shift 2
+  if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+    "$@" >"$log" 2>&1 &
+    pid=$!
+    spinner_loop "$label" &
+    SPIN_PID=$!
+    trap 'kill "$pid" 2>/dev/null || true; finish_spinner; exit 130' INT TERM
+    if wait "$pid"; then status=0; else status=$?; fi
+    # removals can finish in milliseconds; give the spinner a beat so the
+    # step reads as progress rather than a flash
+    sleep 0.3 2>/dev/null || sleep 1
+    finish_spinner
+    trap - INT TERM
+    if [ "$status" -ne 0 ]; then cat "$log" >&2; return "$status"; fi
+    printf '  ✓ %s\n' "$label"
+    return 0
+  fi
+  printf '%s…\n' "$label"
+  if "$@" >"$log" 2>&1; then
+    printf '  ✓ %s\n' "$label"
+  else
+    cat "$log" >&2
+    return 1
+  fi
+}
+
 do_download() { download_raw "$1" "$2"; }
 
 # ---------------------------------------------------------------------------
@@ -306,9 +337,19 @@ activate_release() { # activate_release <version-tag> <staged-binary>
 
 uninstall_managed() {
   entry="$BIN_DIR/$CMD"
-  if [ -L "$entry" ]; then rm -f "$entry"; fi
-  rm -f "$LAUNCHER"
-  rm -rf "$INSTALL_ROOT"
+  ulog="${TMPDIR:-/tmp}/airlock-uninstall.$$.log"
+  say ""
+  say "uninstalling airlock…"
+  _uninstall_entry() { if [ -L "$entry" ]; then rm -f "$entry"; fi; }
+  _uninstall_launcher() { rm -f "$LAUNCHER"; }
+  _uninstall_releases() { rm -rf "$INSTALL_ROOT"; }
+  animate_step "removing PATH entry ($entry)" "$ulog" _uninstall_entry \
+    || { rm -f "$ulog"; die "uninstall failed while removing the PATH entry"; }
+  animate_step "removing launcher" "$ulog" _uninstall_launcher \
+    || { rm -f "$ulog"; die "uninstall failed while removing the launcher"; }
+  animate_step "removing installed releases" "$ulog" _uninstall_releases \
+    || { rm -f "$ulog"; die "uninstall failed while removing installed releases"; }
+  rm -f "$ulog"
   printf '\nairlock was uninstalled successfully.\n'
   printf 'kept: your config/history in ~/.config/airlock and any workspace .airlock/ sessions.\n'
 }
