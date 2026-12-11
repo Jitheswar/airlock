@@ -9,7 +9,7 @@ use crate::error::{TResult, ToolError};
 use crate::ir::{Block, Msg, Role};
 use crate::kv::DiskKv;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 pub const KEEP_RECENT: usize = 2;
@@ -27,7 +27,10 @@ pub struct ContextEntry {
 }
 
 #[derive(Default)]
-struct State { entries: Vec<ContextEntry> }
+struct State {
+    entries: Vec<ContextEntry>,
+    pending: BTreeMap<String, String>,
+}
 
 #[derive(Clone)]
 pub struct ContextManager {
@@ -38,25 +41,70 @@ pub struct ContextManager {
 impl ContextManager {
     pub fn new(kv: DiskKv) -> Self { Self { state: Arc::new(Mutex::new(State::default())), kv } }
 
+    /// Rebuild the index from the durable tool log. Only missing spill files
+    /// need repair, for example after an interrupted write in an older session.
+    pub(crate) fn resume(kv: DiskKv, events: &[crate::kv::Event]) -> TResult<Self> {
+        let mut entries = Vec::new();
+        let mut replacements = BTreeMap::new();
+        for event in events.iter().filter(|e| e.kind == "tool") {
+            let data = &event.data;
+            let Some(turn) = data["turn"].as_u64() else { continue; };
+            let call_id = data["tool_call_id"].as_str().unwrap_or("call");
+            let result = &data["result"];
+            let key = format!("context/t{turn}");
+            let size = if !kv.has(&key) {
+                let raw = result.to_string();
+                kv.put_str(&key, &raw)?;
+                raw.len()
+            } else {
+                data["result_bytes"].as_u64().map_or_else(|| result.to_string().len(), |n| n as usize)
+            };
+            entries.push(Self::entry(turn, call_id, result, size));
+            if let Some(changes) = data["pruned"].as_object() {
+                for (id, replacement) in changes {
+                    if let Some(text) = replacement.as_str() {
+                        replacements.insert(id, text);
+                    }
+                }
+            }
+        }
+        for entry in &mut entries {
+            if let Some(text) = replacements.get(&entry.id) {
+                entry.replacement = Some((*text).to_owned());
+                entry.pruned = true;
+            }
+        }
+        Ok(Self { state: Arc::new(Mutex::new(State { entries, ..State::default() })), kv })
+    }
+
+    pub(crate) fn take_changes(&self) -> BTreeMap<String, String> {
+        std::mem::take(&mut self.state.lock().unwrap().pending)
+    }
+
+    fn entry(turn: u64, call_id: &str, result: &serde_json::Value, chars: usize) -> ContextEntry {
+        let summary: String = result["status"].as_str().unwrap_or("").chars().take(120).collect();
+        ContextEntry {
+            id: format!("t{turn}"), turn, call_id: call_id.to_owned(), chars,
+            summary: if summary.is_empty() { format!("{chars} bytes of tool output") } else { summary },
+            pruned: false, replacement: None, kv_key: Some(format!("context/t{turn}")),
+        }
+    }
+
     /// Record one exec tool result, spilling its full payload to disk KV so a
     /// pruned turn can always be restored with `load("context/<id>")`.
     pub fn record(&self, turn: u64, call_id: &str, result: &serde_json::Value) -> TResult<()> {
-        let id = format!("t{turn}");
+        self.record_size(turn, call_id, result).map(|_| ())
+    }
+
+    pub(crate) fn record_size(&self, turn: u64, call_id: &str, result: &serde_json::Value) -> TResult<usize> {
         let raw = result.to_string();
-        let key = format!("context/{id}");
-        self.kv.put_str(&key, &raw)?;
-        let summary: String = result.get("status").and_then(|v| v.as_str()).unwrap_or("")
-            .chars().take(120).collect();
-        let summary = if summary.is_empty() {
-            format!("{} bytes of tool output", raw.len())
-        } else { summary };
+        self.kv.put_str(&format!("context/t{turn}"), &raw)?;
         let mut g = self.state.lock().unwrap();
-        g.entries.retain(|e| e.id != id);
-        g.entries.push(ContextEntry {
-            id: id.clone(), turn, call_id: call_id.to_string(), chars: raw.len(), summary,
-            pruned: false, replacement: None, kv_key: Some(key),
-        });
-        Ok(())
+        if g.entries.last().is_some_and(|last| last.turn >= turn) {
+            g.entries.retain(|e| e.turn != turn);
+        }
+        g.entries.push(Self::entry(turn, call_id, result, raw.len()));
+        Ok(raw.len())
     }
 
     pub fn list(&self) -> Vec<ContextEntry> { self.state.lock().unwrap().entries.clone() }
@@ -68,12 +116,15 @@ impl ContextManager {
         let cutoff = g.entries.len().saturating_sub(KEEP_RECENT);
         let requested: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
         let mut n = 0;
-        for (i, e) in g.entries.iter_mut().enumerate() {
+        let State { entries, pending } = &mut *g;
+        for (i, e) in entries.iter_mut().enumerate() {
             if i >= cutoff || !requested.contains(e.id.as_str()) { continue; }
             e.pruned = true;
-            e.replacement = Some(replacement.clone().unwrap_or_else(|| {
+            let text = replacement.clone().unwrap_or_else(|| {
                 format!("[pruned {} — full output in load(\"{}\")]", e.id, e.kv_key.as_deref().unwrap_or(""))
-            }));
+            });
+            pending.insert(e.id.clone(), text.clone());
+            e.replacement = Some(text);
             n += 1;
         }
         if n == 0 && !requested.is_empty() {
@@ -87,7 +138,9 @@ impl ContextManager {
     /// blocks with a disk ref. The system prefix and recent turns are intact.
     pub fn apply(&self, history: &mut [Msg]) -> usize {
         let state = self.state.lock().unwrap();
-        let results = history.iter_mut().rev().filter(|m| m.role == Role::Tool);
+        let results = history.iter_mut().rev().filter(|m| m.role == Role::Tool && !m.content.iter().any(|b|
+            matches!(b, Block::ToolResult { content, .. } if content["interrupted"] == true)
+        ));
         let mut n = 0;
         for (message, entry) in results.zip(state.entries.iter().rev()) {
             if let Some(replacement) = &entry.replacement {

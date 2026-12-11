@@ -134,6 +134,7 @@ fn close_unfinished_tool_call(history: &mut Vec<Msg>) {
         let calls = message.content.iter().filter_map(|block| {
             if let crate::ir::Block::ToolCall { id, .. } = block {
                 Some(Msg::tool_result(id, json!({
+                    "interrupted": true,
                     "error": "The prior process ended before recording the tool result. Verify the workspace before retrying."
                 }), true))
             } else { None }
@@ -259,7 +260,7 @@ impl Runner {
         }
         broker.attach_read_ledger(self.store.dir().join("read-hashes.json"))?;
         let kv = self.store.kv();
-        let cm = ContextManager::new(kv.clone());
+        let cm = ContextManager::resume(kv.clone(), &events)?;
         broker.set_context_manager(cm.clone());
         self.store.append("user", json!({"text": prompt}))?;
         let mut history = events_to_history(&events);
@@ -381,9 +382,14 @@ impl Runner {
             }
             let result = render_ledger_value(&outcome);
             let is_err = outcome.error.is_some();
-            self.store.append("tool", json!({
-                "turn": turn, "tool_call_id": call_id, "code": code, "result": result, "is_error": is_err, "taint": broker.taint_sources()}))?;
-            cm.record(turn, &call_id, &result)?;
+            let result_bytes = cm.record_size(turn, &call_id, &result)?;
+            let mut tool = json!({
+                "turn": turn, "tool_call_id": call_id, "code": code, "result": result,
+                "result_bytes": result_bytes, "is_error": is_err, "taint": broker.taint_sources()
+            });
+            let changes = cm.take_changes();
+            if !changes.is_empty() { tool["pruned"] = json!(changes); }
+            self.store.append("tool", tool)?;
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 self.store.append("deadline", json!({"turn":turn,"elapsed_ms":clock.elapsed_ms()}))?;
                 return Err(ToolError::new("deadline", "prompt deadline reached"));
@@ -754,8 +760,14 @@ mod tests {
             exec_response("const r=context.prune(['t0']); text(JSON.stringify(r));"),
             text_response("done")]), requests: Mutex::new(vec![]) });
         let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), crate::profiles::Profiles::empty());
-        full_runner(&root, store, broker, chain).run_prompt("prune old").unwrap();
+        let runner = full_runner(&root, store.clone(), broker, chain);
+        runner.run_prompt("prune old").unwrap();
+        let saved: Value = store.kv().get("context/t0").unwrap();
+        assert_eq!(saved["texts"][0], "a".repeat(500));
+        runner.run_prompt("continue").unwrap();
         let reqs = mock.requests.lock().unwrap();
+        let resumed = reqs[5].to_string();
+        assert!(resumed.contains("context/t0") && !resumed.contains(&"a".repeat(500)));
         let wire = reqs[4].to_string();
         assert!(wire.contains("context/t0") && wire.contains("pruned"), "pruned turn became a disk ref: {wire}");
         assert!(wire.contains("\"role\":\"system\""), "prefix cache breakpoint preserved");
