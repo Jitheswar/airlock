@@ -368,9 +368,7 @@ fn repo_config_skipped_until_explicit_trust() {
 }
 
 #[test]
-fn repl_model_command_logs_in_inline() {
-    // /model <provider> must pick AND log in inline — users are never
-    // stranded on an auth error after choosing a provider in the REPL.
+fn repl_model_requires_login_and_never_consumes_the_next_command_as_a_key() {
     let root = tmp_root("replmodel");
     let home = tmp_root("replmodel-home");
     let bin = env!("CARGO_BIN_EXE_airlock");
@@ -387,15 +385,20 @@ fn repl_model_command_logs_in_inline() {
         .spawn().unwrap();
     {
         let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "/model anthropic").unwrap();
+        writeln!(stdin, "/model anthropic:claude-sonnet-4-5").unwrap();
+        writeln!(stdin, "/login anthropic").unwrap();
         writeln!(stdin, "fake-key-e2e").unwrap();
+        writeln!(stdin, "/models").unwrap();
+        writeln!(stdin, "/model anthropic:claude-haiku-4-5").unwrap();
         writeln!(stdin, "/quit").unwrap();
         stdin.flush().unwrap();
     }
     let out = child.wait_with_output().unwrap();
     let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "repl exited nonzero: {combined}");
-    assert!(combined.contains("provider → anthropic"), "{combined}");
+    assert!(combined.contains("Sign in with /login anthropic"), "{combined}");
+    assert!(combined.contains("Model → claude-haiku-4-5"), "{combined}");
+    assert!(!combined.contains("fake-key-e2e"), "{combined}");
     assert!(combined.contains("stored anthropic credential"), "{combined}");
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&home);

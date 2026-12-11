@@ -28,6 +28,7 @@ fn subscription_sign_in_and_turn_ignore_api_credentials() {
 test -z "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_BASE_URL" || exit 11
 if test "$*" = 'auth login --claudeai'; then exit 0; fi
 test "$1" = --print || exit 12
+case "$*" in *"--model opus") ;; *) exit 14 ;; esac
 grep -q 'hello fixture' || exit 13
 echo 'Subscription reply'
 "#,
@@ -57,7 +58,7 @@ echo 'Subscription reply'
         .stdin
         .take()
         .unwrap()
-        .write_all(b"/login sub:claude\nhello fixture\n/quit\n")
+        .write_all(b"/login sub:claude\n/model opus\nhello fixture\n/quit\n")
         .unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success(), "{result:?}");
@@ -65,4 +66,23 @@ echo 'Subscription reply'
         String::from_utf8_lossy(&result.stdout).contains("Subscription reply"),
         "{result:?}"
     );
+}
+
+#[test]
+fn model_presets_and_login_targets_are_distinct() {
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_airlock"))
+        .current_dir(root.path())
+        .args(["models", "--all"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let list = String::from_utf8(output.stdout).unwrap();
+    assert!(list
+        .lines()
+        .any(|l| l.split_whitespace().eq(["gpt-5-mini", "openai"])));
+    assert!(list
+        .lines()
+        .any(|l| l.split_whitespace().eq(["opus", "sub:claude"])));
+    assert!(!list.contains("API key"));
 }

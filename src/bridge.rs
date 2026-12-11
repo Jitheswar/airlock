@@ -33,6 +33,7 @@ pub fn turn(
     hitl: &str,
     boundary: Boundary,
     deadline: Duration,
+    model: Option<&str>,
 ) -> TResult<String> {
     let error = |e: std::io::Error| ToolError::new("bridge", e.to_string());
     let _run = session.lock_run()?;
@@ -88,6 +89,9 @@ pub fn turn(
                "--strict-mcp-config", "--mcp-config"]).arg(config)
         .args(["--tools", "", "--permission-mode", "dontAsk", "--allowedTools", "mcp__airlock__exec",
                "--system-prompt", "Use the airlock MCP exec tool for workspace operations. Supply ES2023 JavaScript in its code argument. Call tools through await tools.<namespace>.<name>(args). Use text() to return observations."]);
+    if let Some(model) = model {
+        command.args(["--model", model]);
+    }
     let out = match crate::process::run(command, deadline) {
         Ok(out) if out.code == 0 => out,
         Ok(out) => {

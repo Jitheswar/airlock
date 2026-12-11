@@ -72,6 +72,8 @@ Run `airlock providers` to see available providers and credential status. Set th
 
 Run `airlock login` to see subscriptions and API providers. Choose `sub:claude` in `/login` to sign in through Claude Code and switch this session to your subscription. From the shell use `airlock login sub:claude`. Claude Code manages the login. Airlock does not store a subscription token.
 
+Use `/model` or `/models` to choose a model. Type a model name to filter the picker. For example, select `/model sub:claude:opus` or `/model openai:gpt-5-mini`. For an unlisted model, enter `/model provider:model-id` directly. In the shell, `airlock models` lists local presets for configured APIs and installed subscription CLIs. `airlock models --all` also shows unconfigured providers. Opening the picker makes no network requests. Availability depends on your account.
+
 If you already use Claude Code, `airlock --provider sub:claude` starts an interactive bridge session. For one prompt, use `airlock bridge claude "Summarize this project"`. Claude Code uses its own login and Airlock serves the workspace tool over MCP. The stdio bridge denies requests that need an interactive Airlock approval.
 
 ## Sessions and controls
@@ -83,7 +85,7 @@ Press `/` or Ctrl+P for commands. Type to filter, use the arrow keys to select, 
 | Command | Action |
 | --- | --- |
 | `/access` | Choose host or full access for this process |
-| `/model`, `/tier`, `/effort` | Choose the model and routing settings |
+| `/model`, `/tier`, `/effort` | Select a model or adjust routing settings |
 | `/new`, `/resume` | Start a conversation or pick a saved session |
 | `/rewind` | Pick a snapshot and confirm the workspace restore |
 | `/login`, `/trust` | Sign in, save a provider key, or load trusted workspace settings |

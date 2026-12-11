@@ -6,6 +6,7 @@ macro_rules! outln {
     ($($arg:tt)*) => { $crate::write_stdout(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
+mod models;
 mod repl;
 mod tui;
 
@@ -90,6 +91,12 @@ enum Cmd {
     Login { provider: Option<String> },
     /// Show providers and which ones are configured
     Providers,
+    /// List local model choices for configured providers
+    Models {
+        /// Include providers without credentials
+        #[arg(long)]
+        all: bool,
+    },
     /// Update airlock to the latest version (--check only reports)
     Update {
         #[arg(long)]
@@ -223,7 +230,13 @@ const SUBSCRIPTIONS: &[(&str, &str)] = &[(airlock::bridge::CLI, "Claude Code")];
 
 /// Parse a `sub:<cli>` provider spec into its bridge CLI id.
 fn subscription_of_spec(spec: &str) -> Option<&'static str> {
-    let cli = spec.strip_prefix("sub:")?;
+    let mut parts = spec.strip_prefix("sub:")?.split(':');
+    let cli = parts.next()?;
+    if let Some(model) = parts.next() {
+        if model.is_empty() || model.starts_with('-') || !model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || parts.next().is_some() {
+            return None;
+        }
+    }
     SUBSCRIPTIONS.iter().find(|(id, _)| *id == cli).map(|(id, _)| *id)
 }
 
@@ -324,7 +337,7 @@ fn print_providers(vault: &Vault) {
         outln!("{:<12} {:<13} {}", format!("sub:{cli}"), state, label);
     }
     outln!("\nAPI keys");
-    outln!("{:<12} {:<13} Default model", "Provider", "Credential");
+    outln!("{:<12} Credential", "Provider");
     for p in provider::catalogue() {
         let state = if std::env::var(p.env_var).is_ok_and(|key| !key.trim().is_empty()) {
             "environment".to_owned()
@@ -335,7 +348,7 @@ fn print_providers(vault: &Vault) {
                 Err(e) => { eprintln!("{}: {e}", p.id); "unavailable".to_owned() }
             }
         };
-        outln!("{:<12} {:<13} {}", p.id, state, p.default_model);
+        outln!("{:<12} {}", p.id, state);
     }
 
 }
@@ -407,6 +420,7 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Bench { .. }) => bench_cmd(&root, &cli, &vault),
+        Some(Cmd::Models { all }) => { models::print(&cli.providers, &vault, *all); Ok(()) }
         Some(Cmd::Providers) => { print_providers(&vault); Ok(()) }
         Some(Cmd::Sessions) => {
             for s in airlock::kv::list_sessions(&root)? { outln!("{s}"); }
@@ -519,7 +533,7 @@ fn run() -> anyhow::Result<()> {
                 Some(id) => SessionStore::open(&root, id)?,
                 None => open_default_session(&root, cli.new_session)?,
             };
-            outln!("{}", run_subscription_turn(&root, &cfg, &store, prompt)?);
+            outln!("{}", run_subscription_turn(&root, &cfg, &store, prompt, None)?);
             Ok(())
         }
         Some(Cmd::McpServe { session }) => {
@@ -589,6 +603,7 @@ fn run() -> anyhow::Result<()> {
 }
 
 fn subscription_login(spec: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(models::split(spec).1.is_empty(), "Use /login sub:claude, then choose a model with /model");
     let cli = subscription_of_spec(spec).ok_or_else(|| anyhow::anyhow!("Unknown subscription {spec}"))?;
     anyhow::ensure!(cli_installed(cli), "Install Claude Code, then run airlock login {spec}");
     let dir = tempfile::tempdir()?;
@@ -649,9 +664,9 @@ fn print_notice(n: &airlock::session::TurnNotice) {
     }
 }
 
-fn run_subscription_turn(root: &Path, cfg: &RunConfig, store: &SessionStore, prompt: &str) -> anyhow::Result<String> {
+fn run_subscription_turn(root: &Path, cfg: &RunConfig, store: &SessionStore, prompt: &str, model: Option<&str>) -> anyhow::Result<String> {
     let deadline = std::time::Duration::from_millis(if cfg.deadline_ms == 0 { 600_000 } else { cfg.deadline_ms });
-    Ok(airlock::bridge::turn(root, store, prompt, &cfg.hitl, cfg.boundary, deadline)?)
+    Ok(airlock::bridge::turn(root, store, prompt, &cfg.hitl, cfg.boundary, deadline, model)?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,7 +678,7 @@ fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt:
 #[allow(clippy::too_many_arguments)]
 fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver) -> anyhow::Result<String> {
     if subscription_for(providers, vault).is_some() {
-        return run_subscription_turn(root, cfg, &store, prompt);
+        return run_subscription_turn(root, cfg, &store, prompt, providers.first().and_then(|s| models::subscription_model(s)));
     }
     let chain = chain_for(providers, vault, &cfg.profiles).map_err(|e| anyhow::anyhow!(e))?;
     let broker = Broker::new(root.to_path_buf(), approver)

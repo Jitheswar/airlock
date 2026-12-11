@@ -26,7 +26,7 @@ enum Entry {
 }
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("/model", "Choose provider or model"),
+    ("/model", "Choose a model"),
     ("/login", "Subscription or API key"),
     ("/access", "Change access for this process"),
     ("/tier", "Choose routing tier"),
@@ -45,11 +45,6 @@ struct Picker {
     options: Vec<String>,
 }
 
-struct KeyPrompt {
-    provider: String,
-    select_after_save: Option<String>,
-}
-
 #[derive(Default)]
 struct Screen {
     response: String,
@@ -66,7 +61,7 @@ struct Screen {
     full_access: bool,
     selected: usize,
     picker: Option<Picker>,
-    login: Option<KeyPrompt>,
+    login: Option<String>,
     rewind: Option<u64>,
 }
 
@@ -209,7 +204,9 @@ impl Screen {
                 .options
                 .iter()
                 .filter(|option| {
-                    option.starts_with(filter)
+                    (picker.command == "/model"
+                        && option.to_lowercase().contains(&filter.to_lowercase()))
+                        || option.starts_with(filter)
                         || option
                             .strip_prefix("sub:")
                             .is_some_and(|cli| cli.starts_with(filter))
@@ -221,7 +218,7 @@ impl Screen {
                         } else {
                             "Workspace file tools · host policy"
                         }
-                    } else if matches!(picker.command.as_str(), "/login" | "/model") {
+                    } else if picker.command == "/login" {
                         match subscription_of_spec(option) {
                             Some(_) => "Claude Code subscription",
                             None => "API key",
@@ -310,7 +307,10 @@ impl Screen {
                 .take(rows)
                 .map(|(index, (command, desc))| {
                     let name = safe(command);
-                    let text = if desc.is_empty() {
+                    let text = if self.picker.as_ref().is_some_and(|p| p.command == "/model") {
+                        let (provider, model) = models::split(&name);
+                        format!("{model}  ·  {provider}")
+                    } else if desc.is_empty() {
                         name
                     } else if menu.width < 40 && command.starts_with("sub:") {
                         format!("{name}  subscription")
@@ -378,7 +378,7 @@ impl Screen {
         let title = if let Some(turn) = self.rewind {
             picker_title = format!(" Restore turn {turn}? Y restore · N back ");
             &picker_title
-        } else if let Some(KeyPrompt { provider, .. }) = &self.login {
+        } else if let Some(provider) = &self.login {
             picker_title = format!(" API key for {provider} ");
             &picker_title
         } else if let Some(picker) = &self.picker {
@@ -707,11 +707,7 @@ fn event_loop(
                 screen.selected = 0;
             }
             KeyCode::Enter => {
-                if let Some(KeyPrompt {
-                    provider,
-                    select_after_save,
-                }) = screen.login.take()
-                {
+                if let Some(provider) = screen.login.take() {
                     let key = std::mem::take(&mut screen.input);
                     if key.trim().is_empty() {
                         screen.message("Login", "No key entered");
@@ -721,10 +717,6 @@ fn event_loop(
                         match vault.store(&provider, key.trim()) {
                             Ok(_) => {
                                 screen.message("Login", format!("Saved credential for {provider}"));
-                                if let Some(spec) = select_after_save {
-                                    providers = vec![spec.clone()];
-                                    screen.message("Model", spec);
-                                }
                                 model = model_label(&providers, vault, &cfg);
                             }
                             Err(error) => screen.message("Error", error.to_string()),
@@ -810,13 +802,25 @@ struct Workspace<'a> {
 impl Workspace<'_> {
     fn command(&mut self, screen: &mut Screen, text: &str) -> anyhow::Result<()> {
         let (cmd, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let cmd = if cmd == "/models" { "/model" } else { cmd };
         let arg = arg.trim();
         if screen.started.is_some() {
             anyhow::bail!("Wait for the active turn to finish before running {cmd}.");
         }
         if arg.is_empty() {
             let options = match cmd {
-                "/model" | "/login" => provider_choices(),
+                "/login" => provider_choices(),
+                "/model" => {
+                    let choices = models::choices(self.providers, self.vault, false);
+                    if choices.is_empty() {
+                        screen.message(
+                            "Models",
+                            "No models configured. Use /login to connect a provider.",
+                        );
+                        return Ok(());
+                    }
+                    choices
+                }
                 "/access" => ["host", "full"].map(String::from).to_vec(),
                 "/tier" => ["auto", "heavy", "workhorse", "bulk"]
                     .map(String::from)
@@ -849,27 +853,9 @@ impl Workspace<'_> {
         }
         match cmd {
             "/model" => {
-                if let Some(cli) = subscription_of_spec(arg) {
-                    anyhow::ensure!(
-                        cli_installed(cli),
-                        "Install Claude Code, then use /login {arg}"
-                    );
-                } else {
-                    let id = arg.split(':').next().unwrap_or("");
-                    anyhow::ensure!(
-                        provider::provider_info(id).is_some(),
-                        "Unknown provider {id}"
-                    );
-                    if !provider_configured(self.vault, id) {
-                        screen.login = Some(KeyPrompt {
-                            provider: id.to_owned(),
-                            select_after_save: Some(arg.to_owned()),
-                        });
-                        return Ok(());
-                    }
-                }
-                *self.providers = vec![arg.to_owned()];
-                screen.message("Model", arg);
+                let spec = models::select(arg, self.providers, self.vault)?;
+                *self.providers = vec![spec];
+                screen.message("Model", model_label(self.providers, self.vault, self.cfg));
             }
             "/access" => {
                 let message = self.cfg.access(arg)?;
@@ -960,10 +946,7 @@ impl Workspace<'_> {
                     provider::provider_info(arg).is_some(),
                     "Unknown provider {arg}"
                 );
-                screen.login = Some(KeyPrompt {
-                    provider: arg.to_owned(),
-                    select_after_save: None,
-                });
+                screen.login = Some(arg.to_owned());
             }
             _ => anyhow::bail!("Unknown command {cmd}. Ctrl+P opens commands."),
         }
@@ -1019,13 +1002,30 @@ mod tests {
     }
 
     #[test]
-    fn narrow_picker_keeps_selected_subscription_visible() {
+    fn narrow_pickers_distinguish_provider_login_from_model_selection() {
         let mut terminal = Terminal::new(TestBackend::new(27, 9)).unwrap();
-        for command in ["/login", "/model"] {
-            let screen = Screen {
+        let root = tempfile::tempdir().unwrap();
+        let vault = Vault::new(root.path().into());
+        for (command, options, expected, filter, selection) in [
+            (
+                "/login",
+                provider_choices(),
+                "› sub:claude  subscription",
+                "cla",
+                "/login sub:claude",
+            ),
+            (
+                "/model",
+                models::choices(&[], &vault, true),
+                "› sonnet  ·  sub:claude",
+                "opus",
+                "/model sub:claude:opus",
+            ),
+        ] {
+            let mut screen = Screen {
                 picker: Some(Picker {
                     command: command.into(),
-                    options: provider_choices(),
+                    options,
                 }),
                 ..Screen::default()
             };
@@ -1038,26 +1038,9 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect();
-            assert!(first.contains("› sub:claude  subscription"), "{first}");
-        }
-    }
-
-    #[test]
-    fn both_pickers_surface_subscription_and_accept_cli_name() {
-        for command in ["/login", "/model"] {
-            let mut screen = Screen {
-                picker: Some(Picker {
-                    command: command.into(),
-                    options: provider_choices(),
-                }),
-                ..Screen::default()
-            };
-            assert_eq!(
-                screen.choices()[0],
-                ("sub:claude", "Claude Code subscription")
-            );
-            screen.input = "cla".into();
-            assert_eq!(screen.take_input(), format!("{command} sub:claude"));
+            assert!(first.contains(expected), "{first}");
+            screen.input = filter.into();
+            assert_eq!(screen.take_input(), selection);
         }
     }
 

@@ -1,6 +1,6 @@
 use super::{
     bold, dim, ensure_provider_interactive, login, open_default_session, paint, print_notice,
-    print_providers, provider_configured, run_turns_observed, select_provider, session_steering,
+    print_providers, provider_configured, run_turns_observed, models, session_steering,
     subscription_for, Broker, RunConfig, Sandbox, SandboxLimits, SessionStore, TrustState, Vault,
     MAX_TURNS, provider_choices, subscription_of_spec,
 };
@@ -38,6 +38,9 @@ pub(super) fn status_label(
     profiles: &airlock::profiles::Profiles,
 ) -> String {
     if let Some(cli) = subscription_for(providers, vault) {
+        if let Some(model) = providers.first().and_then(|s| models::subscription_model(s)) {
+            return format!("{model} · {cli} subscription");
+        }
         return format!("{cli} subscription");
     }
     let model = if providers.is_empty() {
@@ -87,7 +90,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "model",
         "/model [provider[:model]]",
-        "switch provider (logs in inline if needed)",
+        "list or switch models for connected providers",
     ),
     ("login", "/login <provider>", "sign in with a subscription or save an API key"),
     ("update", "/update", "update airlock to the latest version"),
@@ -123,7 +126,8 @@ struct SlashHelper {
 
 fn completion_items(root: &Path, cmd: &str) -> Vec<String> {
     match cmd {
-        "model" | "login" => provider_choices(),
+        "login" => provider_choices(),
+        "model" | "models" => models::choices(&[], &Vault::new(Vault::default_dir()), false),
         "access" => vec!["host".into(), "full".into()],
         "resume" => airlock::kv::list_sessions(root).unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -171,7 +175,7 @@ fn slash_complete(root: &Path, upto: &str) -> (usize, Vec<rustyline::completion:
     let items: Vec<String> = completion_items(root, cmd);
     let cands = items
         .into_iter()
-        .filter(|i| i.starts_with(frag))
+        .filter(|i| i.starts_with(frag) || (matches!(cmd, "model" | "models") && models::split(i).1.starts_with(frag)))
         .map(|i| Pair {
             display: i.clone(),
             replacement: i,
@@ -311,16 +315,22 @@ pub(super) fn run(
                     Err(error) => eprintln!("{error}"),
                 },
                 "providers" => print_providers(vault),
-                "model" => {
+                "model" | "models" => {
                     if arg.is_empty() {
                         outln!(
                             "Current model {}",
                             status_label(&providers, vault, &cfg.profiles)
                         );
-                        print_providers(vault);
-                        outln!("Use /model <provider>[:<model>] to switch.");
+                        models::print(&providers, vault, false);
+                        outln!("Use /model <provider>:<model> to switch.");
                     } else {
-                        select_provider(vault, &mut providers, arg);
+                        match models::select(arg, &providers, vault) {
+                            Ok(spec) => {
+                                providers = vec![spec];
+                                outln!("Model → {}", status_label(&providers, vault, &cfg.profiles));
+                            }
+                            Err(error) => eprintln!("{error}"),
+                        }
                     }
                 }
                 "status" => print_git(root, false),
@@ -460,7 +470,7 @@ mod tests {
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].replacement, "model");
         // provider args
-        let (start, cands) = super::slash_complete(&dir, "/model an");
+        let (start, cands) = super::slash_complete(&dir, "/login an");
         assert_eq!(start, 7);
         assert!(cands.iter().any(|c| c.replacement == "anthropic"));
         // session args
