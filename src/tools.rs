@@ -651,8 +651,10 @@ impl Broker {
         let re = regex::Regex::new(&pattern).map_err(|e| ToolError::new("validation", format!("bad regex: {e}")))?;
         let path_arg = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let base_rel = path_arg.to_string();
-        let (_, base_abs) = self.resolve(&base_rel)?;
-        let root = self.inner.root.clone();
+        let (root, base_abs) = self.resolve(&base_rel)?;
+        // `base_abs` is canonical, so the walk root must be canonical too —
+        // otherwise strip_prefix fails on macOS (/var -> /private/var) and
+        // Windows (\\?\ verbatim paths), yielding no files at all.
         let mut matches = Vec::new();
         let mut files = Vec::new();
         if base_abs.is_file() { files.push(base_abs.clone()); }
@@ -663,7 +665,7 @@ impl Broker {
             if content.contains('\0') { continue; }
             for (i, line) in content.lines().enumerate() {
                 if re.is_match(line) {
-                    let rel = f.strip_prefix(&root).unwrap_or(f).to_string_lossy().into_owned();
+                    let rel = f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/");
                     matches.push(json!({"path": rel, "line": i + 1, "text": truncate(line, 300)}));
                     if matches.len() >= 200 { break 'outer; }
                 }
@@ -1006,6 +1008,9 @@ mod tests {
         let b = broker(&link);
         let v = b.call("fs", "read", &json!({"path":"a.txt"})).unwrap();
         assert_eq!(v["content"], "hello");
+        let gr = b.call("fs", "grep", &json!({"pattern":"hello"})).unwrap();
+        assert_eq!(gr["matches"].as_array().unwrap().len(), 1, "{gr}");
+        assert_eq!(gr["matches"][0]["path"], "a.txt");
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&real);
     }
