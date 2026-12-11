@@ -51,6 +51,11 @@ enum Cmd {
     Login { provider: String },
     /// Show providers and which ones are configured
     Providers,
+    /// Update airlock to the latest version (--check only reports)
+    Update {
+        #[arg(long)]
+        check: bool,
+    },
     // ---- everything below is internal plumbing / power-user compat (hidden) ----
     #[command(hide = true)]
     Run { prompt: String, #[arg(long = "provider")] providers: Vec<String>, #[arg(long)] session: Option<String>, #[arg(long, default_value = "25")] max_turns: usize },
@@ -117,6 +122,10 @@ fn run() -> anyhow::Result<()> {
     let root = root_path(&cli);
     let vault = Vault::new(Vault::default_dir());
     match &cli.cmd {
+        Some(Cmd::Update { check }) => {
+            println!("{}", airlock::update::run_update(*check)?);
+            Ok(())
+        }
         Some(Cmd::Providers) => { print_providers(&vault); Ok(()) }
         Some(Cmd::Sessions) => {
             for s in airlock::kv::list_sessions(&root) { println!("{s}"); }
@@ -387,7 +396,7 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
             let cmd = parts.next().unwrap_or("");
             let arg = parts.next().unwrap_or("").trim();
             match cmd {
-                "help" | "?" => println!("{}\n  /new · /sessions · /resume <id> · /rewind <turn> · /status · /diff\n  /providers · /model [provider[:model]] · /login <provider> · /exec <code> · /clear · /quit\n  tip: end a line with \\ to continue on the next line.", bold("commands:")),
+                "help" | "?" => println!("{}\n  /new · /sessions · /resume <id> · /rewind <turn> · /status · /diff\n  /providers · /model [provider[:model]] · /login <provider> · /update · /exec <code> · /clear · /quit\n  tip: end a line with \\ to continue on the next line.", bold("commands:")),
                 "quit" | "exit" | "q" => { println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(()); }
                 "clear" => { if use_color() { print!("\x1b[2J\x1b[H"); } }
                 "new" => { store = SessionStore::create(root)?; println!("new session: {}", store.id); }
@@ -416,6 +425,7 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
                         let _ = login(vault, arg, Some(k.trim().to_string()));
                     }
                 }
+                "update" => match airlock::update::run_update(false) { Ok(m) => println!("{m}"), Err(e) => eprintln!("update failed: {e}") },
                 "exec" => {
                     let broker = Broker::new(root.to_path_buf(), airlock::approver_from_policy(hitl));
                     let out = Sandbox::new(broker, store.kv(), SandboxLimits::default()).run(arg);

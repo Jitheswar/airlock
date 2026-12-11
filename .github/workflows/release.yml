@@ -1,0 +1,99 @@
+name: release
+
+# Push a tag like v1.1.0 (or run manually with a tag input) and this builds
+# prebuilt binaries for Linux/macOS/Windows and attaches them to the release.
+# install.sh / install.ps1 / `airlock update` download these assets.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v1.1.0)"
+        required: true
+        default: "v1.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: airlock-linux-x86_64.tar.gz
+            bin: airlock
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            asset: airlock-linux-aarch64.tar.gz
+            bin: airlock
+            linker: aarch64-linux-gnu-gcc
+            apt: gcc-aarch64-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: airlock-macos-aarch64.tar.gz
+            bin: airlock
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: airlock-macos-x86_64.tar.gz
+            bin: airlock
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: airlock-windows-x86_64.zip
+            bin: airlock.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Install cross linker (aarch64 Linux)
+        if: matrix.apt
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ${{ matrix.apt }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package (tar.gz)
+        if: matrix.bin == 'airlock'
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp "target/${{ matrix.target }}/release/airlock" stage/airlock
+          tar -czf "${{ matrix.asset }}" -C stage airlock
+      - name: Package (zip)
+        if: matrix.bin == 'airlock.exe'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/airlock.exe" stage/airlock.exe
+          Compress-Archive -Path stage/airlock.exe -DestinationPath "${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: artifacts/*

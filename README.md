@@ -16,17 +16,30 @@ something looks dangerous. Small prompt, small bill, same power.
 
 ## 🚀 Install (60 seconds)
 
-You need [Rust](https://rustup.rs) installed. Then:
+**macOS / Linux:**
 
 ```sh
-git clone https://github.com/Jitheswar/airlock.git
-cd airlock
-cargo install --path . --locked     # puts `airlock` on your PATH
+curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/Jitheswar/airlock/main/install.sh | sh
 ```
 
-No install step for the daemon, no config files to babysit — it's a single
-binary. (Prefer building by hand? `cargo build --release` and copy
-`target/release/airlock` wherever you like.)
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Jitheswar/airlock/main/install.ps1 | iex
+```
+
+Both download the prebuilt binary for your platform from the latest
+[release](https://github.com/Jitheswar/airlock/releases), put it on your
+PATH, and fall back to building from source with cargo if no prebuilt
+binary matches. Prefer building yourself?
+`git clone https://github.com/Jitheswar/airlock.git && cd airlock && cargo install --path . --locked`
+does the same thing.
+
+Update any time (also just reports with `--check`):
+
+```sh
+airlock update
+```
 
 Then log in once (stored in your OS keychain):
 

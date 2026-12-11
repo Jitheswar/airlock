@@ -125,3 +125,68 @@ fn mcp_stdio_client_against_airlock() {
     assert!(out.texts.join("").contains("via-mcp-client"), "texts={:?}", out.texts);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn update_downloads_and_replaces_binary() {
+    use std::io::{BufRead as _, Write as _};
+    let root = tmp_root("update");
+    // copy the real binary so the test replaces the copy, not the build artifact
+    let real = std::fs::read(env!("CARGO_BIN_EXE_airlock")).unwrap();
+    let exe = root.join("airlock");
+    std::fs::write(&exe, &real).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // fake newer binary + tarball asset
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let fake = stage.join("airlock");
+    std::fs::write(&fake, "#!/bin/sh\necho airlock 1.1.1-fake\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let tarball = root.join("airlock-linux-x86_64.tar.gz");
+    let st = std::process::Command::new("tar").args(["-czf", &tarball.to_string_lossy(), "-C", &stage.to_string_lossy(), "airlock"]).status().unwrap();
+    assert!(st.success());
+    let tar_bytes = std::fs::read(&tarball).unwrap();
+    // mock GitHub: /latest -> release json, asset path -> tarball
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut first = String::new();
+            if reader.read_line(&mut first).is_err() { continue; }
+            loop {
+                let mut l = String::new();
+                let n = reader.read_line(&mut l).unwrap_or(0);
+                if n == 0 || l == "\r\n" || l == "\n" { break; }
+            }
+            let (ctype, body): (&str, Vec<u8>) = if first.contains(".tar.gz") {
+                ("application/gzip", tar_bytes.clone())
+            } else {
+                ("application/json", format!("{{\"tag_name\":\"v1.1.1\",\"assets\":[{{\"name\":\"airlock-linux-x86_64.tar.gz\",\"browser_download_url\":\"http://{addr}/airlock-linux-x86_64.tar.gz\"}}]}}").into_bytes())
+            };
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&body);
+        }
+    });
+    let out = Command::new(&exe)
+        .args(["update"])
+        .env("AIRLOCK_RELEASE_API_URL", format!("http://{addr}/latest"))
+        .output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("updated"), "stdout={stdout} stderr={stderr}");
+    let rerun = Command::new(&exe).arg("--version").output().unwrap();
+    assert!(String::from_utf8_lossy(&rerun.stdout).contains("1.1.1-fake"), "{rerun:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

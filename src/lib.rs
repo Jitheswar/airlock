@@ -14,6 +14,7 @@ pub mod sandbox;
 pub mod schema;
 pub mod session;
 pub mod tools;
+pub mod update;
 pub mod daemon;
 
 pub use error::{ToolError, TResult};
