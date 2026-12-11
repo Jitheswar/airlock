@@ -34,7 +34,9 @@ usage() {
   cat <<'HELP'
 Airlock installer
 
-  sh install.sh                     Install or update Airlock
+  sh install.sh                     Open the menu in a terminal
+  sh install.sh --menu              Always show the menu
+  sh install.sh --install           Install or update without prompting
   sh install.sh --uninstall         Remove the managed installation
   sh install.sh --help              Show this help
 
@@ -47,12 +49,52 @@ directory override, if any, that you used during installation.
 HELP
 }
 
-uninstall=${AIRLOCK_UNINSTALL:-0}
+menu() {
+  heading "Airlock setup"
+  step "Command  $entry"
+  if [ -f "$install/current-version" ]; then
+    current=$(head -n 1 "$install/current-version")
+    case "$current" in
+      *[!A-Za-z0-9.+-]*|'') step "Installed version unknown" ;;
+      *) step "Installed  $current" ;;
+    esac
+  fi
+  printf '\n'
+  step '1) Install or update Airlock'
+  step '2) Uninstall Airlock'
+  step '3) Exit'
+  printf '\n'
+  while :; do
+    printf 'Choose [1-3]  '
+    IFS= read -r choice || exit 0
+    case "$choice" in
+      1|i|install|update) action=install; return ;;
+      2|u|uninstall)
+        printf 'Remove managed binaries and keep settings and sessions? [y/N]  '
+        IFS= read -r answer || exit 0
+        case "$answer" in
+          y|Y|yes|YES|Yes) action=uninstall; return ;;
+          *) step 'Nothing removed'; exit 0 ;;
+        esac ;;
+      3|q|quit|exit) exit 0 ;;
+      *) step 'Enter 1, 2, or 3.' ;;
+    esac
+  done
+}
+
+action=install
 case "$#:${1:-}" in
-  0:) ;;
+  0:)
+    if [ "${AIRLOCK_UNINSTALL:-0}" = 1 ]; then
+      action=uninstall
+    elif [ -t 0 ] && [ -t 1 ]; then
+      menu
+    fi ;;
+  1:--menu) menu ;;
+  1:--install|1:--update) action=install ;;
   1:--help|1:-h) usage; exit 0 ;;
-  1:--uninstall) uninstall=1 ;;
-  *) printf 'Usage: sh install.sh [--uninstall | --help]\n' >&2; exit 2 ;;
+  1:--uninstall) action=uninstall ;;
+  *) printf 'Usage: sh install.sh [--menu | --install | --uninstall | --help]\n' >&2; exit 2 ;;
 esac
 
 managed_entry() {
@@ -61,7 +103,7 @@ managed_entry() {
   case "$destination" in "$launcher"|"$install"/releases/*/airlock) return 0 ;; *) return 1 ;; esac
 }
 
-if [ "$uninstall" = "1" ]; then
+if [ "$action" = uninstall ]; then
   heading "Airlock uninstall"
   if managed_entry; then
     rm -f "$entry"
@@ -117,7 +159,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 staged=$temporary/airlock
 
-heading "Airlock setup"
+heading "Installing Airlock"
 if [ "$version" = "latest" ]; then
   step "Finding the latest release"
   download https://api.github.com/repos/Jitheswar/airlock/releases/latest "$temporary/release.json" || die "could not fetch the latest published release. Retry or build from source with AIRLOCK_VERSION=main sh install.sh."

@@ -9,11 +9,12 @@ Airlock is a terminal coding agent that gives a model one tool: `exec(code)`. Th
 **Linux and macOS**
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/Jitheswar/airlock/main/install.sh &&
-  sh install.sh
+curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/Jitheswar/airlock/main/install.sh && sh install.sh
 ```
 
-Add the printed install directory to your `PATH` if needed.
+The `curl` command silently downloads the installer. If you already downloaded it, run `sh install.sh` to open the menu. Choose **1** to install or update, **2** to uninstall, or **3** to exit. Uninstall asks for confirmation and keeps settings and sessions.
+
+Use `sh install.sh --install` to skip the menu. With redirected input or output the installer defaults to a noninteractive install. Use `--menu` to force the menu. Add the printed install directory to your `PATH` if needed.
 
 **Windows PowerShell**
 

@@ -872,6 +872,17 @@ cp "$AIRLOCK_FIXTURE/${3##*/}" "$2"
             .env("AIRLOCK_VERSION","v1.2.2").env_remove("AIRLOCK_UNINSTALL");
         cmd
     };
+    let menu = |input: &[u8]| {
+        let mut child = install().arg("--menu").stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(menu(b"bad\n3\n").contains("Enter 1, 2, or 3"));
+    assert!(menu(b"").contains("2) Uninstall"));
+    assert!(!root.join("bin/airlock").exists());
     let metadata = root.join("latest");
     std::fs::write(&metadata, r#"{"tag_name":"main"}"#).unwrap();
     let invalid = install().env_remove("AIRLOCK_VERSION").output().unwrap();
@@ -898,6 +909,12 @@ cp "$AIRLOCK_FIXTURE/${3##*/}" "$2"
     let data = root.join("data/airlock");
     let state = data.join("keep-me");
     std::fs::write(&state, "user data").unwrap();
+    assert!(menu(b"1\n").contains("Installed Airlock"));
+    assert!(menu(b"2\n\n").contains("Nothing removed"));
+    assert!(exe.is_symlink());
+    assert!(menu(b"2\ny\n").contains("Removed managed binaries"));
+    assert!(!exe.is_symlink());
+    assert!(install().arg("--install").output().unwrap().status.success());
     let removed = install().arg("--uninstall").output().unwrap();
     assert!(removed.status.success(), "{removed:?}");
     assert!(String::from_utf8_lossy(&removed.stdout).contains("Settings and sessions kept"));
