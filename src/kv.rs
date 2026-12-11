@@ -99,6 +99,17 @@ pub struct Event {
     pub data: Value,
 }
 
+/// Release explicitly. On Unix a concurrent fork may briefly retain the
+/// same open file description even after the runner closes its descriptor.
+#[derive(Debug)]
+pub struct RunLock(fs::File);
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl SessionStore {
     pub fn open(root: &Path, id: &str) -> TResult<Self> {
         sanitize_id(id)?;
@@ -130,12 +141,12 @@ impl SessionStore {
     pub fn events_path(&self) -> PathBuf { self.dir.join("events.jsonl") }
     pub fn kv(&self) -> DiskKv { DiskKv::new(&self.dir) }
 
-    pub fn lock_run(&self) -> TResult<fs::File> {
+    pub fn lock_run(&self) -> TResult<RunLock> {
         let path = self.dir.join("run.lock");
         let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(&path).map_err(|e| session_io(&path, e))?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(RunLock(file)),
             Err(fs::TryLockError::WouldBlock) => Err(ToolError::retry(
                 "session_busy", format!("session {} is in use; wait or start a new session", self.id),
             )),
@@ -314,6 +325,17 @@ pub fn mask_observations(messages: &mut [Value], kv: &DiskKv, keep_recent: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn releasing_a_run_unlocks_even_with_a_duplicate_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(root.path(), "lock").unwrap();
+        let guard = store.lock_run().unwrap();
+        let _duplicate = guard.0.try_clone().unwrap();
+        assert_eq!(store.lock_run().unwrap_err().code, "session_busy");
+        drop(guard);
+        let _next = store.lock_run().unwrap();
+    }
+
     fn tmp() -> PathBuf {
         let p = std::env::temp_dir().join(format!("airlock-kv-test-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let _ = fs::remove_dir_all(&p);
