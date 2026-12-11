@@ -703,12 +703,15 @@ impl Default for SlashHelper {
 }
 
 impl SlashHelper {
-    fn arg_items(&self, cmd: &str) -> Vec<String> {
-        match cmd {
-            "model" | "login" => provider::catalogue().iter().map(|p| p.id.to_string()).collect(),
-            "resume" => airlock::kv::list_sessions(&self.root),
-            _ => Vec::new(),
-        }
+    fn arg_items(&self, cmd: &str) -> Vec<String> { completion_items(&self.root, cmd) }
+}
+
+/// Argument completion sources shared by Tab-completion and the popup menu.
+fn completion_items(root: &Path, cmd: &str) -> Vec<String> {
+    match cmd {
+        "model" | "login" => provider::catalogue().iter().map(|p| p.id.to_string()).collect(),
+        "resume" => airlock::kv::list_sessions(root),
+        _ => Vec::new(),
     }
 }
 
@@ -778,6 +781,374 @@ impl rustyline::Helper for SlashHelper {}
 impl rustyline::highlight::Highlighter for SlashHelper {}
 impl rustyline::validate::Validator for SlashHelper {}
 
+
+// ---------------------------------------------------------------------------
+// Live slash-menu line editor (TTY custom-editor path).
+//
+// Typing `/` immediately opens a navigable menu above the input box:
+// ↑/↓ (or Ctrl-P/Ctrl-N) move, Enter accepts (and runs no-arg commands
+// outright; arg-taking commands open their argument menu), Tab accepts
+// without running, Esc closes. While the menu is open the scroll region
+// shrinks so menu rows never overwrite transcript lines. Raw mode is
+// entered via `stty` save/restore on /dev/tty (Unix); elsewhere the
+// rustyline path above is used.
+// ---------------------------------------------------------------------------
+
+enum LineOutcome { Line(String), Cancelled, Eof }
+
+struct MenuItem { left: String, desc: String, insert: String, submit: bool, trail: bool }
+
+fn needs_arg(cmd: &str) -> bool { matches!(cmd, "resume" | "rewind" | "model" | "login" | "exec") }
+
+fn menu_items(root: &Path, line: &str) -> Vec<MenuItem> {
+    let Some(rest) = line.strip_prefix('/') else { return Vec::new() };
+    if !rest.contains(' ') {
+        return SLASH_COMMANDS.iter()
+            .filter(|(n, _, _)| n.starts_with(rest))
+            .map(|(n, u, d)| MenuItem {
+                left: u.to_string(), desc: d.to_string(),
+                insert: format!("/{n}"), submit: !needs_arg(n), trail: needs_arg(n),
+            })
+            .collect();
+    }
+    let (cmd, frag) = rest.split_once(' ').unwrap();
+    completion_items(root, cmd).into_iter()
+        .filter(|i| i.starts_with(frag))
+        .map(|i| {
+            let desc = match cmd {
+                "model" | "login" => provider::provider_info(&i)
+                    .map(|p| format!("default model {}", p.default_model)).unwrap_or_default(),
+                _ => "session".to_string(),
+            };
+            MenuItem { left: i.clone(), desc, insert: format!("/{cmd} {i}"), submit: true, trail: false }
+        })
+        .collect()
+}
+
+struct RawTerm { saved: String }
+
+impl RawTerm {
+    fn available() -> bool { Self::enter().is_some() }
+    fn enter() -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+            let out = std::process::Command::new("stty").arg("-g").stdin(tty.try_clone().ok()?).output().ok()?;
+            if !out.status.success() { return None; }
+            let saved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let st = std::process::Command::new("stty")
+                .args(["-icanon", "-echo", "-isig", "min", "0", "time", "1"]).stdin(tty).status().ok()?;
+            if !st.success() { return None; }
+            Some(Self { saved })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+    fn restore(saved: &str) {
+        #[cfg(unix)]
+        {
+            if let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") {
+                let _ = std::process::Command::new("stty").arg(saved).stdin(tty).status();
+            }
+        }
+        #[cfg(not(unix))]
+        { let _ = saved; }
+    }
+}
+
+impl Drop for RawTerm {
+    fn drop(&mut self) { Self::restore(&self.saved); }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Key { Char(char), Enter, Backspace, Delete, Left, Right, Up, Down, Home, End,
+           Tab, Esc, CtrlC, CtrlD, CtrlU, CtrlW, CtrlK, CtrlA, CtrlE, CtrlN, CtrlP, Unknown }
+
+struct KeyReader {
+    tty: std::fs::File,
+    buf: std::collections::VecDeque<u8>,
+}
+
+impl KeyReader {
+    fn fill(&mut self) -> bool {
+        use std::io::Read as _;
+        let mut chunk = [0u8; 128];
+        match self.tty.read(&mut chunk) {
+            Ok(0) => false, // VTIME timeout (min 0): no input yet
+            Ok(n) => { self.buf.extend(&chunk[..n]); true }
+            Err(_) => false,
+        }
+    }
+    fn byte(&mut self) -> Option<u8> {
+        loop {
+            if let Some(b) = self.buf.pop_front() { return Some(b); }
+            if !self.fill() { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        }
+    }
+    fn byte_timeout(&mut self) -> Option<u8> {
+        if let Some(b) = self.buf.pop_front() { return Some(b); }
+        if self.fill() { self.buf.pop_front() } else { None }
+    }
+    fn next_key(&mut self) -> Key {
+        let Some(b) = self.byte() else { return Key::Unknown };
+        match b {
+            0x0d | 0x0a => Key::Enter,
+            0x09 => Key::Tab,
+            0x7f | 0x08 => Key::Backspace,
+            0x03 => Key::CtrlC,
+            0x04 => Key::CtrlD,
+            0x01 => Key::CtrlA,
+            0x05 => Key::CtrlE,
+            0x0b => Key::CtrlK,
+            0x0e => Key::CtrlN,
+            0x10 => Key::CtrlP,
+            0x15 => Key::CtrlU,
+            0x17 => Key::CtrlW,
+            0x1b => self.escape_key(),
+            _ if b < 0x20 => Key::Unknown,
+            _ => {
+                // UTF-8 sequence (b is the leading byte)
+                let need = if b >= 0xf0 { 3 } else if b >= 0xe0 { 2 } else if b >= 0xc0 { 1 } else { 0 };
+                let mut bytes = vec![b];
+                for _ in 0..need {
+                    match self.byte() { Some(x) => bytes.push(x), None => break }
+                }
+                match std::str::from_utf8(&bytes).ok().and_then(|s| s.chars().next()) {
+                    Some(c) => Key::Char(c),
+                    None => Key::Unknown,
+                }
+            }
+        }
+    }
+    fn escape_key(&mut self) -> Key {
+        let Some(b2) = self.byte_timeout() else { return Key::Esc };
+        match b2 {
+            b'[' => {
+                // CSI: params until final byte 0x40..=0x7e
+                let mut params = String::new();
+                let mut fin = 0u8;
+                for _ in 0..8 {
+                    match self.byte_timeout() {
+                        Some(x) if (0x40..=0x7e).contains(&x) => { fin = x; break; }
+                        Some(x) => params.push(x as char),
+                        None => break,
+                    }
+                }
+                match (fin, params.as_str()) {
+                    (b'A', _) => Key::Up,
+                    (b'B', _) => Key::Down,
+                    (b'C', _) => Key::Right,
+                    (b'D', _) => Key::Left,
+                    (b'H', _) => Key::Home,
+                    (b'F', _) => Key::End,
+                    (b'~', "3") => Key::Delete,
+                    (b'~', "1") | (b'~', "7") => Key::Home,
+                    (b'~', "4") | (b'~', "8") => Key::End,
+                    _ => Key::Unknown,
+                }
+            }
+            b'O' => match self.byte_timeout() {
+                Some(b'A') => Key::Up,
+                Some(b'B') => Key::Down,
+                Some(b'C') => Key::Right,
+                Some(b'D') => Key::Left,
+                Some(b'H') => Key::Home,
+                Some(b'F') => Key::End,
+                _ => Key::Unknown,
+            },
+            _ => Key::Unknown, // Alt+key: ignore
+        }
+    }
+}
+
+fn clear_menu_band(rows: u16, prev_menu_h: u16) {
+    let (rb, r1, ..) = box_rows(rows);
+    let mut out = format!("\u{1b}[1;{rb}r");
+    let mut r = r1 - prev_menu_h;
+    while r < r1 { out.push_str(&format!("\u{1b}[{r};1H\u{1b}[2K")); r += 1; }
+    print!("{out}");
+    let _ = std::io::stdout().flush();
+}
+
+fn read_line_boxed(root: &Path, status: &str, history: &mut Vec<String>) -> LineOutcome {
+    let _raw = match RawTerm::enter() { Some(g) => g, None => return LineOutcome::Eof };
+    let tty = match std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") {
+        Ok(f) => f,
+        Err(_) => return LineOutcome::Eof,
+    };
+    let mut reader = KeyReader { tty, buf: std::collections::VecDeque::new() };
+    let (cols, rows) = term_size();
+    let (_, r1, inp, r2, st_row) = box_rows(rows);
+    let mut chars: Vec<char> = Vec::new();
+    let mut cursor: usize = 0;
+    let mut sel: usize = 0;
+    let mut prev_menu_h: u16 = 0;
+    let mut menu_suppressed = false;
+    let mut hist_idx: Option<usize> = None;
+    let mut draft = String::new();
+
+    let line_str = |chars: &Vec<char>| chars.iter().collect::<String>();
+    let current_items = |chars: &Vec<char>, cursor: usize, suppressed: bool, root: &Path| -> Vec<MenuItem> {
+        if suppressed || cursor != chars.len() { return Vec::new(); }
+        menu_items(root, &line_str(chars))
+    };
+
+    macro_rules! render {
+        () => {{
+            let items = current_items(&chars, cursor, menu_suppressed, root);
+            if sel >= items.len() { sel = 0; }
+            let menu_h = items.len().min(8) as u16;
+            let rule = "─".repeat(cols as usize);
+            let mut out = String::new();
+            let region_bottom = if menu_h > 0 { r1 - menu_h - 1 } else { box_rows(rows).0 };
+            out.push_str(&format!("\u{1b}[1;{region_bottom}r"));
+            // clear the band the menu may have occupied last render
+            let mut r = r1 - prev_menu_h;
+            while r < r1 { out.push_str(&format!("\u{1b}[{r};1H\u{1b}[2K")); r += 1; }
+            if menu_h > 0 {
+                let start = sel.saturating_sub((menu_h as usize) - 1);
+                let top = r1 - menu_h;
+                for vis in 0..menu_h as usize {
+                    let idx = start + vis;
+                    let it = &items[idx];
+                    let gutter = if idx == sel { "› " } else { "  " };
+                    let mut text = format!("{gutter}{:<26} {}", it.left, it.desc);
+                    if vis == 0 && start > 0 { text.push_str("  ↑"); }
+                    if vis + 1 == menu_h as usize && start + (menu_h as usize) < items.len() { text.push_str("  ↓"); }
+                    let text: String = text.chars().take((cols as usize).saturating_sub(1)).collect();
+                    if idx == sel {
+                        out.push_str(&format!("\u{1b}[{};1H\u{1b}[2K\u{1b}[7m{}\u{1b}[27m", top + vis as u16, text));
+                    } else {
+                        out.push_str(&format!("\u{1b}[{};1H\u{1b}[2K{}", top + vis as u16, dim(&text)));
+                    }
+                }
+            }
+            // input window (horizontal scroll for long lines)
+            let avail = (cols as usize).saturating_sub(2).max(1);
+            let win_start = if cursor < avail { 0 } else { cursor - avail + 1 };
+            let shown: String = chars.iter().skip(win_start).take(avail).collect();
+            let cursor_col = 2 + (cursor - win_start) as u16;
+            out.push_str(&format!("\u{1b}[{r1};1H\u{1b}[2K{rule}"));
+            out.push_str(&format!("\u{1b}[{inp};1H\u{1b}[2K {shown}"));
+            out.push_str(&format!("\u{1b}[{r2};1H\u{1b}[2K{rule}"));
+            let label = format!(" {status} ");
+            let pad = (cols as usize).saturating_sub(label.chars().count());
+            out.push_str(&format!("\u{1b}[{st_row};1H\u{1b}[2K{}{}", " ".repeat(pad), dim(&label)));
+            out.push_str(&format!("\u{1b}[{inp};{cursor_col}H"));
+            print!("{out}");
+            let _ = std::io::stdout().flush();
+            prev_menu_h = menu_h;
+        }};
+    }
+
+    render!();
+    loop {
+        let key = reader.next_key();
+        let items = current_items(&chars, cursor, menu_suppressed, root);
+        match key {
+            Key::Char(c) => {
+                chars.insert(cursor, c);
+                cursor += 1;
+                sel = 0;
+                menu_suppressed = false;
+                hist_idx = None;
+            }
+            Key::Backspace => {
+                if cursor > 0 { chars.remove(cursor - 1); cursor -= 1; }
+                sel = 0; menu_suppressed = false; hist_idx = None;
+            }
+            Key::Delete => { if cursor < chars.len() { chars.remove(cursor); } }
+            Key::Left => { cursor = cursor.saturating_sub(1); }
+            Key::Right => { cursor = (cursor + 1).min(chars.len()); }
+            Key::Home | Key::CtrlA => cursor = 0,
+            Key::End | Key::CtrlE => cursor = chars.len(),
+            Key::Up | Key::CtrlP => {
+                if !items.is_empty() {
+                    sel = (sel + items.len() - 1) % items.len();
+                } else if !history.is_empty() {
+                    let next = match hist_idx {
+                        None => { draft = line_str(&chars); history.len() - 1 }
+                        Some(0) => 0,
+                        Some(i) => i - 1,
+                    };
+                    hist_idx = Some(next);
+                    chars = history[next].chars().collect();
+                    cursor = chars.len(); sel = 0;
+                }
+            }
+            Key::Down | Key::CtrlN => {
+                if !items.is_empty() {
+                    sel = (sel + 1) % items.len();
+                } else if let Some(i) = hist_idx {
+                    if i + 1 < history.len() {
+                        hist_idx = Some(i + 1);
+                        chars = history[i + 1].chars().collect();
+                    } else {
+                        hist_idx = None;
+                        chars = draft.chars().collect();
+                    }
+                    cursor = chars.len(); sel = 0;
+                }
+            }
+            Key::Tab => {
+                if let Some(it) = items.get(sel) {
+                    let mut s = it.insert.clone();
+                    if it.trail { s.push(' '); }
+                    chars = s.chars().collect();
+                    cursor = chars.len(); sel = 0; menu_suppressed = false;
+                }
+            }
+            Key::Enter => {
+                if let Some(it) = items.get(sel) {
+                    if it.submit {
+                        let line = it.insert.clone();
+                        clear_menu_band(rows, prev_menu_h);
+                        if !line.is_empty() && history.last() != Some(&line) { history.push(line.clone()); }
+                        return LineOutcome::Line(line);
+                    }
+                    let mut s = it.insert.clone();
+                    if it.trail { s.push(' '); }
+                    chars = s.chars().collect();
+                    cursor = chars.len(); sel = 0; menu_suppressed = false;
+                } else {
+                    let line = line_str(&chars);
+                    clear_menu_band(rows, prev_menu_h);
+                    if !line.is_empty() && history.last() != Some(&line) { history.push(line.clone()); }
+                    return LineOutcome::Line(line);
+                }
+            }
+            Key::Esc => {
+                if menu_suppressed || items.is_empty() {
+                    chars.clear(); cursor = 0; sel = 0;
+                }
+                menu_suppressed = true;
+            }
+            Key::CtrlC => {
+                clear_menu_band(rows, prev_menu_h);
+                return LineOutcome::Cancelled;
+            }
+            Key::CtrlD => {
+                if chars.is_empty() {
+                    clear_menu_band(rows, prev_menu_h);
+                    return LineOutcome::Eof;
+                }
+                if cursor < chars.len() { chars.remove(cursor); }
+            }
+            Key::CtrlU => { chars.clear(); cursor = 0; sel = 0; }
+            Key::CtrlK => chars.truncate(cursor),
+            Key::CtrlW => {
+                while cursor > 0 && chars[cursor - 1] == ' ' { chars.remove(cursor - 1); cursor -= 1; }
+                while cursor > 0 && chars[cursor - 1] != ' ' { chars.remove(cursor - 1); cursor -= 1; }
+                sel = 0;
+            }
+            Key::Unknown => {}
+        }
+        render!();
+    }
+}
+
 fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: bool, deadline_ms: u64) -> anyhow::Result<()> {
     let tty_mode = repl_tty_mode();
     let had_existing = latest_session(root).is_some();
@@ -792,6 +1163,22 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
     let mut rl = rustyline::Editor::<SlashHelper, rustyline::history::FileHistory>::new().map_err(|e| anyhow::anyhow!("terminal init: {e}"))?;
     rl.set_helper(Some(SlashHelper { root: root.to_path_buf() }));
     let _ = rl.load_history(&hist_path);
+    // TTY sessions use the live slash-menu editor when raw mode via stty
+    // is available (Unix); its history mirrors the rustyline file.
+    let custom_editor = tty_mode && RawTerm::available();
+    let mut hist_vec: Vec<String> = Vec::new();
+    if custom_editor {
+        if let Ok(text) = std::fs::read_to_string(&hist_path) {
+            let mut lines = text.lines();
+            let first = lines.next().unwrap_or("");
+            let rest: Vec<String> = lines.map(|l| l.to_string()).collect();
+            hist_vec = if first == "#V2" { rest } else {
+                let mut v = vec![first.to_string()];
+                v.extend(rest);
+                v.into_iter().filter(|l| !l.is_empty()).collect()
+            };
+        }
+    }
 
     if tty_mode {
         let (cols, rows) = term_size();
@@ -819,25 +1206,44 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
         let mut input = String::new();
         // backslash continuation for multi-line prompts
         loop {
-            let this_prompt: &str = if tty_mode && !input.is_empty() {
-                // continuation lines are typed in the transcript area;
-                // the box redraws once the full prompt is submitted
-                enter_transcript(term_size().1);
-                "↳ "
-            } else { &prompt_str };
-            let line = match rl.readline(this_prompt) {
-                Ok(l) => l,
-                Err(rustyline::error::ReadlineError::Interrupted) => {
-                    if tty_mode { enter_transcript(term_size().1); }
-                    println!("{}", dim("cancelled — Ctrl-D or /quit to exit"));
-                    input.clear(); break;
+            let line_opt: Option<String> = if custom_editor {
+                let status = status_label(&providers, vault, &profiles);
+                match read_line_boxed(root, &status, &mut hist_vec) {
+                    LineOutcome::Line(l) => Some(l),
+                    LineOutcome::Cancelled => {
+                        enter_transcript(term_size().1);
+                        println!("{}", dim("cancelled — Ctrl-D or /quit to exit"));
+                        input.clear();
+                        None
+                    }
+                    LineOutcome::Eof => {
+                        enter_transcript(term_size().1);
+                        println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(());
+                    }
                 }
-                Err(rustyline::error::ReadlineError::Eof) => {
-                    if tty_mode { enter_transcript(term_size().1); }
-                    println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(());
+            } else {
+                let this_prompt: &str = if tty_mode && !input.is_empty() {
+                    // continuation lines are typed in the transcript area;
+                    // the box redraws once the full prompt is submitted
+                    enter_transcript(term_size().1);
+                    "↳ "
+                } else { &prompt_str };
+                match rl.readline(this_prompt) {
+                    Ok(l) => Some(l),
+                    Err(rustyline::error::ReadlineError::Interrupted) => {
+                        if tty_mode { enter_transcript(term_size().1); }
+                        println!("{}", dim("cancelled — Ctrl-D or /quit to exit"));
+                        input.clear();
+                        None
+                    }
+                    Err(rustyline::error::ReadlineError::Eof) => {
+                        if tty_mode { enter_transcript(term_size().1); }
+                        println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(());
+                    }
+                    Err(e) => { eprintln!("input error: {e}"); let _ = rl.save_history(&hist_path); return Ok(()); }
                 }
-                Err(e) => { eprintln!("input error: {e}"); let _ = rl.save_history(&hist_path); return Ok(()); }
             };
+            let Some(line) = line_opt else { break };
             let cont = line.ends_with('\\') && !line.ends_with("\\\\");
             if !input.is_empty() { input.push('\n'); }
             input.push_str(if cont { &line[..line.len() - 1] } else { &line });
@@ -1188,6 +1594,34 @@ mod tests {
         // non-slash lines complete nothing
         let (_, cands) = super::slash_complete(&dir, "hello");
         assert!(cands.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_items_filter_and_accept_semantics() {
+        let dir = std::env::temp_dir().join(format!("airlock-menu-{}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join(".airlock/sessions/aaa-one")).unwrap();
+        // bare "/" → every command, help first, quit last
+        let items = super::menu_items(&dir, "/");
+        assert_eq!(items.len(), super::SLASH_COMMANDS.len());
+        assert_eq!(items.first().unwrap().insert, "/help");
+        assert_eq!(items.last().unwrap().insert, "/quit");
+        // no-arg commands submit on Enter; arg commands trail a space
+        let s = super::menu_items(&dir, "/sessions");
+        assert!(s[0].submit && !s[0].trail);
+        let m = super::menu_items(&dir, "/mo");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].insert, "/model");
+        assert!(!m[0].submit && m[0].trail, "arg commands fill + trail a space, menu reopens for args");
+        // argument menus
+        let prov = super::menu_items(&dir, "/model an");
+        assert!(prov.iter().any(|i| i.insert == "/model anthropic" && i.submit));
+        let sess = super::menu_items(&dir, "/resume a");
+        assert_eq!(sess.len(), 1);
+        assert_eq!(sess[0].insert, "/resume aaa-one");
+        // plain text opens no menu
+        assert!(super::menu_items(&dir, "hello").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -126,7 +126,7 @@ default; add `--new` for a fresh one. You can also pick/failover providers mid-f
 | Type this | What happens |
 |---|---|
 | anything else | sent to the model as your prompt |
-| `/help` (or just `/`) | list all commands — type `/` + Tab to complete, providers/sessions complete too |
+| `/help` (or just `/`) | just type `/`: a navigable command menu opens above the input (↑/↓ + Enter; `/model` then offers providers, `/resume` your sessions) |
 | `/new` | start a fresh session |
 | `/sessions` · `/resume <id>` | browse / jump back into a conversation |
 | `/rewind <turn>` | undo the workspace to that turn's snapshot |
