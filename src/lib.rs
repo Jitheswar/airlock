@@ -15,6 +15,7 @@ pub mod schema;
 pub mod session;
 pub mod tools;
 pub mod update;
+#[cfg(unix)]
 pub mod daemon;
 
 pub use error::{ToolError, TResult};

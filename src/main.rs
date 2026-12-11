@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
 use airlock::daemon::{self, DaemonState};
 use airlock::error::TResult;
 use airlock::kv::SessionStore;
@@ -6,11 +7,15 @@ use airlock::provider::{self, Vault};
 use airlock::sandbox::{Sandbox, SandboxLimits};
 use airlock::session::{git_rewind, install_agent_runner, Runner};
 use airlock::tools::Broker;
+#[cfg(unix)]
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 
 const MAX_TURNS: usize = 25;
 
@@ -117,6 +122,7 @@ fn print_providers(vault: &Vault) {
     }
 }
 
+#[allow(unreachable_code)] // cfg-gated daemon arms diverge on some platforms
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let root = root_path(&cli);
@@ -150,16 +156,24 @@ fn run() -> anyhow::Result<()> {
         }
         Some(Cmd::Exec { code, session, daemon: sock }) => {
             if let Some(sock) = sock {
-                if !sock.exists() { spawn_daemon(&root, &cli.hitl, sock); }
-                let resp = daemon::client_request(sock, &json!({"method":"exec","params":{"code":code,"session":session.clone().unwrap_or_else(|| "cli".into())}}),
-                    |hitl| {
-                        eprintln!("[HITL] {} — {}", hitl["tool"], hitl["reason"]);
-                        let mut s = String::new();
-                        let _ = std::io::stdin().read_line(&mut s);
-                        matches!(s.trim().to_lowercase().as_str(), "y" | "yes")
-                    }).map_err(|e| anyhow::anyhow!(e))?;
-                println!("{resp}");
-                return Ok(());
+                #[cfg(not(unix))]
+                {
+                    let _ = sock;
+                    anyhow::bail!("the socket daemon is Unix-only; on Windows airlock runs in-process (drop --daemon)");
+                }
+                #[cfg(unix)]
+                {
+                    if !sock.exists() { spawn_daemon(&root, &cli.hitl, sock); }
+                    let resp = daemon::client_request(sock, &json!({"method":"exec","params":{"code":code,"session":session.clone().unwrap_or_else(|| "cli".into())}}),
+                        |hitl| {
+                            eprintln!("[HITL] {} — {}", hitl["tool"], hitl["reason"]);
+                            let mut s = String::new();
+                            let _ = std::io::stdin().read_line(&mut s);
+                            matches!(s.trim().to_lowercase().as_str(), "y" | "yes")
+                        }).map_err(|e| anyhow::anyhow!(e))?;
+                    println!("{resp}");
+                    return Ok(());
+                }
             }
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => SessionStore::create(&root)? };
             let broker = Broker::new(root.clone(), airlock::approver_from_policy(&cli.hitl));
@@ -213,6 +227,14 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Daemon { socket }) => {
+            #[cfg(not(unix))]
+            {
+                let _ = socket;
+                eprintln!("airlock __daemon: the socket daemon is Unix-only; airlock runs in-process on Windows");
+                return Ok(());
+            }
+            #[cfg(unix)]
+            {
             let approver = match cli.hitl.as_str() {
                 "allow" => airlock::allow_approver(),
                 "deny" => airlock::deny_approver(),
@@ -226,6 +248,7 @@ fn run() -> anyhow::Result<()> {
             });
             let sock = socket.clone().unwrap_or_else(airlock::default_socket_path);
             daemon::serve(&sock, state).map_err(|e| anyhow::anyhow!(e))?;
+            }
             Ok(())
         }
         None => {
@@ -491,6 +514,7 @@ fn run_turns(root: &Path, hitl: &str, store: SessionStore, prompt: &str, provide
     run_turns_observed(root, hitl, store, prompt, providers, max_turns, vault, None)
 }
 
+#[cfg(unix)]
 fn spawn_daemon(root: &Path, hitl: &str, sock: &Path) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("airlock"));
     let _ = std::process::Command::new(exe)
