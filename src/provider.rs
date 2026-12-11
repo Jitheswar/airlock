@@ -11,7 +11,6 @@
 use crate::error::{ToolError, TResult};
 use crate::ir::{compile, parse_response, CompileOpts, Effort, Msg, Speed, ThinkingMode, WireKind};
 use serde::Serialize;
-type StreamObserver<'a> = dyn Fn(Option<&str>) + 'a;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
@@ -86,7 +85,9 @@ pub fn wire_for(provider: &str, default: WireKind, model: &str, base: &str) -> W
     }
 }
 
-#[derive(Debug, Clone)]
+type StreamObserver<'a> = dyn Fn(Option<&str>) + 'a;
+
+#[derive(Clone)]
 pub struct Endpoint {
     pub provider: String,
     pub kind: WireKind,
@@ -96,6 +97,13 @@ pub struct Endpoint {
     pub api_key: String,
     /// Capability matrix for this exact model (registry-resolved).
     pub caps: ProviderCapabilities,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint").field("provider", &self.provider)
+            .field("model", &self.model).field("kind", &self.kind).finish_non_exhaustive()
+    }
 }
 
 impl Endpoint {
@@ -167,17 +175,32 @@ pub struct ReqwestTransport {
     client: OnceLock<TResult<reqwest::blocking::Client>>,
 }
 
+impl ReqwestTransport {
+    fn send(&self, url: &str, body: &Value, headers: &[(String, String)], timeout: Duration)
+        -> TResult<reqwest::blocking::Response>
+    {
+        let error = |e: reqwest::Error| ToolError::retry("provider_http", e.without_url().to_string());
+        // Custom key headers and prompt bodies must stay on the configured endpoint.
+        let client = self.client.get_or_init(|| reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none()).build().map_err(error))
+            .as_ref().map_err(Clone::clone)?;
+        let mut req = client.post(url).timeout(timeout);
+        for (k, v) in headers { req = req.header(k.as_str(), v.as_str()); }
+        let response = req.json(body).send().map_err(error)?;
+        if response.status().is_redirection() {
+            return Err(ToolError::new("provider_redirect", "configure the final provider URL directly"));
+        }
+        Ok(response)
+    }
+}
+
 impl HttpTransport for ReqwestTransport {
     fn post_json(&self, url: &str, body: &Value, headers: &[(String, String)]) -> TResult<(u16, Value, String)> {
         self.post_json_with_timeout(url, body, headers, Duration::from_secs(600))
     }
     fn post_json_with_timeout(&self, url: &str, body: &Value, headers: &[(String, String)], timeout: Duration) -> TResult<(u16, Value, String)> {
         let error = |e: reqwest::Error| ToolError::retry("provider_http", e.without_url().to_string());
-        let client = self.client.get_or_init(|| reqwest::blocking::Client::builder().build().map_err(error))
-            .as_ref().map_err(Clone::clone)?;
-        let mut req = client.post(url).timeout(timeout);
-        for (k, v) in headers { req = req.header(k.as_str(), v.as_str()); }
-        let response = req.json(body).send().map_err(error)?;
+        let response = self.send(url, body, headers, timeout)?;
         let status = response.status().as_u16();
         let text = response.text().map_err(error)?;
         let parsed = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -186,8 +209,6 @@ impl HttpTransport for ReqwestTransport {
 
     fn post_stream(&self, request: StreamRequest<'_>) -> TResult<(u16, Value, String)> {
         let error = |e: reqwest::Error| ToolError::retry("provider_http", e.without_url().to_string());
-        let client = self.client.get_or_init(|| reqwest::blocking::Client::builder().build().map_err(error))
-            .as_ref().map_err(Clone::clone)?;
         let mut body = request.body.clone();
         let url = if request.kind == WireKind::Gemini {
             request.url.replace(":generateContent", ":streamGenerateContent?alt=sse")
@@ -195,9 +216,7 @@ impl HttpTransport for ReqwestTransport {
             body["stream"] = true.into();
             request.url.to_owned()
         };
-        let mut req = client.post(url).timeout(request.timeout);
-        for (k, v) in request.headers { req = req.header(k.as_str(), v.as_str()); }
-        let response = req.json(&body).send().map_err(error)?;
+        let response = self.send(&url, &body, request.headers, request.timeout)?;
         let status = response.status().as_u16();
         if response.status().is_success()
             && response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
@@ -375,6 +394,7 @@ impl ProviderChain {
                     if opts.deadline.is_some_and(|d| Instant::now() >= d) {
                         return Err(ToolError::new("deadline", "provider request reached the prompt deadline"));
                     }
+                    if !e.retryable { return Err(e); }
                     last_err = Some(e);
                     self.cool(idx, 10);
                     if idx + 1 < self.endpoints.len() {
