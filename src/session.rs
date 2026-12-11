@@ -71,6 +71,25 @@ pub fn apply_exec_meter(out: &mut SandboxOutcome, turn: usize, deadline_ms: u64,
     out.ledger.push(status);
 }
 
+/// Measure the same serialized bytes as the event representation without
+/// building a temporary JSON tree and string for every historical message.
+fn history_size(messages: &[Msg]) -> usize {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut counter = Counter::default();
+    for message in messages {
+        serde_json::to_writer(&mut counter, message).expect("canonical message is serializable");
+    }
+    counter.0
+}
+
 pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
     let mut out = Vec::new();
     for ev in events {
@@ -243,7 +262,8 @@ impl Runner {
         let cm = ContextManager::new(kv.clone());
         broker.set_context_manager(cm.clone());
         self.store.append("user", json!({"text": prompt}))?;
-        let mut history = events_to_history(&self.store.read_all()?);
+        let mut history = events_to_history(&events);
+        history.push(Msg::user(prompt));
         let mut signatures = self.signatures_for_prompt();
         if self.boundary == Boundary::FullAccess {
             signatures.push("Full access: shell runs as the user with network and no approval. Explicit file paths may leave the workspace. Rewind covers only eligible workspace files.".into());
@@ -263,6 +283,7 @@ impl Runner {
         let mut session_cost = events.iter().filter(|e| e.kind == "assistant").try_fold(0.0, |sum, event| {
             event.data["estimated_cost"].as_f64().map(|cost| sum + cost)
         });
+        drop(events);
         let mut completed = false;
         let threshold = if routing.self_manage_context { CONTEXT_HARD_LIMIT_CHARS } else { CONTEXT_HIGH_WATER_CHARS };
 
@@ -274,18 +295,20 @@ impl Runner {
             // Drain live steering notes without cancelling in-flight work.
             let notes: Vec<String> = self.steering.drain()?.into_iter().map(|n| n.text).collect();
             if !notes.is_empty() {
-                for n in &notes { self.store.append("steering", json!({"text": n}))?; }
-                history = events_to_history(&self.store.read_all()?);
+                for note in notes {
+                    self.store.append("steering", json!({"text": note}))?;
+                    history.push(Msg::user(&format!("[steering] {note}")));
+                }
             }
             let mut msgs = vec![Msg::system(sys_prompt)];
             msgs.extend(history.iter().cloned());
             // Model-managed pruning: replace stale outputs with load() refs.
             cm.apply(&mut msgs);
-            let joined: usize = msgs.iter().map(|m| m.to_value().to_string().len()).sum();
+            let mut ctx_chars = history_size(&msgs);
             // Automatic masking is only an edge-of-window fallback: guided
             // profiles use the high-water mark; self-managing frontier
             // profiles only fall back at the hard limit.
-            if joined > threshold {
+            if ctx_chars > threshold {
                 let mut vals: Vec<Value> = msgs.iter().map(|m| m.to_value()).collect();
                 let n = mask_observations(&mut vals, &kv, 2)?;
                 if n > 0 { self.store.append("masking", json!({"masked": n, "fallback": true}))?; }
@@ -293,6 +316,7 @@ impl Runner {
                 if msgs.first().map(|m| m.role) != Some(Role::System) {
                     msgs.insert(0, Msg::system(sys_prompt));
                 }
+                ctx_chars = history_size(&msgs);
             }
             let turn_no = (turn - start_turn + 1) as usize;
             let route: Route = routing.decide(signal);
@@ -323,7 +347,7 @@ impl Runner {
             };
             estimated_cost = estimated_cost.zip(response.estimated_cost).map(|(total, next)| total + next);
             clock.meter = ResourceMeter {
-                ctx_chars: msgs.iter().map(|m| m.to_value().to_string().len()).sum(),
+                ctx_chars,
                 ctx_limit: threshold,
                 cache_hit_rate: response.usage.as_ref().and_then(|u| u.cache_rate()),
                 cost_usd: estimated_cost,
@@ -650,6 +674,17 @@ mod tests {
         let wire = reqs[1].to_string();
         assert!(wire.ends_with(&format!("{}\"", sig.replace('"', "\\\""))) || wire.contains(sig), "meter reaches the wire");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_size_matches_canonical_bytes_with_escaping_and_unicode() {
+        let messages = [
+            Msg::system("instructions"),
+            Msg::user("λ\n\"quoted\""),
+            Msg::tool_result("call", json!({"texts":["a\tb", "🚀"]}), false),
+        ];
+        let canonical: usize = messages.iter().map(|m| m.to_value().to_string().len()).sum();
+        assert_eq!(history_size(&messages), canonical);
     }
 
     #[test]
