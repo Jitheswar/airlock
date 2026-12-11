@@ -27,6 +27,7 @@ enum Entry {
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Choose provider or model"),
+    ("/login", "Subscription or API key"),
     ("/access", "Change access for this process"),
     ("/tier", "Choose routing tier"),
     ("/effort", "Choose reasoning effort"),
@@ -35,7 +36,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/rewind", "Restore a workspace snapshot"),
     ("/status", "Show session and workspace status"),
     ("/trust", "Trust workspace configuration"),
-    ("/login", "Sign in with subscription or API key"),
     ("/clear", "Clear the transcript view"),
     ("/quit", "Exit Airlock"),
 ];
@@ -265,6 +265,10 @@ impl Screen {
             Constraint::Length(1),
         ])
         .areas(frame.area());
+        let choices = self.choices();
+        let rows = choices.len().min(usize::from(view.height));
+        let [history, menu] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(rows as u16)]).areas(view);
         let mut lines = Vec::new();
         if self.entries.is_empty() {
             lines.push(Line::from(
@@ -294,42 +298,45 @@ impl Screen {
             lines.push(Line::styled("Airlock", bold));
             lines.extend(markdown(&self.response));
         }
-        let choices = self.choices();
-        if !choices.is_empty() {
+        // Keep one row per choice. Wrapping a long description in the
+        // transcript could push the selected item off a narrow screen.
+        if rows > 0 {
             let selected = self.selected.min(choices.len() - 1);
-            let count = usize::from(view.height.saturating_sub(1)).max(1);
-            let first = (selected + 1).saturating_sub(count);
-            lines.extend(choices.iter().enumerate().skip(first).take(count).map(
-                |(index, (command, desc))| {
+            let first = (selected + 1).saturating_sub(rows);
+            let items: Vec<_> = choices
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(rows)
+                .map(|(index, (command, desc))| {
+                    let name = safe(command);
                     let text = if desc.is_empty() {
-                        safe(command)
+                        name
+                    } else if menu.width < 40 && command.starts_with("sub:") {
+                        format!("{name}  subscription")
                     } else {
-                        format!("{command}  {desc}")
+                        format!("{name}  {desc}")
                     };
                     if index == selected {
                         Line::styled(format!("› {text}"), bold)
                     } else {
                         Line::from(format!("  {text}"))
                     }
-                },
-            ));
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(items), menu);
         }
         let transcript = Paragraph::new(lines).wrap(Wrap { trim: false });
         let end = transcript
-            .line_count(view.width)
-            .saturating_sub(usize::from(view.height));
+            .line_count(history.width)
+            .saturating_sub(usize::from(history.height));
         let mut end = u16::try_from(end).unwrap_or(u16::MAX);
-        frame.render_widget(
-            transcript.scroll((
-                if !choices.is_empty() {
-                    end
-                } else {
-                    self.scroll.unwrap_or(end).min(end)
-                },
-                0,
-            )),
-            view,
-        );
+        let offset = if rows > 0 {
+            end
+        } else {
+            self.scroll.unwrap_or(end).min(end)
+        };
+        frame.render_widget(transcript.scroll((offset, 0)), history);
         if let Some((request, _)) = self.approvals.front() {
             let [title, args, actions] = Layout::vertical([
                 Constraint::Length(1),
@@ -1009,6 +1016,30 @@ mod tests {
         screen.paste("a\ny");
         assert!(screen.input.is_empty());
         assert!(answer.try_recv().is_err());
+    }
+
+    #[test]
+    fn narrow_picker_keeps_selected_subscription_visible() {
+        let mut terminal = Terminal::new(TestBackend::new(27, 9)).unwrap();
+        for command in ["/login", "/model"] {
+            let screen = Screen {
+                picker: Some(Picker {
+                    command: command.into(),
+                    options: provider_choices(),
+                }),
+                ..Screen::default()
+            };
+            let frame = terminal
+                .draw(|frame| {
+                    screen.draw(frame, "model");
+                })
+                .unwrap();
+            let first: String = frame.buffer.content[..27]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(first.contains("› sub:claude  subscription"), "{first}");
+        }
     }
 
     #[test]
