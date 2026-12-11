@@ -110,7 +110,8 @@ function Invoke-AirlockInstaller {
     } else {
       Say "  y  Install airlock (default)"
     }
-    Say "  n  Do nothing`n"
+    Say "  n  Do nothing"
+    Say "  (single keypress — no Enter needed)`n"
     $Key = Read-MenuKey
     switch ($Key) {
       'u' { if ($Managed) { Uninstall-Airlock; return }; break }

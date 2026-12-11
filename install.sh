@@ -230,7 +230,7 @@ choose_action() {
     printf 'airlock can be installed alongside it and leaves it in place. Whichever\n'
     printf 'comes first on PATH then runs as airlock.\n\n' >&3
   fi
-  printf 'Choose an action:\n\n' >&3
+  printf 'Choose an action (single keypress — no Enter needed):\n\n' >&3
   if [ "$kind" = "managed" ]; then
     printf '  y  Reinstall / update airlock (default)\n' >&3
     printf '  u  Uninstall airlock\n' >&3
@@ -240,19 +240,22 @@ choose_action() {
     printf '  y  Install airlock (default)\n' >&3
   fi
   printf '  n  Do nothing%s\n\n' "$([ "$kind" = "other" ] && printf ' (default)')" >&3
+  CHOSEN=""
   while :; do
     key=$(read_tty_key)
     case "$key" in
       ""|"$CR"|y|Y)
-        if [ "$kind" = "other" ] && [ -z "$key" ]; then ACTION="none"
-        elif [ "$kind" = "other" ] && [ "$key" = "$CR" ]; then ACTION="none"
-        else ACTION="$ACTION"; fi
-        break ;;
-      u|U) [ "$kind" = "managed" ] && ACTION="uninstall" || continue ;;
-      n|N|"$ETX"|"$ESC") ACTION="none"; break ;;
+        if [ "$kind" = "other" ] && ([ -z "$key" ] || [ "$key" = "$CR" ]); then ACTION="none"; fi
+        CHOSEN="$key"; break ;;
+      u|U)
+        if [ "$kind" = "managed" ]; then ACTION="uninstall"; CHOSEN="$key"; break; fi
+        printf 'Please choose one of the listed keys.\n' >&3 ;;
+      n|N|"$ETX"|"$ESC") ACTION="none"; CHOSEN="$key"; break ;;
       *) printf 'Please choose one of the listed keys.\n' >&3 ;;
     esac
   done
+  # echo is off while reading keys — show the choice that was made
+  case "$CHOSEN" in [yYuUnN]) printf '%s\n' "$CHOSEN" >&3 ;; esac
   exec 3>&-
   trap - INT TERM
   case "$ACTION" in
