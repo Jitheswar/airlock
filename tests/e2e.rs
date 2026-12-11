@@ -624,6 +624,9 @@ fn http_fixture(
                     Err(e) => panic!("fixture request {step} did not arrive: {e}"),
                 }
             };
+            // The listener polls for connections. The accepted stream uses
+            // blocking reads with a deadline on every platform.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
             let mut reader = BufReader::new(&mut stream);
             let mut first = String::new();
@@ -643,7 +646,15 @@ fn http_fixture(
             let body = serde_json::from_slice(&bytes).unwrap();
             let (status, kind, reply) = reply(step, HttpRequest { path, headers, body });
             write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap_or_else(|e| {
-                assert!(matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "{e}");
+                assert!(
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ),
+                    "{e}"
+                );
             });
         }
     });
