@@ -7,6 +7,7 @@ macro_rules! outln {
 }
 
 mod repl;
+mod tui;
 
 use clap::{Parser, Subcommand};
 #[cfg(unix)]
@@ -25,6 +26,7 @@ use airlock::session::{apply_exec_meter, git_rewind, install_agent_runner, Runne
 use airlock::tools::Broker;
 #[cfg(unix)]
 use serde_json::json;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,7 +61,10 @@ struct Cli {
     /// Speed axis: standard | fast
     #[arg(long, global = true, env = "AIRLOCK_SPEED", default_value = "standard", value_parser = parse_speed)]
     speed: Speed,
-    /// What to do. Omit for interactive mode.
+    /// Show tool progress on stderr during a single prompt
+    #[arg(long)]
+    verbose: bool,
+    /// What to do. Omit to read a piped prompt or start an interactive session.
     prompt: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -67,6 +72,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Open a session with line-oriented slash commands, including over redirected input
+    Repl,
     /// Run JS in the sandbox without an LLM: airlock exec "await tools.fs.read(...)"
     Exec {
         code: String,
@@ -319,11 +326,14 @@ fn print_providers(vault: &Vault) {
 }
 
 /// Resolved run-wide configuration shared by one-shot, resume, and REPL turns.
+#[derive(Clone)]
 struct RunConfig {
     hitl: String,
     deadline_ms: u64,
     boundary: Boundary,
     tier: Option<Tier>,
+    effort: Option<airlock::ir::Effort>,
+    stream: bool,
     speed: Speed,
     policy: PolicyConfig,
     profiles: airlock::profiles::Profiles,
@@ -342,6 +352,8 @@ fn build_run_config(root: &Path, cli: &Cli) -> anyhow::Result<RunConfig> {
         deadline_ms: cli.deadline_secs.saturating_mul(1000),
         boundary: cli.boundary,
         tier: cli.tier,
+        effort: None,
+        stream: false,
         speed: cli.speed,
         policy: airlock::policy::load_policy(root, &trust)?,
         profiles: airlock::profiles::load_profiles_gated(root, trusted).map_err(anyhow::Error::msg)?,
@@ -487,22 +499,44 @@ fn run() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::Repl) => {
+            let cfg = build_run_config(&root, &cli)?;
+            repl::run(&root, &cfg, &cli.providers, &vault, cli.new_session)
+        }
         None => {
-            match &cli.prompt {
-                Some(prompt) => {
+            let stdin = std::io::stdin();
+            let piped;
+            let prompt = match &cli.prompt {
+                Some(prompt) => prompt.as_str(),
+                None if stdin.is_terminal() => {
                     let cfg = build_run_config(&root, &cli)?;
-                    let store = open_default_session(&root, cli.new_session)?;
-                    eprintln!("session: {}", store.id);
-                    let obs: airlock::session::TurnObserver = Arc::new(print_notice);
-                    let out = run_turns_observed(&root, &cfg, store, prompt, &cli.providers, MAX_TURNS, &vault, Some(obs));
-                    outln!("{}", out?);
-                    Ok(())
+                    if std::io::stdout().is_terminal() {
+                        return tui::run(&root, &cfg, &cli.providers, &vault, cli.new_session);
+                    }
+                    return repl::run(&root, &cfg, &cli.providers, &vault, cli.new_session);
                 }
                 None => {
-                    let cfg = build_run_config(&root, &cli)?;
-                    repl::run(&root, &cfg, &cli.providers, &vault, cli.new_session)
+                    let mut input = String::new();
+                    stdin.lock().read_to_string(&mut input)
+                        .map_err(|err| anyhow::anyhow!("could not read prompt from stdin: {err}"))?;
+                    piped = input;
+                    piped.trim_end_matches(['\r', '\n'])
                 }
+            };
+            if prompt.trim().is_empty() {
+                anyhow::bail!("empty prompt. Pass a prompt as an argument or pipe one on stdin.");
             }
+            let cfg = build_run_config(&root, &cli)?;
+            let store = open_default_session(&root, cli.new_session)?;
+            let observer: Option<airlock::session::TurnObserver> = if cli.verbose {
+                eprintln!("Session {}", store.id);
+                Some(Arc::new(print_notice))
+            } else {
+                None
+            };
+            let output = run_turns_observed(&root, &cfg, store, prompt, &cli.providers, MAX_TURNS, &vault, observer)?;
+            outln!("{output}");
+            Ok(())
         }
     }
 }
@@ -533,6 +567,7 @@ fn dim(s: &str) -> String { paint("2", s) }
 
 fn print_notice(n: &airlock::session::TurnNotice) {
     match n {
+        airlock::session::TurnNotice::ResponseStarted | airlock::session::TurnNotice::TextDelta(_) | airlock::session::TurnNotice::Message(_) | airlock::session::TurnNotice::Meter(_) => {}
         airlock::session::TurnNotice::Exec { code, outcome } => {
             let preview: String = code.lines().take(4).collect::<Vec<_>>().join("\n        ");
             let preview = if preview.chars().count() > 240 { format!("{}…", preview.chars().take(240).collect::<String>()) } else { preview };
@@ -559,11 +594,17 @@ fn run_subscription_turn(root: &Path, cfg: &RunConfig, store: &SessionStore, pro
 
 #[allow(clippy::too_many_arguments)]
 fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>) -> anyhow::Result<String> {
+    run_turns_with_approval(root, cfg, store, prompt, providers, max_turns, vault, observer,
+        airlock::approver_from_policy(&cfg.hitl))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver) -> anyhow::Result<String> {
     if subscription_for(providers, vault).is_some() {
         return run_subscription_turn(root, cfg, &store, prompt);
     }
     let chain = chain_for(providers, vault, &cfg.profiles).map_err(|e| anyhow::anyhow!(e))?;
-    let broker = Broker::new(root.to_path_buf(), airlock::approver_from_policy(&cfg.hitl))
+    let broker = Broker::new(root.to_path_buf(), approver)
         .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
     install_agent_runner(&broker, chain.fast_chain(), SandboxLimits::default(), store.kv());
     let profile = chain.primary_profile();
@@ -571,9 +612,13 @@ fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt:
     if cfg.speed != Speed::Standard && !caps.supports_speed {
         anyhow::bail!("the selected provider does not support --speed fast");
     }
-    let routing = airlock::routing::RoutingPolicy::for_profile(
+    let mut routing = airlock::routing::RoutingPolicy::for_profile(
         profile.prompt_profile, profile.default_effort, caps.may_switch_effort(), cfg.tier, cfg.speed,
     );
+    if let Some(effort) = cfg.effort {
+        routing.base_effort = effort;
+        routing.cache_safe_effort_switch = false;
+    }
     let steering = session_steering(&store);
     let runner = Runner {
         root: root.to_path_buf(), store, broker, chain,
@@ -581,7 +626,7 @@ fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt:
         deadline_ms: cfg.deadline_ms, ablation: airlock::profiles::Ablation::default(),
         routing, steering, boundary: cfg.boundary, policy: cfg.policy.clone(),
     };
-    runner.run_prompt_observed(prompt, observer).map_err(|e| anyhow::anyhow!(e))
+    runner.run_prompt_with_stream(prompt, observer, cfg.stream).map_err(|e| anyhow::anyhow!(e))
 }
 
 fn chain_for(providers: &[String], vault: &Vault, profiles: &airlock::profiles::Profiles) -> TResult<provider::ProviderChain> {

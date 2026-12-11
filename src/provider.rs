@@ -11,6 +11,7 @@
 use crate::error::{ToolError, TResult};
 use crate::ir::{compile, parse_response, CompileOpts, Effort, Msg, Speed, ThinkingMode, WireKind};
 use serde::Serialize;
+type StreamObserver<'a> = dyn Fn(Option<&str>) + 'a;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
@@ -146,6 +147,19 @@ pub trait HttpTransport: Send + Sync {
     fn post_json_with_timeout(&self, url: &str, body: &Value, headers: &[(String, String)], _: Duration) -> TResult<(u16, Value, String)> {
         self.post_json(url, body, headers)
     }
+    fn post_stream(&self, request: StreamRequest<'_>) -> TResult<(u16, Value, String)> {
+        self.post_json_with_timeout(request.url, request.body, request.headers, request.timeout)
+    }
+
+}
+
+pub struct StreamRequest<'a> {
+    pub url: &'a str,
+    pub kind: WireKind,
+    pub body: &'a Value,
+    pub headers: &'a [(String, String)],
+    pub timeout: Duration,
+    pub on_text: &'a dyn Fn(&str),
 }
 
 #[derive(Default)]
@@ -169,6 +183,34 @@ impl HttpTransport for ReqwestTransport {
         let parsed = serde_json::from_str(&text).unwrap_or(Value::Null);
         Ok((status, parsed, text))
     }
+
+    fn post_stream(&self, request: StreamRequest<'_>) -> TResult<(u16, Value, String)> {
+        let error = |e: reqwest::Error| ToolError::retry("provider_http", e.without_url().to_string());
+        let client = self.client.get_or_init(|| reqwest::blocking::Client::builder().build().map_err(error))
+            .as_ref().map_err(Clone::clone)?;
+        let mut body = request.body.clone();
+        let url = if request.kind == WireKind::Gemini {
+            request.url.replace(":generateContent", ":streamGenerateContent?alt=sse")
+        } else {
+            body["stream"] = true.into();
+            request.url.to_owned()
+        };
+        let mut req = client.post(url).timeout(request.timeout);
+        for (k, v) in request.headers { req = req.header(k.as_str(), v.as_str()); }
+        let response = req.json(&body).send().map_err(error)?;
+        let status = response.status().as_u16();
+        if response.status().is_success()
+            && response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/event-stream"))
+        {
+            return crate::provider_stream::read(std::io::BufReader::new(response), request.kind, request.on_text)
+                .map(|parsed| (status, parsed, String::new()));
+        }
+        let text = response.text().map_err(error)?;
+        let parsed = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Ok((status, parsed, text))
+    }
+
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -270,6 +312,10 @@ impl ProviderChain {
     }
 
     pub fn complete(&self, msgs: &[Msg], signatures: &[String], opts: CompleteOpts) -> TResult<Completion> {
+        self.complete_observed(msgs, signatures, opts, None)
+    }
+
+    pub(crate) fn complete_observed(&self, msgs: &[Msg], signatures: &[String], opts: CompleteOpts, observer: Option<&StreamObserver<'_>>) -> TResult<Completion> {
         let mut hits = Vec::new();
         let mut last_err: Option<ToolError> = None;
         for (idx, ep) in self.endpoints.iter().enumerate() {
@@ -289,7 +335,16 @@ impl ProviderChain {
                 speed: opts.speed.unwrap_or_default(),
             };
             let body = compile(ep.kind, msgs, &wire);
-            match self.transport.post_json_with_timeout(&ep.url(), &body, &ep.headers(), timeout) {
+            let result = if let Some(observer) = observer {
+                observer(None);
+                self.transport.post_stream(StreamRequest {
+                    url: &ep.url(), kind: ep.kind, body: &body, headers: &ep.headers(), timeout,
+                    on_text: &|text| observer(Some(text)),
+                })
+            } else {
+                self.transport.post_json_with_timeout(&ep.url(), &body, &ep.headers(), timeout)
+            };
+            match result {
                 Ok((status, parsed, raw)) => {
                     if (200..300).contains(&status) {
                         match parse_response(ep.kind, &parsed) {

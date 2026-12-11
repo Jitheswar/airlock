@@ -49,10 +49,11 @@ airlock login openai
 airlock --provider openai:gpt-5
 ```
 
-For a single request, pass the prompt on the command line.
+For a single request, pass a prompt on the command line or pipe one into Airlock. The final response goes to stdout. Add `--verbose` to see tool progress on stderr.
 
 ```sh
 airlock --provider openai:gpt-5 "Review the pending changes and point out risky assumptions."
+git diff | airlock --provider openai:gpt-5
 ```
 
 Run `airlock providers` to see available providers and credential status. Set the corresponding environment variable, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, to override a stored credential. Airlock uses Linux Secret Service when available and an encrypted file otherwise. Repeat `--provider` to set failover order. A compatible endpoint can use the `provider:model:base-url` form.
@@ -61,18 +62,21 @@ If you already use Claude Code, `airlock --provider sub:claude` starts an intera
 
 ## Sessions and controls
 
-Airlock resumes the latest workspace session by default. Pass `--new` for a fresh session or `--root ./project` to work in a different directory. Sessions are stored under `.airlock/sessions/`.
+Airlock opens the full-screen session in an interactive terminal and resumes the latest workspace session by default. Pass `--new` for a fresh session or `--root ./project` to work in a different directory. Sessions are stored under `.airlock/sessions/`.
 
-| In the terminal | What it does |
+Press `/` or Ctrl+P for commands. Type to filter, use the arrow keys to select, and press Enter to open a picker or run a command.
+
+| Command | Action |
 | --- | --- |
-| `/help`, `/providers`, `/model` | Find commands, providers, and the current model |
-| `/model openai:gpt-5`, `/login openai` | Switch models or save credentials |
-| `/new`, `/sessions`, `/resume <id>` | Start, list, or resume a conversation |
-| `/status`, `/diff`, `/rewind <turn>` | Inspect Git changes or restore a snapshot |
-| `/exec <code>`, `/steer <note>` | Run JavaScript or queue guidance for the next turn |
-| `/trust`, `/update`, `/clear`, `/quit` | Enable workspace policy, update, clear the screen, or exit |
+| `/model`, `/tier`, `/effort` | Choose the model and routing settings |
+| `/new`, `/resume` | Start a conversation or pick a saved session |
+| `/rewind` | Pick a snapshot and confirm the workspace restore |
+| `/login`, `/trust` | Save a provider key or load trusted workspace settings |
+| `/status`, `/clear`, `/quit` | Inspect the workspace, clear the view, or exit |
 
-Press Tab after `/` for completion and ↑ for history. End an input line with a single backslash to continue on the next line. Ctrl-C cancels input. Press it twice to exit, or press Ctrl-D on an empty prompt.
+Page Up pauses following, End returns to the latest output, and F2 toggles tool details. During a turn, enter a note to steer the next step. At an approval, press Y to approve, N to deny, A to allow the same action for the session, or E to send a replacement instruction.
+
+Use `airlock repl` for a line-oriented session or to feed slash commands through redirected input. Run `/help` there for its command list.
 
 From a second terminal in the same workspace, use `airlock steer "Focus on the parser tests"` to queue a note for the latest session. API sessions pick up the note at the next model turn. Use `airlock sessions` to find an ID and `airlock steer --session SESSION_ID "…"` to target a specific conversation. Set `--deadline-secs` to bound a prompt run.
 

@@ -31,6 +31,8 @@ semver = "1"
 toml = "1"
 cap-std = "3"
 cap-fs-ext = "3"
+crossterm = "0.29"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "unstable-rendered-line-info"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process", "thread"] }

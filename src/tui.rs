@@ -1,0 +1,977 @@
+use super::*;
+use airlock::session::{ResourceMeter, TurnNotice, TurnObserver};
+use airlock::tools::{Approver, HitlRequest};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Wrap};
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
+
+enum Update {
+    ResponseStarted,
+    TextDelta(String),
+    Message(String),
+    Meter(ResourceMeter),
+    Tool(String, String),
+    Approval(HitlRequest, Sender<bool>),
+    Finished(anyhow::Result<String>),
+}
+
+enum Entry {
+    Text(&'static str, String),
+    Tool { label: String, detail: String },
+}
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("/model", "Choose provider or model"),
+    ("/tier", "Choose routing tier"),
+    ("/effort", "Choose reasoning effort"),
+    ("/resume", "Open a saved session"),
+    ("/new", "Start a fresh session"),
+    ("/rewind", "Restore a workspace snapshot"),
+    ("/status", "Show session and workspace status"),
+    ("/trust", "Trust workspace configuration"),
+    ("/login", "Save a provider API key"),
+    ("/clear", "Clear the transcript view"),
+    ("/quit", "Exit Airlock"),
+];
+
+struct Picker {
+    command: String,
+    options: Vec<String>,
+}
+
+#[derive(Default)]
+struct Screen {
+    response: String,
+    meter: Option<ResourceMeter>,
+    entries: Vec<Entry>,
+    input: String,
+    started: Option<Instant>,
+    approvals: VecDeque<(HitlRequest, Sender<bool>)>,
+    allowed: Vec<HitlRequest>,
+    approval_scroll: u16,
+    editing_approval: bool,
+    scroll: Option<u16>,
+    expanded: bool,
+    selected: usize,
+    picker: Option<Picker>,
+    login: Option<String>,
+    rewind: Option<u64>,
+}
+
+fn safe(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect()
+}
+
+fn markdown(text: &str) -> Vec<Line<'static>> {
+    let colored = std::env::var_os("NO_COLOR").is_none();
+    let mut fence = None;
+    let mut lines = Vec::new();
+    for line in safe(text).lines() {
+        let trimmed = line.trim_start();
+        if let Some(language) = trimmed.strip_prefix("```") {
+            if fence.is_some() {
+                fence = None;
+            } else {
+                fence = Some(language.trim() == "diff");
+                if !language.trim().is_empty() {
+                    lines.push(Line::styled(
+                        language.trim().to_owned(),
+                        Style::default().add_modifier(Modifier::DIM),
+                    ));
+                }
+            }
+            continue;
+        }
+        if let Some(diff) = fence {
+            let mut style = Style::default();
+            if colored {
+                use ratatui::style::Color;
+                style = match (diff, line.as_bytes().first()) {
+                    (true, Some(b'+')) => style.fg(Color::Green),
+                    (true, Some(b'-')) => style.fg(Color::Red),
+                    _ => style.fg(Color::Cyan),
+                };
+            }
+            lines.push(Line::styled(format!("  {line}"), style));
+        } else if let Some(title) = trimmed
+            .trim_start_matches('#')
+            .strip_prefix(' ')
+            .filter(|_| trimmed.starts_with('#'))
+        {
+            lines.push(Line::styled(
+                title.to_owned(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            let mut code = false;
+            let spans: Vec<_> = line
+                .split('`')
+                .map(|part| {
+                    let style = if code {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    code = !code;
+                    Span::styled(part.to_owned(), style)
+                })
+                .collect();
+            lines.push(Line::from(spans));
+        }
+    }
+    lines
+}
+
+impl Screen {
+    fn message(&mut self, label: &'static str, text: impl Into<String>) {
+        self.entries.push(Entry::Text(label, text.into()));
+    }
+
+    fn update(&mut self, update: Update) {
+        match update {
+            Update::ResponseStarted => self.response.clear(),
+            Update::TextDelta(text) => self.response.push_str(&text),
+            Update::Message(text) => {
+                self.response.clear();
+                if !text.trim().is_empty() {
+                    self.message("Airlock", text);
+                }
+            }
+            Update::Meter(meter) => self.meter = Some(meter),
+            Update::Tool(label, detail) => self.entries.push(Entry::Tool { label, detail }),
+            Update::Approval(request, reply) => {
+                if self.allowed.contains(&request) {
+                    let _ = reply.send(true);
+                } else {
+                    self.approvals.push_back((request, reply));
+                }
+            }
+            Update::Finished(result) => {
+                self.started = None;
+                self.response.clear();
+                match result {
+                    Ok(text) => self.message("Airlock", text),
+                    Err(error) => self.message("Error", error.to_string()),
+                }
+            }
+        }
+    }
+
+    fn resolve_approval(&mut self, approve: bool, remember: bool) {
+        if let Some((request, reply)) = self.approvals.pop_front() {
+            if remember {
+                self.allowed.push(request);
+                self.approvals.retain(|(request, reply)| {
+                    if self.allowed.contains(request) {
+                        let _ = reply.send(true);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            let _ = reply.send(approve);
+            self.editing_approval = false;
+            self.approval_scroll = 0;
+        }
+    }
+
+    fn choices(&self) -> Vec<(&str, &str)> {
+        if self.login.is_some() || self.rewind.is_some() {
+            return Vec::new();
+        }
+        let filter = self.input.trim();
+        if let Some(picker) = &self.picker {
+            return picker
+                .options
+                .iter()
+                .filter(|option| option.starts_with(filter))
+                .map(|option| (option.as_str(), ""))
+                .collect();
+        }
+        if filter.starts_with('/') && !filter.contains(char::is_whitespace) {
+            return COMMANDS
+                .iter()
+                .copied()
+                .filter(|(command, _)| command.starts_with(filter))
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn take_input(&mut self) -> String {
+        let text = self.input.clone();
+        let choices = self.choices();
+        let picked = choices
+            .get(self.selected.min(choices.len().saturating_sub(1)))
+            .map(|item| item.0.to_owned());
+        self.input.clear();
+        self.selected = 0;
+        match self.picker.take() {
+            Some(picker) => format!("{} {}", picker.command, picked.unwrap_or(text)),
+            None => picked.unwrap_or(text),
+        }
+    }
+
+    fn draw(&self, frame: &mut ratatui::Frame<'_>, model: &str) -> u16 {
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let [view, input, footer] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+        let mut lines = Vec::new();
+        if self.entries.is_empty() {
+            lines.push(Line::from(
+                "Ask Airlock about this workspace, or press Ctrl+P for commands.",
+            ));
+        }
+        for entry in &self.entries {
+            match entry {
+                Entry::Text(label, text) => {
+                    lines.push(Line::styled(*label, bold));
+                    if *label == "Airlock" {
+                        lines.extend(markdown(text));
+                    } else {
+                        lines.extend(safe(text).lines().map(|line| Line::from(line.to_owned())));
+                    }
+                    lines.push(Line::default());
+                }
+                Entry::Tool { label, detail } => {
+                    lines.push(Line::styled(safe(label), bold));
+                    if self.expanded {
+                        lines.extend(safe(detail).lines().map(|line| Line::from(line.to_owned())));
+                    }
+                }
+            }
+        }
+        if !self.response.is_empty() {
+            lines.push(Line::styled("Airlock", bold));
+            lines.extend(markdown(&self.response));
+        }
+        let choices = self.choices();
+        if !choices.is_empty() {
+            let selected = self.selected.min(choices.len() - 1);
+            let count = usize::from(view.height.saturating_sub(1)).max(1);
+            let first = (selected + 1).saturating_sub(count);
+            lines.extend(choices.iter().enumerate().skip(first).take(count).map(
+                |(index, (command, desc))| {
+                    let text = if desc.is_empty() {
+                        safe(command)
+                    } else {
+                        format!("{command}  {desc}")
+                    };
+                    if index == selected {
+                        Line::styled(format!("› {text}"), bold)
+                    } else {
+                        Line::from(format!("  {text}"))
+                    }
+                },
+            ));
+        }
+        let transcript = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let end = transcript
+            .line_count(view.width)
+            .saturating_sub(usize::from(view.height));
+        let mut end = u16::try_from(end).unwrap_or(u16::MAX);
+        frame.render_widget(
+            transcript.scroll((
+                if !choices.is_empty() {
+                    end
+                } else {
+                    self.scroll.unwrap_or(end).min(end)
+                },
+                0,
+            )),
+            view,
+        );
+        if let Some((request, _)) = self.approvals.front() {
+            let [title, args, actions] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(1),
+            ])
+            .areas(view);
+            let badge = if request.tainted { " · tainted" } else { "" };
+            frame.render_widget(ratatui::widgets::Clear, view);
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Approval required · {}{badge}",
+                    safe(&request.tool)
+                ))
+                .style(bold),
+                title,
+            );
+            let details = Paragraph::new(format!(
+                "{}\n{}",
+                safe(&request.reason),
+                safe(&request.args_summary)
+            ))
+            .wrap(Wrap { trim: false });
+            let bottom = details
+                .line_count(args.width)
+                .saturating_sub(usize::from(args.height));
+            end = u16::try_from(bottom).unwrap_or(u16::MAX);
+            frame.render_widget(details.scroll((self.approval_scroll.min(end), 0)), args);
+            let hints = if self.editing_approval {
+                "Enter send · Esc back"
+            } else if view.width >= 55 {
+                "Y approve   N deny   A allow for session   E steer"
+            } else {
+                "Y yes  N no  A allow  E steer"
+            };
+            frame.render_widget(Paragraph::new(hints).style(bold), actions);
+        }
+        let picker_title;
+        let title = if let Some(turn) = self.rewind {
+            picker_title = format!(" Restore turn {turn}? Y restore · N back ");
+            &picker_title
+        } else if let Some(provider) = &self.login {
+            picker_title = format!(" API key for {provider} ");
+            &picker_title
+        } else if let Some(picker) = &self.picker {
+            picker_title = format!(" {} · type to filter ", picker.command);
+            &picker_title
+        } else if self.editing_approval {
+            " Steer instead "
+        } else if self.started.is_some() {
+            " Steer "
+        } else {
+            " Prompt "
+        };
+        let input_line = if self.login.is_some() {
+            "•".repeat(self.input.chars().count())
+        } else {
+            safe(&self.input).replace('\n', " ↵ ")
+        };
+        let input_line = Line::from(input_line);
+        let offset = input_line
+            .width()
+            .saturating_sub(usize::from(input.width.saturating_sub(3)));
+        frame.render_widget(
+            Paragraph::new(input_line)
+                .scroll((0, offset.try_into().unwrap_or(u16::MAX)))
+                .block(Block::bordered().title(title)),
+            input,
+        );
+        let activity = self.started.map_or_else(
+            || "Ready".to_owned(),
+            |t| format!("Working · {}s", t.elapsed().as_secs()),
+        );
+        let numbers = self.meter.as_ref().map_or_else(
+            || "ctx — · cache — · cost —".to_owned(),
+            |meter| {
+                let ctx = meter.ctx_chars.saturating_mul(100) / meter.ctx_limit.max(1);
+                let cache = meter
+                    .cache_hit_rate
+                    .map_or_else(|| "—".to_owned(), |rate| format!("{:.0}%", rate * 100.0));
+                let cost = meter
+                    .cost_usd
+                    .map_or_else(|| "—".to_owned(), |cost| format!("${cost:.4}"));
+                format!("ctx {ctx}% · cache {cache} · {cost}")
+            },
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(safe(model), bold),
+                Span::raw(format!("  ·  {activity}  ·  {numbers}  ·  Ctrl+P")),
+            ])),
+            footer,
+        );
+        end
+    }
+}
+
+fn start_turn(
+    root: PathBuf,
+    cfg: RunConfig,
+    store: SessionStore,
+    prompt: String,
+    providers: Vec<String>,
+    tx: Sender<Update>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let approvals = tx.clone();
+        let approver: Approver = if cfg.hitl == "prompt" {
+            Arc::new(move |request| {
+                let (reply, answer) = mpsc::channel();
+                approvals
+                    .send(Update::Approval(request.clone(), reply))
+                    .is_ok()
+                    && answer.recv().unwrap_or(false)
+            })
+        } else {
+            airlock::approver_from_policy(&cfg.hitl)
+        };
+        let notices = tx.clone();
+        let observer: TurnObserver = Arc::new(move |notice| {
+            let update = match notice {
+                TurnNotice::ResponseStarted => Update::ResponseStarted,
+                TurnNotice::TextDelta(text) => Update::TextDelta(text.clone()),
+                TurnNotice::Message(text) => Update::Message(text.clone()),
+                TurnNotice::Meter(meter) => Update::Meter(meter.clone()),
+                TurnNotice::Exec { code, outcome } => {
+                    let status = if outcome.error.is_some() {
+                        "Failed"
+                    } else {
+                        "Done"
+                    };
+                    let detail = format!("{code}\n{}", outcome.ledger.join("\n"));
+                    Update::Tool(
+                        format!("exec · {status} · {} ms", outcome.elapsed_ms),
+                        detail,
+                    )
+                }
+            };
+            let _ = notices.send(update);
+        });
+        let vault = Vault::new(Vault::default_dir());
+        let result = run_turns_with_approval(
+            &root,
+            &cfg,
+            store,
+            &prompt,
+            &providers,
+            MAX_TURNS,
+            &vault,
+            Some(observer),
+            approver,
+        );
+        let _ = tx.send(Update::Finished(result));
+    })
+}
+
+pub(super) fn run(
+    root: &Path,
+    cfg: &RunConfig,
+    providers: &[String],
+    vault: &Vault,
+    fresh: bool,
+) -> anyhow::Result<()> {
+    let store = open_default_session(root, fresh)?;
+    let model = repl::status_label(providers, vault, &cfg.profiles);
+    let mut terminal = ratatui::try_init()?;
+    let mut cfg = cfg.clone();
+    cfg.stream = true;
+    let result = event_loop(
+        &mut terminal,
+        root,
+        cfg,
+        providers.to_vec(),
+        store,
+        model,
+        vault,
+    );
+    ratatui::try_restore()?;
+    result
+}
+
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    root: &Path,
+    mut cfg: RunConfig,
+    mut providers: Vec<String>,
+    mut store: SessionStore,
+    mut model: String,
+    vault: &Vault,
+) -> anyhow::Result<()> {
+    let mut screen = Screen {
+        entries: transcript(&store)?,
+        ..Screen::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut worker = None::<std::thread::JoinHandle<()>>;
+    let mut end = 0;
+    let mut dirty = true;
+    let mut elapsed = None;
+    loop {
+        for update in rx.try_iter() {
+            screen.update(update);
+            dirty = true;
+        }
+        if worker
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && worker.take().is_some_and(|handle| handle.join().is_err())
+        {
+            dirty = true;
+            screen.update(Update::Finished(Err(anyhow::anyhow!(
+                "turn worker stopped unexpectedly"
+            ))));
+        }
+        let now = screen.started.map(|start| start.elapsed().as_secs());
+        if dirty || now != elapsed {
+            terminal.draw(|frame| {
+                end = screen.draw(frame, &model);
+            })?;
+            elapsed = now;
+            dirty = false;
+        }
+        if !event::poll(Duration::from_millis(75))? {
+            continue;
+        }
+        dirty = true;
+        let key = match event::read()? {
+            Event::Paste(text) => {
+                screen.input.push_str(&safe(&text));
+                continue;
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            _ => continue,
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(turn) = screen.rewind {
+            match key.code {
+                KeyCode::Char('y') if !ctrl && key.kind == KeyEventKind::Press => {
+                    screen.rewind = None;
+                    match git_rewind(root, &store, turn) {
+                        Ok(_) => {
+                            screen.scroll = None;
+                            screen.allowed.clear();
+                            screen.message("Rewind", format!("Restored workspace to turn {turn}"));
+                        }
+                        Err(error) => screen.message("Error", error.to_string()),
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Esc => screen.rewind = None,
+                KeyCode::Char('c') if ctrl => return Ok(()),
+                _ => {}
+            }
+            continue;
+        }
+        match key.code {
+            KeyCode::Char('c') if ctrl && screen.started.is_none() => return Ok(()),
+            KeyCode::Char('p') if ctrl && screen.approvals.is_empty() && screen.login.is_none() => {
+                screen.picker = None;
+                screen.selected = 0;
+                screen.input = "/".into();
+            }
+            KeyCode::Char('y' | 'n' | 'a' | 'e')
+                if !ctrl
+                    && key.kind == KeyEventKind::Press
+                    && !screen.approvals.is_empty()
+                    && !screen.editing_approval =>
+            {
+                match key.code {
+                    KeyCode::Char('e') => screen.editing_approval = true,
+                    KeyCode::Char('a') => screen.resolve_approval(true, true),
+                    KeyCode::Char('y') => screen.resolve_approval(true, false),
+                    _ => screen.resolve_approval(false, false),
+                }
+            }
+            KeyCode::PageUp if !screen.approvals.is_empty() => {
+                screen.approval_scroll = screen.approval_scroll.min(end).saturating_sub(3);
+            }
+            KeyCode::PageDown if !screen.approvals.is_empty() => {
+                screen.approval_scroll = screen.approval_scroll.saturating_add(3).min(end);
+            }
+            KeyCode::Esc if screen.editing_approval => screen.editing_approval = false,
+            KeyCode::Enter if screen.editing_approval => {
+                let note = screen.input.trim();
+                if !note.is_empty() {
+                    match session_steering(&store).submit_text(note) {
+                        Ok(()) => {
+                            let note = std::mem::take(&mut screen.input);
+                            screen.message("Queued steering", note);
+                            screen.resolve_approval(false, false);
+                        }
+                        Err(error) => screen.message("Error", error.to_string()),
+                    }
+                }
+            }
+            KeyCode::Enter if !screen.approvals.is_empty() => {}
+            KeyCode::Up if !screen.choices().is_empty() => {
+                screen.selected = screen.selected.saturating_sub(1);
+            }
+            KeyCode::Down if !screen.choices().is_empty() => {
+                screen.selected = (screen.selected + 1).min(screen.choices().len() - 1);
+            }
+            KeyCode::Char(c) if !ctrl => {
+                screen.selected = 0;
+                screen.input.push(c);
+            }
+            KeyCode::Backspace => {
+                screen.input.pop();
+                screen.selected = 0;
+            }
+            KeyCode::PageUp => screen.scroll = Some(screen.scroll.unwrap_or(end).saturating_sub(8)),
+            KeyCode::PageDown => {
+                screen.scroll = screen
+                    .scroll
+                    .map(|scroll| scroll.saturating_add(8))
+                    .filter(|scroll| *scroll < end);
+            }
+            KeyCode::End => screen.scroll = None,
+            KeyCode::F(2) => screen.expanded = !screen.expanded,
+            KeyCode::Esc => {
+                screen.input.clear();
+                screen.picker = None;
+                screen.login = None;
+                screen.selected = 0;
+            }
+            KeyCode::Enter => {
+                if let Some(provider) = screen.login.take() {
+                    let key = std::mem::take(&mut screen.input);
+                    if key.trim().is_empty() {
+                        screen.message("Login", "No key entered");
+                    } else {
+                        match vault.store(&provider, key.trim()) {
+                            Ok(_) => {
+                                screen.message("Login", format!("Saved credential for {provider}"))
+                            }
+                            Err(error) => screen.message("Error", error.to_string()),
+                        }
+                    }
+                    continue;
+                }
+                let input = screen.take_input();
+                let input = input.trim();
+                match input {
+                    "" => {}
+                    "/quit" if screen.started.is_none() => return Ok(()),
+                    "/clear" => {
+                        screen.entries.clear();
+                        screen.scroll = None;
+                    }
+                    "/" | "/help" => screen.input = "/".into(),
+                    text if text.starts_with('/') => {
+                        let mut workspace = Workspace {
+                            root,
+                            cfg: &mut cfg,
+                            providers: &mut providers,
+                            store: &mut store,
+                            vault,
+                        };
+                        match workspace.command(&mut screen, text) {
+                            Ok(()) => {
+                                model = repl::status_label(&providers, vault, &cfg.profiles);
+                                if let Some(effort) = cfg.effort {
+                                    model = format!(
+                                        "{} • {}",
+                                        model.split(" • ").next().unwrap_or(&model),
+                                        effort.as_str()
+                                    );
+                                }
+                            }
+                            Err(err) => screen.message("Error", err.to_string()),
+                        }
+                    }
+                    text if screen.started.is_some() => {
+                        match session_steering(&store).submit_text(text) {
+                            Ok(()) => screen.message("Queued steering", text),
+                            Err(error) => screen.message("Error", error.to_string()),
+                        }
+                    }
+                    text => {
+                        screen.message("You", text);
+                        screen.started = Some(Instant::now());
+                        worker = Some(start_turn(
+                            root.to_path_buf(),
+                            cfg.clone(),
+                            store.clone(),
+                            text.to_owned(),
+                            providers.to_vec(),
+                            tx.clone(),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Workspace<'a> {
+    root: &'a Path,
+    cfg: &'a mut RunConfig,
+    providers: &'a mut Vec<String>,
+    store: &'a mut SessionStore,
+    vault: &'a Vault,
+}
+
+impl Workspace<'_> {
+    fn command(&mut self, screen: &mut Screen, text: &str) -> anyhow::Result<()> {
+        let (cmd, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let arg = arg.trim();
+        if screen.started.is_some() {
+            anyhow::bail!("Wait for the active turn to finish before running {cmd}.");
+        }
+        if arg.is_empty() {
+            let options = match cmd {
+                "/model" | "/login" => {
+                    let mut names: Vec<_> = provider::catalogue()
+                        .iter()
+                        .map(|p| p.id.to_owned())
+                        .collect();
+                    if cmd == "/model" {
+                        names.push("sub:claude".to_owned());
+                    }
+                    names
+                }
+                "/tier" => ["auto", "heavy", "workhorse", "bulk"]
+                    .map(String::from)
+                    .to_vec(),
+                "/effort" => ["auto", "low", "medium", "high", "xhigh", "max"]
+                    .map(String::from)
+                    .to_vec(),
+                "/resume" => airlock::kv::list_sessions(self.root)?,
+                "/rewind" => {
+                    let mut turns: Vec<_> = self
+                        .store
+                        .read_all()?
+                        .into_iter()
+                        .filter(|event| event.kind == "snapshot")
+                        .filter_map(|event| event.data["turn"].as_u64())
+                        .collect();
+                    turns.sort_unstable_by(|a, b| b.cmp(a));
+                    turns.dedup();
+                    turns.into_iter().map(|turn| turn.to_string()).collect()
+                }
+                _ => Vec::new(),
+            };
+            if !options.is_empty() {
+                screen.picker = Some(Picker {
+                    command: cmd.to_owned(),
+                    options,
+                });
+                return Ok(());
+            }
+        }
+        match cmd {
+            "/model" => {
+                if arg == "sub:claude" {
+                    anyhow::ensure!(
+                        cli_installed(airlock::bridge::CLI),
+                        "Claude Code is unavailable"
+                    );
+                } else {
+                    let id = arg.split(':').next().unwrap_or("");
+                    anyhow::ensure!(
+                        provider::provider_info(id).is_some(),
+                        "Unknown provider {id}"
+                    );
+                    if !provider_configured(self.vault, id) {
+                        screen.login = Some(id.to_owned());
+                    }
+                }
+                *self.providers = vec![arg.to_owned()];
+                screen.message("Model", arg);
+            }
+            "/tier" => {
+                self.cfg.tier = if arg == "auto" {
+                    None
+                } else {
+                    Some(Tier::parse(arg).ok_or_else(|| anyhow::anyhow!("Unknown tier {arg}"))?)
+                };
+                screen.message("Tier", arg);
+            }
+            "/effort" => {
+                self.cfg.effort = if arg == "auto" {
+                    None
+                } else {
+                    Some(
+                        airlock::ir::Effort::parse(arg)
+                            .ok_or_else(|| anyhow::anyhow!("Unknown effort {arg}"))?,
+                    )
+                };
+                screen.message("Effort", arg);
+            }
+            "/resume" if arg.is_empty() => screen.message("Sessions", "No saved sessions"),
+            "/resume" => {
+                let next = SessionStore::resume(self.root, arg)?;
+                let entries = transcript(&next)?;
+                *self.store = next;
+                screen.entries = entries;
+                screen.scroll = None;
+                screen.allowed.clear();
+                screen.meter = None;
+                screen.message("Session", format!("Resumed {}", self.store.id));
+            }
+            "/new" => {
+                *self.store = SessionStore::create(self.root)?;
+                screen.entries.clear();
+                screen.scroll = None;
+                screen.allowed.clear();
+                screen.meter = None;
+                screen.message("Session", format!("Started {}", self.store.id));
+            }
+            "/rewind" if arg.is_empty() => {
+                screen.message("Rewind", "No snapshots for this session")
+            }
+            "/rewind" => {
+                screen.rewind = Some(arg.parse()?);
+                screen.input.clear();
+            }
+            "/status" => {
+                let state = airlock::tools::run_git(
+                    self.root,
+                    &[
+                        "status",
+                        "--short",
+                        "--branch",
+                        "--",
+                        ".",
+                        ":(exclude).airlock",
+                    ],
+                )
+                .unwrap_or_else(|error| error.message);
+                screen.message(
+                    "Session",
+                    format!(
+                        "{}\n{}\n{}",
+                        self.store.id,
+                        self.root.display(),
+                        state.trim()
+                    ),
+                );
+            }
+            "/trust" => {
+                let trusted = TrustState::trust(self.root)?;
+                let policy = airlock::policy::load_policy(self.root, &trusted)?;
+                let profiles = airlock::profiles::load_profiles_gated(self.root, true)
+                    .map_err(anyhow::Error::msg)?;
+                self.cfg.policy = policy;
+                self.cfg.profiles = profiles;
+                screen.message("Trusted workspace", self.root.display().to_string());
+            }
+            "/login" => {
+                anyhow::ensure!(
+                    provider::provider_info(arg).is_some(),
+                    "Unknown provider {arg}"
+                );
+                screen.login = Some(arg.to_owned());
+            }
+            _ => anyhow::bail!("Unknown command {cmd}. Ctrl+P opens commands."),
+        }
+        Ok(())
+    }
+}
+
+fn transcript(store: &SessionStore) -> anyhow::Result<Vec<Entry>> {
+    Ok(store
+        .read_all()?
+        .into_iter()
+        .filter_map(|event| {
+            let (label, text) = match event.kind.as_str() {
+                "user" => ("You", event.data["text"].as_str()?.to_owned()),
+                "assistant" => (
+                    "Airlock",
+                    airlock::ir::Msg::from_value(&event.data["msg"])?.text_only(),
+                ),
+                _ => return None,
+            };
+            (!text.trim().is_empty()).then_some(Entry::Text(label, text))
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn palette_filters_and_keeps_custom_model_specs() {
+        let mut screen = Screen {
+            input: "/res".into(),
+            ..Screen::default()
+        };
+        assert_eq!(screen.take_input(), "/resume");
+        screen.picker = Some(Picker {
+            command: "/model".into(),
+            options: vec!["anthropic".into(), "openai".into()],
+        });
+        screen.input = "openai:custom-model".into();
+        assert_eq!(screen.take_input(), "/model openai:custom-model");
+    }
+
+    #[test]
+    fn resumed_transcript_reads_canonical_assistant_messages() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(root.path()).unwrap();
+        store
+            .append(
+                "assistant",
+                serde_json::json!({
+                    "msg": airlock::ir::Msg::assistant_text("Saved response").to_value()
+                }),
+            )
+            .unwrap();
+        assert!(matches!(transcript(&store).unwrap().as_slice(),
+            [Entry::Text("Airlock", text)] if text == "Saved response"));
+    }
+
+    #[test]
+    fn session_approval_matches_the_exact_action() {
+        let mut screen = Screen::default();
+        let request = HitlRequest {
+            tool: "fs.edit".into(),
+            args_summary: "{\"path\":\"one\"}".into(),
+            reason: "Workspace edit".into(),
+            tainted: true,
+        };
+        let (reply, answer) = mpsc::channel();
+        screen.update(Update::Approval(request.clone(), reply));
+        screen.resolve_approval(true, true);
+        assert!(answer.recv().unwrap());
+        let (reply, answer) = mpsc::channel();
+        screen.update(Update::Approval(request.clone(), reply));
+        assert!(answer.try_recv().unwrap());
+
+        let (reply, answer) = mpsc::channel();
+        screen.update(Update::Approval(
+            HitlRequest {
+                args_summary: "{}".into(),
+                ..request
+            },
+            reply,
+        ));
+        assert!(answer.try_recv().is_err());
+        screen.resolve_approval(false, false);
+        assert!(!answer.recv().unwrap());
+    }
+
+    #[test]
+    fn narrow_view_keeps_approval_and_input_visible() {
+        let mut terminal = Terminal::new(TestBackend::new(32, 10)).unwrap();
+        let mut screen = Screen::default();
+        screen.message("You", "Inspect the project");
+        screen.scroll = Some(0);
+        screen.started = Some(Instant::now());
+        screen.update(Update::Approval(
+            HitlRequest {
+                tool: "fs.edit".into(),
+                args_summary: "path: README.md".into(),
+                reason: "Workspace edit".into(),
+                tainted: true,
+            },
+            mpsc::channel().0,
+        ));
+        let frame = terminal
+            .draw(|frame| {
+                screen.draw(frame, "test model");
+            })
+            .unwrap();
+        let rows: Vec<String> = frame
+            .buffer
+            .content
+            .chunks(32)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("Approval required")));
+        assert!(rows.iter().any(|row| row.contains("path: README.md")));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("Y yes  N no  A allow  E steer")));
+        assert!(rows[7..9].iter().any(|row| row.starts_with("│")));
+        assert!(rows[9].starts_with("test model"));
+    }
+}

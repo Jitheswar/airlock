@@ -11,6 +11,7 @@ pub mod kv;
 pub mod mcp;
 pub mod profiles;
 pub mod provider;
+mod provider_stream;
 pub mod bench;
 pub mod bridge;
 pub mod context;

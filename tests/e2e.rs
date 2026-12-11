@@ -363,7 +363,7 @@ fn repl_model_command_logs_in_inline() {
     let home = tmp_root("replmodel-home");
     let bin = env!("CARGO_BIN_EXE_airlock");
     let mut child = Command::new(bin)
-        .args(["--root", &root.to_string_lossy()])
+        .args(["--root", &root.to_string_lossy(), "repl"])
         .env("HOME", &home)
         .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("absent-bus").display()))
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -412,7 +412,7 @@ fn cli_rejects_invalid_flags_and_unknown_resume() {
 #[test]
 fn repl_sessions_status_and_multiline_work_over_piped_input() {
     let root = tempfile::tempdir().unwrap();
-    let mut child = airlock_cli(root.path()).stdin(Stdio::piped())
+    let mut child = airlock_cli(root.path()).arg("repl").stdin(Stdio::piped())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, "/help\n/status\n/resume missing\n/exec text(6 + \\").unwrap();
@@ -722,6 +722,37 @@ fn prompt_deadline_times_out_an_inflight_http_request() {
     let store = airlock::kv::SessionStore::resume(root.path(), "deadline").unwrap();
     assert!(store.read_all().unwrap().iter().any(|e| e.kind == "deadline"));
     server.join().unwrap();
+}
+
+#[test]
+fn piped_prompt_runs_once_and_keeps_output_clean() {
+    let root = tempfile::tempdir().unwrap();
+    let (addr, server) = http_fixture(1, |_, request| {
+        assert!(request.body["messages"].as_array().unwrap().iter()
+            .any(|message| message["role"] == "user" && message["content"] == "/status\nReview this"));
+        (200, "application/json", json!({"choices":[{"message":{"content":"Reviewed"}}]}).to_string())
+    });
+    let spec = format!("openai:gpt-test:http://{addr}/v1");
+    let mut child = airlock_cli(root.path()).args(["--provider", &spec])
+        .env("OPENAI_API_KEY", "fixture-token")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"/status\nReview this\n").unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"Reviewed\n");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    server.join().unwrap();
+}
+
+#[test]
+fn empty_stdin_fails_without_creating_a_session() {
+    let root = tempfile::tempdir().unwrap();
+    let result = airlock_cli(root.path()).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("empty prompt"));
+    assert!(!root.path().join(".airlock").exists());
 }
 
 #[test]

@@ -32,7 +32,7 @@ fn print_git(root: &Path, diff_stat: bool) {
     }
 }
 
-fn status_label(
+pub(super) fn status_label(
     providers: &[String],
     vault: &Vault,
     profiles: &airlock::profiles::Profiles,

@@ -67,7 +67,7 @@ impl ToolDef {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HitlRequest {
     pub tool: String,
     pub args_summary: String,
@@ -401,7 +401,8 @@ impl Broker {
         if needs_hitl {
             let req = HitlRequest {
                 tool: full.clone(),
-                args_summary: truncate(&deterministic_json(&call_args), 500),
+                args_summary: serde_json::to_string_pretty(&call_args)
+                    .unwrap_or_else(|_| deterministic_json(&call_args)),
                 reason: format!("bucket {} — {}; mutating/egress calls escalate to HITL",
                     bucket.as_str(),
                     if tainted { format!("tainted by {}", self.taint_sources().join(", ")) } else if network { "network access requested".into() }

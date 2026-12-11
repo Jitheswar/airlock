@@ -33,7 +33,11 @@ pub use crate::snapshots::{git_rewind, git_snapshot};
 /// what the model is doing, Claude-Code style).
 #[derive(Clone)]
 pub enum TurnNotice {
-    Exec { code: String, outcome: SandboxOutcome },
+    ResponseStarted,
+    TextDelta(String),
+    Message(String),
+    Meter(ResourceMeter),
+    Exec { code: String, outcome: Box<SandboxOutcome> },
 }
 pub type TurnObserver = std::sync::Arc<dyn Fn(&TurnNotice) + Send + Sync>;
 
@@ -212,6 +216,10 @@ impl Runner {
     }
 
     pub fn run_prompt_observed(&self, prompt: &str, observer: Option<TurnObserver>) -> TResult<String> {
+        self.run_prompt_with_stream(prompt, observer, false)
+    }
+
+    pub fn run_prompt_with_stream(&self, prompt: &str, observer: Option<TurnObserver>, stream: bool) -> TResult<String> {
         let _run = self.store.lock_run()?;
         let events = self.store.read_all()?;
         let profile = self.effective_profile();
@@ -249,6 +257,9 @@ impl Runner {
         let deadline = clock.deadline();
         let broker = broker.with_deadline(deadline);
         let mut estimated_cost = Some(0.0);
+        let mut session_cost = events.iter().filter(|e| e.kind == "assistant").try_fold(0.0, |sum, event| {
+            event.data["estimated_cost"].as_f64().map(|cost| sum + cost)
+        });
         let mut completed = false;
         let threshold = if routing.self_manage_context { CONTEXT_HARD_LIMIT_CHARS } else { CONTEXT_HIGH_WATER_CHARS };
 
@@ -289,7 +300,18 @@ impl Runner {
                 routed_effort: Some(route.effort),
                 deadline,
             };
-            let response = match self.chain.complete(&msgs, &signatures, complete_opts) {
+            let observe_text = |text: Option<&str>| {
+                if let Some(obs) = &observer {
+                    match text {
+                        Some(text) => obs(&TurnNotice::TextDelta(text.to_owned())),
+                        None => obs(&TurnNotice::ResponseStarted),
+                    }
+                }
+            };
+            let response = match self.chain.complete_observed(
+                &msgs, &signatures, complete_opts,
+                (stream && observer.is_some()).then_some(&observe_text),
+            ) {
                 Ok(response) => response,
                 Err(e) => {
                     self.store.append(if e.code == "deadline" { "deadline" } else { "provider_error" }, json!(e))?;
@@ -303,6 +325,11 @@ impl Runner {
                 cache_hit_rate: response.usage.as_ref().and_then(|u| u.cache_rate()),
                 cost_usd: estimated_cost,
             };
+            session_cost = session_cost.zip(response.estimated_cost).map(|(total, next)| total + next);
+            if let Some(obs) = &observer {
+                let meter = ResourceMeter { cost_usd: session_cost, ..clock.meter.clone() };
+                obs(&TurnNotice::Meter(meter));
+            }
             for h in &response.failover { self.store.append("failover", json!(h))?; }
             let assistant = response.message;
             final_text = assistant.text_only();
@@ -317,12 +344,13 @@ impl Runner {
             }))?;
             history.push(assistant);
             let Some((call_id, code)) = exec else { completed = true; break; };
+            if let Some(obs) = &observer { obs(&TurnNotice::Message(final_text.clone())); }
             let mut outcome = Sandbox::new(broker.clone(), kv.clone(), self.limits.clone()).run(&code);
             let status = clock.status(turn_no);
             outcome.status_line = Some(status.clone());
             outcome.ledger.push(status);
             if let Some(obs) = &observer {
-                obs(&TurnNotice::Exec { code: code.clone(), outcome: outcome.clone() });
+                obs(&TurnNotice::Exec { code: code.clone(), outcome: Box::new(outcome.clone()) });
             }
             let result = render_ledger_value(&outcome);
             let is_err = outcome.error.is_some();
