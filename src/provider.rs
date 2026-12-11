@@ -15,7 +15,7 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -175,6 +175,27 @@ pub struct ReqwestTransport {
     client: OnceLock<TResult<reqwest::blocking::Client>>,
 }
 
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn response_too_large() -> ToolError {
+    ToolError::new("provider_size", "provider response exceeded 16 MiB")
+}
+
+fn read_json(status: u16, body: impl Read) -> TResult<(u16, Value, String)> {
+    let success = (200..300).contains(&status);
+    let limit = if success { MAX_RESPONSE_BYTES + 1 } else { 4096 };
+    let mut bytes = Vec::new();
+    body.take(limit).read_to_end(&mut bytes)
+        .map_err(|_| ToolError::retry("provider_http", "failed to read provider response"))?;
+    if !success {
+        return Ok((status, Value::Null, String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    if bytes.len() as u64 > MAX_RESPONSE_BYTES { return Err(response_too_large()); }
+    let text = String::from_utf8(bytes).map_err(|_| ToolError::retry("provider_http", "invalid UTF-8 response"))?;
+    let parsed = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Ok((status, parsed, text))
+}
+
 impl ReqwestTransport {
     fn send(&self, url: &str, body: &Value, headers: &[(String, String)], timeout: Duration)
         -> TResult<reqwest::blocking::Response>
@@ -199,16 +220,12 @@ impl HttpTransport for ReqwestTransport {
         self.post_json_with_timeout(url, body, headers, Duration::from_secs(600))
     }
     fn post_json_with_timeout(&self, url: &str, body: &Value, headers: &[(String, String)], timeout: Duration) -> TResult<(u16, Value, String)> {
-        let error = |e: reqwest::Error| ToolError::retry("provider_http", e.without_url().to_string());
         let response = self.send(url, body, headers, timeout)?;
         let status = response.status().as_u16();
-        let text = response.text().map_err(error)?;
-        let parsed = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Ok((status, parsed, text))
+        read_json(status, response)
     }
 
     fn post_stream(&self, request: StreamRequest<'_>) -> TResult<(u16, Value, String)> {
-        let error = |e: reqwest::Error| ToolError::retry("provider_http", e.without_url().to_string());
         let mut body = request.body.clone();
         let url = if request.kind == WireKind::Gemini {
             request.url.replace(":generateContent", ":streamGenerateContent?alt=sse")
@@ -222,12 +239,12 @@ impl HttpTransport for ReqwestTransport {
             && response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.starts_with("text/event-stream"))
         {
-            return crate::provider_stream::read(std::io::BufReader::new(response), request.kind, request.on_text)
-                .map(|parsed| (status, parsed, String::new()));
+            let mut reader = std::io::BufReader::new(response).take(MAX_RESPONSE_BYTES + 1);
+            let parsed = crate::provider_stream::read(&mut reader, request.kind, request.on_text);
+            if reader.limit() == 0 { return Err(response_too_large()); }
+            return parsed.map(|parsed| (status, parsed, String::new()));
         }
-        let text = response.text().map_err(error)?;
-        let parsed = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Ok((status, parsed, text))
+        read_json(status, response)
     }
 
 }
@@ -535,6 +552,14 @@ fn vault_io(e: std::io::Error) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bound_json_responses_and_keep_only_an_error_preview() {
+        let error = read_json(200, std::io::repeat(b' ')).unwrap_err();
+        assert_eq!(error.code, "provider_size");
+        let (status, _, raw) = read_json(503, std::io::repeat(b'x')).unwrap();
+        assert_eq!((status, raw.len()), (503, 4096));
+    }
+
     struct MockT(Vec<(u16, Value)>);
     impl HttpTransport for MockT {
         fn post_json(&self, _u: &str, _b: &Value, _h: &[(String, String)]) -> TResult<(u16, Value, String)> {

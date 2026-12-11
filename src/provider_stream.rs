@@ -29,7 +29,7 @@ pub(crate) fn read(
             continue;
         }
         if !data.is_empty() {
-            if data == "[DONE]" {
+            if data == "[DONE]" && kind == WireKind::OpenAiCompat {
                 state.complete = true;
                 break;
             }
@@ -252,5 +252,107 @@ impl Stream {
                 json!({"candidates":[{"content":{"parts":self.parts}}],"usageMetadata":self.usage})
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{extract_exec_code, parse_response};
+    use std::cell::RefCell;
+
+    fn stream(kind: WireKind, events: Vec<Value>) -> (Value, String) {
+        let mut wire = String::from(": heartbeat\r\n\r\n");
+        for event in events {
+            wire.push_str(&format!("data: {event}\r\n\r\n"));
+        }
+        let preview = RefCell::new(String::new());
+        let body = read(wire.as_bytes(), kind, &|text| {
+            preview.borrow_mut().push_str(text)
+        })
+        .unwrap();
+        (body, preview.into_inner())
+    }
+
+    #[test]
+    fn reassemble_fragmented_tool_calls_and_trailing_usage() {
+        let args = json!({"code":"text('hello')"}).to_string();
+        let (first, last) = args.split_at(5);
+        let (chat, preview) = stream(
+            WireKind::OpenAiCompat,
+            vec![
+                json!({"choices":[{"delta":{"content":"reading"}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"exec","arguments":first}}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":last}}]},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":9}}),
+            ],
+        );
+        assert_eq!(preview, "reading");
+        assert_eq!(chat["usage"]["prompt_tokens"], 12);
+        let (claude, _) = stream(
+            WireKind::Anthropic,
+            vec![
+                json!({"type":"message_start","message":{"usage":{"input_tokens":12}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"exec","id":"a"}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":first}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":last}}),
+                json!({"type":"message_delta","usage":{"output_tokens":9}}),
+                json!({"type":"message_stop"}),
+            ],
+        );
+        assert_eq!(
+            claude["usage"],
+            json!({"input_tokens":12,"output_tokens":9})
+        );
+        for (kind, body) in [
+            (WireKind::OpenAiCompat, chat),
+            (WireKind::Anthropic, claude),
+        ] {
+            let msg = parse_response(kind, &body).unwrap();
+            assert_eq!(
+                extract_exec_code(&msg).unwrap().unwrap(),
+                ("a".into(), "text('hello')".into())
+            );
+        }
+    }
+
+    #[test]
+    fn responses_and_gemini_finish_with_the_visible_answer() {
+        let (responses, preview) = stream(
+            WireKind::OpenAiResponses,
+            vec![
+                json!({"type":"response.output_text.delta","delta":"hello"}),
+                json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"text":"hello"}]}]}}),
+            ],
+        );
+        let (gemini, visible) = stream(
+            WireKind::Gemini,
+            vec![
+                json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"internal"},{"text":"hel"}]}}]}),
+                json!({"candidates":[{"content":{"parts":[{"text":"lo"}]},"finishReason":"STOP"}]}),
+            ],
+        );
+        for (kind, body, text) in [
+            (WireKind::OpenAiResponses, responses, preview),
+            (WireKind::Gemini, gemini, visible),
+        ] {
+            assert_eq!(text, "hello");
+            assert_eq!(parse_response(kind, &body).unwrap().text_only(), text);
+        }
+    }
+
+    #[test]
+    fn truncated_or_wrong_protocol_stream_cannot_finish_a_tool_call() {
+        let partial = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"exec","id":"a","input":{"code":"text(1)"}}}
+
+"#;
+        for tail in ["", "data: [DONE]\n\n", "data: broken\n\n"] {
+            assert!(read(
+                format!("{partial}{tail}").as_bytes(),
+                WireKind::Anthropic,
+                &|_| {}
+            )
+            .is_err());
+        }
     }
 }
