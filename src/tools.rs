@@ -535,7 +535,16 @@ impl Broker {
     // ---------- path confinement + secret blocking ----------
     fn resolve(&self, path: &str) -> TResult<(PathBuf, PathBuf)> {
         let root_canon = fs_canonical(&self.inner.root);
-        let joined = if Path::new(path).is_absolute() { PathBuf::from(path) } else { self.inner.root.join(path) };
+        // Build the joined path from the *canonical* root so both sides of the
+        // containment check use the same representation. On macOS the temp dir
+        // is a symlink (/var -> /private/var) and on Windows canonicalize()
+        // returns a \\?\ verbatim path; joining against the raw root made every
+        // relative path look like it escaped the workspace.
+        let joined = if Path::new(path).is_absolute() {
+            canonicalize_or_nearest(Path::new(path))
+        } else {
+            root_canon.join(path)
+        };
         let norm = lexical_normalize(&joined);
         if is_blocked_rel(&norm, &root_canon) {
             return Err(err_blocked(format!("path {path:?} is blocked (secret/vault material is never exposed to tools)")));
@@ -785,6 +794,31 @@ pub fn fs_canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Canonicalize `p`, or the nearest existing ancestor when `p` doesn't exist
+/// yet (e.g. a write to a new file). Keeps paths comparable to a canonicalized
+/// workspace root on platforms where canonicalization rewrites the prefix.
+fn canonicalize_or_nearest(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        cur = parent;
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            let mut out = c;
+            for name in tail.into_iter().rev() {
+                out.push(name);
+            }
+            return lexical_normalize(&out);
+        }
+    }
+    lexical_normalize(p)
+}
+
 fn lexical_normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -956,6 +990,25 @@ mod tests {
         p
     }
     fn broker(root: &Path) -> Broker { Broker::new(root.to_path_buf(), Arc::new(|_| true)) }
+
+    // Regression: a workspace reached through a symlink (macOS temp dirs:
+    // /var -> /private/var) must still resolve relative paths. The root is
+    // canonicalized for the containment check, so the joined path must be
+    // built from that canonical root too, not from the raw symlinked path.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_resolves_relative_paths() {
+        let real = tmp();
+        let link = tmp();
+        std::fs::remove_dir(&link).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(real.join("a.txt"), "hello").unwrap();
+        let b = broker(&link);
+        let v = b.call("fs", "read", &json!({"path":"a.txt"})).unwrap();
+        assert_eq!(v["content"], "hello");
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&real);
+    }
 
     #[test]
     fn fs_edit_unique_and_hints() {
