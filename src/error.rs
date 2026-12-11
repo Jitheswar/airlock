@@ -40,15 +40,6 @@ impl std::error::Error for ToolError {}
 
 pub type TResult<T> = Result<T, ToolError>;
 
-pub fn err_validation(msg: impl Into<String>) -> ToolError {
-    ToolError::new("validation", msg)
-}
-pub fn err_not_found(msg: impl Into<String>) -> ToolError {
-    ToolError::new("not_found", msg)
-}
-pub fn err_blocked(msg: impl Into<String>) -> ToolError {
-    ToolError::new("blocked", msg)
-}
 pub fn err_denied(msg: impl Into<String>) -> ToolError {
     ToolError::new("hitl_denied", msg)
 }

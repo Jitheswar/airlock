@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TEXT_TURN_CAP: usize = 8 * 1024;
@@ -41,9 +42,7 @@ pub struct DiskKv {
 
 impl DiskKv {
     pub fn new(session_dir: &Path) -> Self {
-        let dir = session_dir.join("kv");
-        let _ = fs::create_dir_all(&dir);
-        Self { dir }
+        Self { dir: session_dir.join("kv") }
     }
     pub fn dir(&self) -> &Path { &self.dir }
     fn path_for(&self, key: &str) -> PathBuf { self.dir.join(hex(key.as_bytes())) }
@@ -55,17 +54,8 @@ impl DiskKv {
         self.put_bytes(key, value.as_bytes())
     }
     pub fn put_bytes(&self, key: &str, bytes: &[u8]) -> TResult<String> {
-        fs::create_dir_all(&self.dir).map_err(|e| ToolError::new("kv", e.to_string()))?;
-        let p = self.path_for(key);
-        let tmp = p.with_extension("tmp");
-        fs::write(&tmp, bytes).map_err(|e| ToolError::new("kv", e.to_string()))?;
-        fs::rename(&tmp, &p).map_err(|e| ToolError::new("kv", e.to_string()))?;
-        // sidecar index: human-readable key -> hash (sorted for determinism)
-        let idx = self.dir.join("index.json");
-        let mut m: BTreeMap<String, String> = fs::read(&idx).ok()
-            .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        m.insert(key.into(), hex(key.as_bytes()));
-        if let Ok(b) = serde_json::to_vec(&m) { let _ = fs::write(&idx, b); }
+        atomic_write(&self.path_for(key), bytes)
+            .map_err(|e| ToolError::new("kv", format!("write entry {key:?}: {e}")))?;
         Ok(key.to_string())
     }
     pub fn get(&self, key: &str) -> TResult<Value> {
@@ -78,10 +68,20 @@ impl DiskKv {
     }
     pub fn get_bytes(&self, key: &str) -> TResult<Vec<u8>> {
         fs::read(self.path_for(key)).map_err(|e| {
-            ToolError::new("kv_not_found", format!("no KV entry {key:?}: {e}")).with_detail("key", json!(key))
+            let code = if e.kind() == io::ErrorKind::NotFound { "kv_not_found" } else { "kv" };
+            ToolError::new(code, format!("read entry {key:?}: {e}")).with_detail("key", json!(key))
         })
     }
     pub fn has(&self, key: &str) -> bool { self.path_for(key).exists() }
+}
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Append-only session event log.
@@ -102,38 +102,75 @@ pub struct Event {
 impl SessionStore {
     pub fn open(root: &Path, id: &str) -> TResult<Self> {
         sanitize_id(id)?;
-        let dir = root.join(".airlock").join("sessions").join(id);
-        fs::create_dir_all(dir.join("kv")).map_err(|e| ToolError::new("session", e.to_string()))?;
+        let dir = sessions_dir(root, true)?.expect("created sessions directory").join(id);
+        ensure_directory(&dir, true)?;
+        Ok(Self { id: id.into(), dir })
+    }
+    pub fn resume(root: &Path, id: &str) -> TResult<Self> {
+        sanitize_id(id)?;
+        let missing = || ToolError::new("not_found", format!("no session {id:?}; use /sessions or airlock sessions"));
+        let dir = sessions_dir(root, false)?.ok_or_else(missing)?.join(id);
+        if !ensure_directory(&dir, false)? { return Err(missing()); }
         Ok(Self { id: id.into(), dir })
     }
     pub fn create(root: &Path) -> TResult<Self> {
-        let id = format!("s{}-{}", now_ms(), &hex(format!("{:?}{}", std::process::id(), now_ms()).as_bytes())[..8]);
-        Self::open(root, &id)
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let sessions = sessions_dir(root, true)?.expect("created sessions directory");
+        loop {
+            let id = format!("s{}-{:08x}-{:016x}", now_ms(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let dir = sessions.join(&id);
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self { id, dir }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(session_io(&dir, e)),
+            }
+        }
     }
     pub fn dir(&self) -> &Path { &self.dir }
     pub fn events_path(&self) -> PathBuf { self.dir.join("events.jsonl") }
     pub fn kv(&self) -> DiskKv { DiskKv::new(&self.dir) }
 
+    pub fn lock_run(&self) -> TResult<fs::File> {
+        let path = self.dir.join("run.lock");
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(&path).map_err(|e| session_io(&path, e))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => Err(ToolError::retry(
+                "session_busy", format!("session {} is in use; wait or start a new session", self.id),
+            )),
+            Err(fs::TryLockError::Error(e)) => Err(session_io(&path, e)),
+        }
+    }
+
     pub fn append(&self, kind: &str, data: Value) -> TResult<Event> {
-        let events = self.read_all()?;
-        let ev = Event { seq: events.len() as u64, ts_ms: now_ms(), kind: kind.into(), data };
-        let line = serde_json::to_string(&ev).map_err(|e| ToolError::new("session", e.to_string()))?;
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(self.events_path())
-            .map_err(|e| ToolError::new("session", e.to_string()))?;
-        writeln!(f, "{line}").map_err(|e| ToolError::new("session", e.to_string()))?;
+        let path = self.events_path();
+        let mut file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(&path).map_err(|e| session_io(&path, e))?;
+        file.lock().map_err(|e| session_io(&path, e))?;
+        let (seq, end, terminated) = log_tail(&mut file).map_err(|e| session_io(&path, e))?;
+        let ev = Event { seq, ts_ms: now_ms(), kind: kind.into(), data };
+        let mut line = serde_json::to_vec(&ev).map_err(|e| ToolError::new("session", e.to_string()))?;
+        if !terminated { line.insert(0, b'\n'); }
+        line.push(b'\n');
+        file.seek(SeekFrom::End(0)).map_err(|e| session_io(&path, e))?;
+        if let Err(e) = file.write_all(&line) {
+            if let Err(rollback) = file.set_len(end) {
+                return Err(ToolError::new("session", format!("{}: append failed ({e}) and rollback failed ({rollback})", path.display())));
+            }
+            return Err(session_io(&path, e));
+        }
         Ok(ev)
     }
     pub fn read_all(&self) -> TResult<Vec<Event>> {
-        let p = self.events_path();
-        if !p.exists() { return Ok(vec![]); }
-        let text = fs::read_to_string(&p).map_err(|e| ToolError::new("session", e.to_string()))?;
-        let mut out = Vec::new();
-        for (i, line) in text.lines().enumerate() {
-            if line.trim().is_empty() { continue; }
-            out.push(serde_json::from_str::<Event>(line)
-                .map_err(|e| ToolError::new("session", format!("events.jsonl line {} corrupt: {e}", i + 1)))?);
-        }
-        Ok(out)
+        let path = self.events_path();
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(session_io(&path, e)),
+        };
+        file.lock_shared().map_err(|e| session_io(&path, e))?;
+        read_events(&path, file)
     }
     /// Tree hashes recorded by `snapshot` events, indexed by turn.
     pub fn snapshots(&self) -> TResult<BTreeMap<u64, String>> {
@@ -147,8 +184,69 @@ impl SessionStore {
         }
         Ok(m)
     }
-    pub fn path_for_snapshot_index(&self, turn: u64) -> PathBuf {
-        self.dir.join(format!("index.{turn}"))
+
+}
+
+fn sessions_dir(root: &Path, create: bool) -> TResult<Option<PathBuf>> {
+    let state = root.join(".airlock");
+    if !ensure_directory(&state, create)? { return Ok(None); }
+    let sessions = state.join("sessions");
+    Ok(ensure_directory(&sessions, create)?.then_some(sessions))
+}
+
+fn ensure_directory(path: &Path, create: bool) -> TResult<bool> {
+    if create {
+        match fs::create_dir(path) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(session_io(path, e)),
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(ToolError::new("session", format!("{} must be a real directory", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(session_io(path, e)),
+    }
+}
+
+fn session_io(path: &Path, error: io::Error) -> ToolError {
+    ToolError::new("session", format!("{}: {error}", path.display()))
+}
+
+pub(crate) fn read_events(path: &Path, reader: impl Read) -> TResult<Vec<Event>> {
+    use io::BufRead as _;
+    let mut events = Vec::new();
+    for (i, line) in io::BufReader::new(reader).lines().enumerate() {
+        let line = line.map_err(|e| session_io(path, e))?;
+        if line.trim().is_empty() { continue; }
+        events.push(serde_json::from_str(&line).map_err(|e| {
+            ToolError::new("session", format!("{} line {} corrupt: {e}", path.display(), i + 1))
+        })?);
+    }
+    Ok(events)
+}
+
+fn log_tail(file: &mut fs::File) -> io::Result<(u64, u64, bool)> {
+    let end = file.seek(SeekFrom::End(0))?;
+    let mut window = 4096;
+    loop {
+        let start = end.saturating_sub(window);
+        let mut tail = Vec::new();
+        file.seek(SeekFrom::Start(start))?;
+        file.read_to_end(&mut tail)?;
+        let terminated = tail.is_empty() || tail.ends_with(b"\n");
+        let mut lines = tail.rsplit(|b| *b == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            if start != 0 && lines.peek().is_none() { break; }
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            let ev: Event = serde_json::from_slice(line).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("last event corrupt: {e}"))
+            })?;
+            return Ok((ev.seq.checked_add(1).ok_or_else(|| io::Error::other("event sequence overflow"))?, end, terminated));
+        }
+        if start == 0 { return Ok((0, end, terminated)); }
+        window = window.saturating_mul(2);
     }
 }
 
@@ -159,22 +257,27 @@ pub fn sanitize_id(id: &str) -> TResult<()> {
     Ok(())
 }
 
-pub fn list_sessions(root: &Path) -> Vec<String> {
-    let base = root.join(".airlock").join("sessions");
-    let mut v: Vec<String> = fs::read_dir(&base).map(|rd| rd.filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok()).collect()).unwrap_or_default();
-    v.sort();
-    v
+pub fn list_sessions(root: &Path) -> TResult<Vec<String>> {
+    let Some(base) = sessions_dir(root, false)? else { return Ok(Vec::new()); };
+    let mut sessions = Vec::new();
+    for entry in fs::read_dir(&base).map_err(|e| session_io(&base, e))? {
+        let entry = entry.map_err(|e| session_io(&base, e))?;
+        if !entry.file_type().map_err(|e| session_io(&entry.path(), e))?.is_dir() { continue; }
+        if let Ok(id) = entry.file_name().into_string() {
+            if sanitize_id(&id).is_ok() { sessions.push(id); }
+        }
+    }
+    sessions.sort();
+    Ok(sessions)
 }
 
 /// Restorable Observation Masking over canonical message JSON-ish values.
 /// `messages` are IR messages (see ir.rs). Old tool-result blocks beyond the
 /// last `keep_recent` are spilled to KV and replaced with a load() ref.
 /// System/user blocks and error results are never masked.
-pub fn mask_observations(messages: &mut [Value], kv: &DiskKv, keep_recent: usize) -> usize {
+pub fn mask_observations(messages: &mut [Value], kv: &DiskKv, keep_recent: usize) -> TResult<usize> {
     let total_chars: usize = messages.iter().map(|m| m.to_string().len()).sum();
-    if total_chars <= CONTEXT_HIGH_WATER_CHARS { return 0; }
+    if total_chars <= CONTEXT_HIGH_WATER_CHARS { return Ok(0); }
     // collect indices of tool-role messages / tool_result blocks, newest first
     let mut masked = 0usize;
     let mut seen_recent = 0usize;
@@ -192,11 +295,10 @@ pub fn mask_observations(messages: &mut [Value], kv: &DiskKv, keep_recent: usize
             let content = block.get("content").cloned().unwrap_or(Value::Null);
             let text = content.to_string();
             if text.contains("[masked:") { continue; }
-            let is_error = block.get("is_error").and_then(|v| v.as_bool()) == Some(true)
-                || text.contains("\"code\":");
+            let is_error = block.get("is_error").and_then(|v| v.as_bool()) == Some(true);
             if is_error { continue; } // keep errors intact
             let key = format!("mask/{}", &hex(text.as_bytes())[..16]);
-            if kv.put(&key, &content).is_err() { continue; }
+            kv.put(&key, &content)?;
             *block = json!({
                 "kind": "tool_result",
                 "tool_call_id": block.get("tool_call_id").cloned().unwrap_or(Value::Null),
@@ -206,7 +308,7 @@ pub fn mask_observations(messages: &mut [Value], kv: &DiskKv, keep_recent: usize
             masked += 1;
         }
     }
-    masked
+    Ok(masked)
 }
 
 #[cfg(test)]
@@ -246,7 +348,7 @@ mod tests {
             json!({"role":"tool","content":[{"kind":"tool_result","tool_call_id":"2","content":"{\"code\":\"x\"}","is_error":true}]}),
             json!({"role":"tool","content":[{"kind":"tool_result","tool_call_id":"3","content":"recent"}]}),
         ];
-        let n = mask_observations(&mut msgs, &kv, 1);
+        let n = mask_observations(&mut msgs, &kv, 1).unwrap();
         assert_eq!(n, 1);
         let masked_text = msgs[2]["content"][0]["content"].as_str().unwrap();
         assert!(masked_text.contains("load(\"mask/"));

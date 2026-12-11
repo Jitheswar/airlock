@@ -2,9 +2,7 @@
 //! * Client: lazy-loaded external servers over stdio JSON-RPC and Streamable
 //!   HTTP (with SSE-framed responses parsed from the POST body stream).
 //! * Server: airlock exposes exactly one tool — `exec(code)` — as a local
-//!   MCP server. This is the Subscription CLI Bridge core: claude/codex/
-//!   opencode are spawned with their built-in tools disabled and pointed at
-//!   this server, so the subscription model runs entirely through our sandbox.
+//!   MCP server used by the Claude Code subscription bridge.
 
 use crate::error::{ToolError, TResult};
 use crate::ir::SYSTEM_PROMPT_TOOL_DESC;
@@ -12,15 +10,19 @@ use crate::kv::DiskKv;
 use crate::sandbox::{Sandbox, SandboxLimits, SandboxOutcome};
 use crate::tools::{Broker, McpClientDyn, ToolDef};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-const PROTOCOL: &str = "2024-11-05";
+const PROTOCOL: &str = "2025-11-25";
+const PROTOCOLS: &[&str] = &[PROTOCOL, "2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_MESSAGE: u64 = 8 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(120);
 
 fn rpc_error_to_tool(msg: &str) -> ToolError {
-    ToolError::new("mcp_error", msg.to_string()).with_detail("retryable", json!(false))
+    ToolError::new("mcp_error", msg)
 }
 
 fn content_to_value(result: &Value) -> TResult<Value> {
@@ -47,24 +49,75 @@ fn content_to_value(result: &Value) -> TResult<Value> {
     Ok(inner.clone())
 }
 
-fn defs_from_list(ns: &str, result: &Value) -> Vec<ToolDef> {
-    let mut out = Vec::new();
-    if let Some(tools) = result.get("tools").and_then(|t| t.as_array()) {
-        for t in tools {
-            let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-            if name.is_empty() { continue; }
-            let desc = t.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
-            let schema = t.get("inputSchema").cloned()
-                .unwrap_or_else(|| json!({"type":"object","properties":{}}));
-            let mut def = ToolDef::new(ns, &sanitize_tool_name(&name), &desc, schema);
-            // External MCP servers are untrusted sources by default: their
-            // outputs taint the session (CaMeL), escalating later mutations to HITL.
-            def.untrusted_source = true;
-            if let Some(o) = t.get("outputSchema") { def.output_schema = Some(o.clone()); }
-            out.push(def);
+#[derive(Default)]
+struct Tools {
+    names: HashMap<String, String>,
+    definitions: Vec<ToolDef>,
+}
+
+impl Tools {
+    fn append(&mut self, namespace: &str, result: &Value) -> TResult<()> {
+        let tools = result["tools"].as_array().ok_or_else(|| rpc_error_to_tool("tools/list omitted its tools array"))?;
+        for tool in tools {
+            let name = tool["name"].as_str().filter(|name| !name.is_empty())
+                .ok_or_else(|| rpc_error_to_tool("tool is missing its name"))?;
+            let local = sanitize_tool_name(name);
+            if self.names.insert(local.clone(), name.to_owned()).is_some() {
+                return Err(rpc_error_to_tool(&format!("ambiguous tool name in {namespace}: {local}")));
+            }
+            let input = tool.get("inputSchema").cloned().ok_or_else(|| rpc_error_to_tool("tool is missing inputSchema"))?;
+            let mut definition = ToolDef::new(namespace, &local, tool["description"].as_str().unwrap_or(""), input).untrusted();
+            definition.output_schema = tool.get("outputSchema").cloned();
+            self.definitions.push(definition);
         }
+        Ok(())
     }
-    out
+
+    fn lookup<'a>(&'a self, local: &str) -> TResult<&'a str> {
+        self.names.get(local).map(String::as_str).ok_or_else(|| rpc_error_to_tool(&format!("unknown MCP tool {local:?}")))
+    }
+}
+
+fn list(namespace: &str, mut request: impl FnMut(Value) -> TResult<Value>) -> TResult<Tools> {
+    let mut tools = Tools::default();
+    let mut params = json!({});
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let result = request(params)?;
+        tools.append(namespace, &result)?;
+        let Some(cursor) = result["nextCursor"].as_str() else { return Ok(tools); };
+        if !seen.insert(cursor.to_owned()) || seen.len() >= 100 {
+            return Err(rpc_error_to_tool("tools/list pagination did not finish"));
+        }
+        params = json!({"cursor":cursor});
+    }
+}
+
+fn init_request() -> Value {
+    json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "airlock", "version": env!("CARGO_PKG_VERSION")}})
+}
+
+fn protocol(result: &Value) -> TResult<String> {
+    let version = result["protocolVersion"].as_str().filter(|version| PROTOCOLS.contains(version))
+        .ok_or_else(|| rpc_error_to_tool("MCP server selected an unsupported protocol version"))?;
+    Ok(version.to_owned())
+}
+
+fn request_message(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+
+fn initialized() -> Value {
+    json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+}
+
+fn rpc_result(response: Value) -> TResult<Value> {
+    if let Some(e) = response.get("error") { return Err(rpc_error_to_tool(&e.to_string())); }
+    response.get("result").cloned().ok_or_else(|| rpc_error_to_tool("MCP reply has no result"))
+}
+
+fn parse(message: &[u8]) -> TResult<Value> {
+    serde_json::from_slice(message).map_err(|e| rpc_error_to_tool(&format!("invalid JSON-RPC message: {e}")))
 }
 
 pub fn sanitize_tool_name(name: &str) -> String {
@@ -74,149 +127,257 @@ pub fn sanitize_tool_name(name: &str) -> String {
     s
 }
 
-// ---------------- stdio client ----------------
 pub struct McpStdio {
-    ns: String,
-    _child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
-    reader: Mutex<BufReader<std::process::ChildStdout>>,
-    next_id: Mutex<i64>,
+    namespace: String,
+    connection: Mutex<StdioConnection>,
+    tools: Mutex<Option<Tools>>,
+}
+
+struct StdioConnection {
+    child: Child,
+    writer: ChildStdin,
+    reader: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Drop for StdioConnection {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use rustix::process::{kill_process_group, Pid, Signal};
+            match kill_process_group(Pid::from_child(&self.child), Signal::KILL) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                Err(e) => eprintln!("Could not stop MCP process group: {e}"),
+            }
+        }
+        if let Err(e) = self.child.kill() {
+            if e.kind() != io::ErrorKind::InvalidInput { eprintln!("Could not stop MCP server: {e}"); }
+        }
+        if let Err(e) = self.child.wait() { eprintln!("Could not reap MCP server: {e}"); }
+    }
 }
 
 impl McpStdio {
-    pub fn spawn(ns: &str, program: &str, args: &[String], cwd: Option<&std::path::Path>, env: &BTreeMap<String, String>) -> TResult<Self> {
-        let mut cmd = Command::new(program);
-        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        if let Some(c) = cwd { cmd.current_dir(c); }
-        for (k, v) in env { cmd.env(k, v); }
-        let mut child = cmd.spawn().map_err(|e| ToolError::retry("mcp_spawn", format!("spawn {program}: {e}")))?;
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let c = Self { ns: ns.into(), _child: Mutex::new(child), stdin: Mutex::new(stdin),
-            reader: Mutex::new(BufReader::new(stdout)), next_id: Mutex::new(0) };
-        c.request("initialize", json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "airlock", "version": env!("CARGO_PKG_VERSION")}}))?;
-        c.notify("notifications/initialized", json!({}));
-        Ok(c)
+    pub fn spawn(namespace: &str, program: &str, args: &[String], cwd: Option<&std::path::Path>, env: &BTreeMap<String, String>) -> TResult<Self> {
+        let mut command = Command::new(program);
+        command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).envs(env);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
+        if let Some(cwd) = cwd { command.current_dir(cwd); }
+        let mut child = command.spawn().map_err(|e| ToolError::retry("mcp_spawn", format!("spawn {program}: {e}")))?;
+        let writer = child.stdin.take().expect("piped stdin");
+        let reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut connection = StdioConnection { child, writer, reader, next_id: 0 };
+        #[cfg(unix)]
+        connection.nonblocking()?;
+        let reply = connection.request("initialize", init_request())?;
+        protocol(&reply)?;
+        connection.send(&initialized(), Instant::now() + TIMEOUT)?;
+        Ok(Self { namespace: namespace.into(), connection: Mutex::new(connection), tools: Mutex::new(None) })
     }
-    fn next(&self) -> i64 { let mut n = self.next_id.lock().unwrap(); *n += 1; *n }
-    fn send(&self, v: &Value) -> TResult<()> {
-        let line = serde_json::to_string(v).map_err(|e| ToolError::new("mcp", e.to_string()))?;
-        let mut w = self.stdin.lock().unwrap();
-        writeln!(w, "{line}").map_err(|e| ToolError::retry("mcp_io", e.to_string()))?;
-        w.flush().map_err(|e| ToolError::retry("mcp_io", e.to_string()))?;
+
+    fn tools(&self, state: &mut Option<Tools>) -> TResult<()> {
+        if state.is_none() {
+            let mut connection = self.connection.lock().unwrap();
+            *state = Some(list(&self.namespace, |params| connection.request("tools/list", params))?);
+        }
         Ok(())
     }
-    fn notify(&self, method: &str, params: Value) {
-        let _ = self.send(&json!({"jsonrpc":"2.0","method":method,"params":params}));
+}
+
+fn io_error(error: io::Error) -> ToolError {
+    ToolError::retry("mcp_io", error.to_string())
+}
+
+impl StdioConnection {
+    #[cfg(unix)]
+    fn nonblocking(&self) -> TResult<()> {
+        use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+        use std::os::fd::AsFd as _;
+        for fd in [self.writer.as_fd(), self.reader.get_ref().as_fd()] {
+            let flags = fcntl_getfl(fd).map_err(|e| io_error(e.into()))?;
+            fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(|e| io_error(e.into()))?;
+        }
+        Ok(())
     }
-    fn request(&self, method: &str, params: Value) -> TResult<Value> {
-        let id = self.next();
-        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
-        let mut reader = self.reader.lock().unwrap();
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).map_err(|e| ToolError::retry("mcp_io", e.to_string()))?;
-            if n == 0 { return Err(ToolError::retry("mcp_eof", "MCP server closed stdout")); }
-            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
-            if v.get("id").and_then(|x| x.as_i64()) == Some(id) {
-                if let Some(e) = v.get("error") { return Err(rpc_error_to_tool(&e.to_string())); }
-                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
-            }
-            // notifications / server-initiated requests: answer pings, ignore the rest
-            if v.get("method").and_then(|m| m.as_str()) == Some("ping") {
-                drop(reader);
-                let _ = self.send(&json!({"jsonrpc":"2.0","id":v.get("id").cloned().unwrap_or(Value::Null),"result":{}}));
-                reader = self.reader.lock().unwrap();
+
+    fn send(&mut self, message: &Value, deadline: Instant) -> TResult<()> {
+        let mut bytes = message.to_string().into_bytes();
+        bytes.push(b'\n');
+        let mut left = bytes.as_slice();
+        while !left.is_empty() {
+            match self.writer.write(left) {
+                Ok(0) => return Err(rpc_error_to_tool("MCP server closed stdin")),
+                Ok(n) => left = &left[n..],
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_io(deadline)?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(e)),
             }
         }
+        Ok(())
     }
+
+    fn request(&mut self, method: &str, params: Value) -> TResult<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let deadline = Instant::now() + TIMEOUT;
+        self.send(&request_message(id, method, params), deadline)?;
+        let mut line = Vec::new();
+        loop {
+            let remaining = MAX_MESSAGE.saturating_sub(line.len() as u64);
+            if remaining == 0 { return Err(rpc_error_to_tool("MCP message exceeds size limit")); }
+            match self.reader.by_ref().take(remaining).read_until(b'\n', &mut line) {
+                Ok(0) => return Err(rpc_error_to_tool("MCP server closed stdout")),
+                Ok(_) if !line.ends_with(b"\n") => return Err(rpc_error_to_tool("unterminated or oversized MCP reply")),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => { wait_io(deadline)?; continue; }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(e)),
+            }
+            let message = parse(&line)?;
+            line.clear();
+            if let Some(method) = message["method"].as_str() {
+                if let Some(id) = message.get("id") {
+                    let reply = if method == "ping" { json!({"jsonrpc":"2.0","id":id,"result":{}}) }
+                        else { json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method unsupported"}}) };
+                    self.send(&reply, deadline)?;
+                }
+            } else if message["id"] == id {
+                return rpc_result(message);
+            }
+            if Instant::now() >= deadline { return Err(rpc_error_to_tool("MCP request timed out")); }
+        }
+    }
+}
+
+fn wait_io(deadline: Instant) -> TResult<()> {
+    if Instant::now() >= deadline { return Err(rpc_error_to_tool("MCP request timed out")); }
+    std::thread::sleep(Duration::from_millis(2));
+    Ok(())
 }
 
 impl McpClientDyn for McpStdio {
-    fn call_tool(&self, name: &str, args: &Value) -> TResult<Value> {
-        let r = self.request("tools/call", json!({"name": name, "arguments": args}))?;
-        content_to_value(&json!({"result": r}))
+    fn call_tool(&self, local: &str, args: &Value) -> TResult<Value> {
+        let mut tools = self.tools.lock().unwrap();
+        self.tools(&mut tools)?;
+        let name = tools.as_ref().expect("loaded tools").lookup(local)?;
+        let response = self.connection.lock().unwrap().request("tools/call", json!({"name":name,"arguments":args}))?;
+        content_to_value(&response)
     }
     fn list_tools(&self) -> TResult<Vec<ToolDef>> {
-        let r = self.request("tools/list", json!({}))?;
-        Ok(defs_from_list(&self.ns, &r))
+        let mut tools = self.tools.lock().unwrap();
+        self.tools(&mut tools)?;
+        Ok(tools.as_ref().expect("loaded tools").definitions.clone())
     }
 }
 
-// ---------------- Streamable HTTP client ----------------
 pub struct HttpClient {
-    ns: String,
-    base: String,
+    namespace: String,
+    url: String,
     auth_header: Option<(String, String)>,
-    session_id: Mutex<Option<String>>,
+    client: OnceLock<TResult<reqwest::blocking::Client>>,
+    connection: Mutex<HttpConnection>,
+}
+
+#[derive(Default)]
+struct HttpConnection {
+    protocol: Option<String>,
+    session: Option<String>,
+    next_id: u64,
+    tools: Option<Tools>,
 }
 
 impl HttpClient {
-    pub fn new(ns: &str, base: &str, auth_header: Option<(String, String)>) -> Self {
-        Self { ns: ns.into(), base: base.trim_end_matches('/').into(), auth_header, session_id: Mutex::new(None) }
+    pub fn new(namespace: &str, url: &str, auth_header: Option<(String, String)>) -> Self {
+        Self { namespace: namespace.into(), url: url.into(), auth_header, client: OnceLock::new(),
+            connection: Mutex::new(HttpConnection::default()) }
     }
-    fn client(&self) -> reqwest::blocking::Client {
-        reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(120)).build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new())
-    }
-    fn post(&self, body: &Value) -> TResult<Value> {
-        let mut req = self.client().post(&self.base)
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream");
-        if let Some(h) = self.session_id.lock().unwrap().clone() { req = req.header("mcp-session-id", h); }
-        if let Some((k, v)) = &self.auth_header { req = req.header(k.clone(), v.clone()); }
-        let resp = req.json(body).send().map_err(|e| ToolError::retry("mcp_http", e.to_string()))?;
-        if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|h| h.to_str().ok()) {
-            *self.session_id.lock().unwrap() = Some(sid.to_string());
+
+    fn post(&self, body: &Value, connection: &mut HttpConnection) -> TResult<Option<Value>> {
+        let error = |e: reqwest::Error| rpc_error_to_tool(&e.without_url().to_string());
+        let client = self.client.get_or_init(|| reqwest::blocking::Client::builder().timeout(TIMEOUT).build().map_err(error))
+            .as_ref().map_err(Clone::clone)?;
+        let mut request = client.post(&self.url).header("accept", "application/json, text/event-stream");
+        if let Some(id) = &connection.session { request = request.header("mcp-session-id", id); }
+        if let Some(version) = &connection.protocol { request = request.header("mcp-protocol-version", version); }
+        if let Some((key, value)) = &self.auth_header { request = request.header(key, value); }
+        let response = request.json(body).send().map_err(error)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND && connection.session.is_some() {
+            *connection = HttpConnection::default();
+            return Err(ToolError::retry("mcp_session", "MCP session expired; retry to reconnect"));
         }
-        let status = resp.status();
-        let text = resp.text().map_err(|e| ToolError::retry("mcp_http", e.to_string()))?;
-        if !status.is_success() {
-            return Err(ToolError::new("mcp_http", format!("HTTP {status}: {}", crate::tools::truncate(&text, 400))));
+        let response = response.error_for_status().map_err(error)?;
+        if let Some(id) = response.headers().get("mcp-session-id") {
+            connection.session = Some(id.to_str().map_err(|_| rpc_error_to_tool("invalid MCP session ID"))?.to_owned());
         }
-        // JSON or SSE-framed JSON-RPC
-        if let Ok(v) = serde_json::from_str::<Value>(&text) { return Ok(v); }
-        let msgs = parse_sse_messages(&text);
-        let want_id = body.get("id").cloned();
-        for m in &msgs {
-            if want_id.is_none() || m.get("id") == want_id.as_ref() { return Ok(m.clone()); }
+        let Some(id) = body.get("id") else { return Ok(None); };
+        let streamed = response.headers().get("content-type").and_then(|t| t.to_str().ok())
+            .is_some_and(|t| t.starts_with("text/event-stream"));
+        let mut body = BufReader::new(response.take(MAX_MESSAGE));
+        if streamed { return read_sse(&mut body, id).map(Some); }
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes).map_err(io_error)?;
+        let message = parse(&bytes)?;
+        if message["id"] != *id { return Err(rpc_error_to_tool("wrong MCP response ID")); }
+        Ok(Some(message))
+    }
+
+    fn request(&self, connection: &mut HttpConnection, method: &str, params: Value) -> TResult<Value> {
+        connection.next_id += 1;
+        let message = request_message(connection.next_id, method, params);
+        rpc_result(self.post(&message, connection)?.ok_or_else(|| rpc_error_to_tool("missing MCP response"))?)
+    }
+
+    fn tools(&self, connection: &mut HttpConnection) -> TResult<()> {
+        if connection.protocol.is_none() {
+            let result = self.request(connection, "initialize", init_request())?;
+            connection.protocol = Some(protocol(&result)?);
+            if let Err(e) = self.post(&initialized(), connection) {
+                *connection = HttpConnection::default();
+                return Err(e);
+            }
         }
-        msgs.into_iter().next().ok_or_else(|| ToolError::new("mcp_http", "empty MCP response"))
-    }
-    fn request(&self, id: i64, method: &str, params: Value) -> TResult<Value> {
-        let v = self.post(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
-        if let Some(e) = v.get("error") { return Err(rpc_error_to_tool(&e.to_string())); }
-        Ok(v.get("result").cloned().unwrap_or(v))
-    }
-    pub fn initialize(&self) -> TResult<()> {
-        let _ = self.request(1, "initialize", json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "airlock", "version": env!("CARGO_PKG_VERSION")}}))?;
-        let _ = self.post(&json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}));
+        if connection.tools.is_none() {
+            connection.tools = Some(list(&self.namespace, |params| self.request(connection, "tools/list", params))?);
+        }
         Ok(())
     }
 }
 
-pub fn parse_sse_messages(text: &str) -> Vec<Value> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if let Some(d) = line.strip_prefix("data:") {
-            let d = d.trim();
-            if d.is_empty() || d == "[DONE]" { continue; }
-            if let Ok(v) = serde_json::from_str::<Value>(d) { out.push(v); }
+fn read_sse(reader: &mut impl BufRead, id: &Value) -> TResult<Value> {
+    let mut data = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let size = reader.read_until(b'\n', &mut line).map_err(io_error)?;
+        if size == 0 || matches!(&line[..], b"\n" | b"\r\n") {
+            if !data.is_empty() {
+                let message = parse(&data)?;
+                if message["id"] == *id && message.get("method").is_none() { return Ok(message); }
+                data.clear();
+            }
+            if size == 0 { return Err(rpc_error_to_tool("MCP event stream ended before the response")); }
+        } else if let Some(field) = line.strip_prefix(b"data:") {
+            data.extend_from_slice(field);
         }
     }
-    out
 }
 
 impl McpClientDyn for HttpClient {
-    fn call_tool(&self, name: &str, args: &Value) -> TResult<Value> {
-        if self.session_id.lock().unwrap().is_none() { self.initialize()?; }
-        let r = self.request(2, "tools/call", json!({"name": name, "arguments": args}))?;
-        content_to_value(&json!({"result": r}))
+    fn call_tool(&self, local: &str, args: &Value) -> TResult<Value> {
+        let mut connection = self.connection.lock().unwrap();
+        self.tools(&mut connection)?;
+        let name = connection.tools.as_ref().expect("loaded tools").lookup(local)?.to_owned();
+        let result = self.request(&mut connection, "tools/call", json!({"name":name,"arguments":args}))?;
+        content_to_value(&result)
     }
     fn list_tools(&self) -> TResult<Vec<ToolDef>> {
-        if self.session_id.lock().unwrap().is_none() { self.initialize()?; }
-        let r = self.request(3, "tools/list", json!({}))?;
-        Ok(defs_from_list(&self.ns, &r))
+        let mut connection = self.connection.lock().unwrap();
+        self.tools(&mut connection)?;
+        Ok(connection.tools.as_ref().expect("loaded tools").definitions.clone())
     }
 }
 
@@ -238,8 +399,12 @@ pub fn render_outcome(out: &SandboxOutcome) -> String {
 }
 
 pub fn outcome_to_mcp_content(out: &SandboxOutcome) -> Value {
+    let mut content = vec![json!({"type": "text", "text": render_outcome(out)})];
+    content.extend(out.media.iter().map(|media| json!({
+        "type": media["kind"], "mimeType": media["mime"], "data": media["data_b64"],
+    })));
     json!({
-        "content": [{"type": "text", "text": render_outcome(out)}],
+        "content": content,
         "structuredContent": {
             "texts": out.texts, "media": out.media, "plan": out.plan,
             "done": out.done, "aborted_orphans": out.aborted_orphans, "error": out.error,
@@ -257,19 +422,27 @@ where F: Fn() -> (Broker, DiskKv, SandboxLimits) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::BufWriter::new(std::io::stdout());
     let mut reader = BufReader::new(stdin);
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = reader.by_ref().take(MAX_MESSAGE).read_until(b'\n', &mut line)?;
         if n == 0 { break; }
-        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        if !line.ends_with(b"\n") {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unterminated or oversized MCP message"));
+        }
+        let Ok(req) = serde_json::from_slice::<Value>(&line) else {
+            writeln!(stdout, "{}", json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}))?;
+            stdout.flush()?;
+            continue;
+        };
         let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or(json!({}));
+        let method = req["method"].as_str().unwrap_or("");
+        let params = &req["params"];
+        if id.is_none() { continue; }
         let reply: Option<Value> = match method {
             "initialize" => Some(json!({
                 "jsonrpc":"2.0","id":id,"result":{
-                    "protocolVersion": PROTOCOL,
+                    "protocolVersion": params["protocolVersion"].as_str().filter(|v| PROTOCOLS.contains(v)).unwrap_or(PROTOCOL),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "airlock", "version": env!("CARGO_PKG_VERSION")}}})),
             "notifications/initialized" | "notifications/cancelled" => None,
@@ -284,11 +457,11 @@ where F: Fn() -> (Broker, DiskKv, SandboxLimits) {
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 if name != "exec" {
                     Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":format!("unknown tool {name:?}; only exec is exposed")}}))
+                } else if let Err(error) = crate::schema::validate(&args, &crate::schema::exec_tool_schema()) {
+                    Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":error.message}}))
                 } else {
-                    let code = args.get("code").and_then(|c| c.as_str()).unwrap_or("");
                     let (broker, kv, limits) = make();
-                    let sb = Sandbox::new(broker, kv, limits);
-                    let out = sb.run(code);
+                    let out = Sandbox::new(broker, kv, limits).run(args["code"].as_str().expect("validated code"));
                     Some(json!({"jsonrpc":"2.0","id":id,"result": outcome_to_mcp_content(&out)}))
                 }
             }
@@ -311,16 +484,10 @@ mod tests {
         assert_eq!(sanitize_tool_name("9lives"), "_9lives");
     }
     #[test]
-    fn sse_parse() {
-        let text = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\ndata: [DONE]\n";
-        let ms = parse_sse_messages(text);
-        assert_eq!(ms.len(), 1);
-    }
-    #[test]
-    fn defs_mark_untrusted() {
-        let list = json!({"tools":[{"name":"fetch","description":"f","inputSchema":{"type":"object"}}]});
-        let d = defs_from_list("web", &list);
-        assert!(d[0].untrusted_source);
-        assert_eq!(d[0].full(), "web.fetch");
+    fn sse_skips_messages_with_unrelated_ids() {
+        let stream = b"event: message\ndata: {\"id\":4,\"result\":{}}\n\ndata: {\"id\":9,\n data: \"result\":42}\n\n";
+        let clean = String::from_utf8_lossy(stream).replace("\n data:", "\ndata:");
+        let result = read_sse(&mut clean.as_bytes(), &json!(9)).unwrap();
+        assert_eq!(result["result"], 42);
     }
 }

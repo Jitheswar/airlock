@@ -6,7 +6,10 @@
 //! paused) until the client replies `{"hitl_id":N,"decision":bool}`.
 
 use crate::error::{ToolError, TResult};
-use crate::kv::DiskKv;
+use crate::kv::{sanitize_id, SessionStore};
+use crate::policy::PolicyConfig;
+use crate::security::Boundary;
+use crate::tools::Approver;
 use crate::sandbox::{Sandbox, SandboxLimits};
 use crate::session::{apply_exec_meter, render_ledger_value};
 use crate::steering::{SteeringNote, SteeringQueue};
@@ -15,10 +18,14 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::{self, Read as _};
+use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+use std::time::Duration;
 use std::sync::{Arc, Mutex};
 
-pub struct Conn {
+struct Conn {
     writer: Mutex<BufWriter<UnixStream>>,
     reader: Mutex<BufReader<UnixStream>>,
     hitl_seq: Mutex<u64>,
@@ -36,57 +43,137 @@ pub fn conn_approver() -> crate::tools::Approver {
             let ev = json!({"event":"hitl","hitl_id":id,"tool":req.tool,"reason":req.reason,"args_summary":req.args_summary,"tainted":req.tainted});
             {
                 let mut w = conn.writer.lock().unwrap();
-                if writeln!(w, "{ev}").is_err() { return false; }
-                let _ = w.flush();
+                if writeln!(w, "{ev}").and_then(|()| w.flush()).is_err() { return false; }
             }
             let mut line = String::new();
             {
                 let mut r = conn.reader.lock().unwrap();
-                match r.read_line(&mut line) {
+                match r.by_ref().take(MAX_REQUEST).read_line(&mut line) {
                     Ok(0) | Err(_) => return false,
                     _ => {}
                 }
             }
             let v: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
-            v.get("decision").and_then(|d| d.as_bool()).unwrap_or(false)
+            v["hitl_id"].as_u64() == Some(id) && v["decision"].as_bool() == Some(true)
         })
     })
 }
 
+const MAX_REQUEST: u64 = 1024 * 1024;
+
 pub struct DaemonState {
-    pub broker: Broker,
-    pub kvs: Mutex<HashMap<String, DiskKv>>,
-    pub limits: SandboxLimits,
-    pub root: std::path::PathBuf,
-    /// Live steering inbox shared by all client connections.
-    pub steering: SteeringQueue,
+    root: PathBuf,
+    boundary: Boundary,
+    hitl: String,
+    approver: Approver,
+    policy: PolicyConfig,
+    brokers: Mutex<HashMap<String, Broker>>,
 }
 
 impl DaemonState {
-    pub fn kv_for(&self, session: &str) -> DiskKv {
-        let mut m = self.kvs.lock().unwrap();
-        m.entry(session.to_string()).or_insert_with(|| {
-            let dir = self.root.join(".airlock").join("sessions").join(session);
-            let _ = std::fs::create_dir_all(&dir);
-            DiskKv::new(&dir)
-        }).clone()
+    pub fn new(root: PathBuf, boundary: Boundary, hitl: String, policy: PolicyConfig) -> Self {
+        let approver = match hitl.as_str() {
+            "allow" => crate::allow_approver(),
+            "deny" => crate::deny_approver(),
+            _ => conn_approver(),
+        };
+        Self { root, boundary, hitl, approver, policy, brokers: Mutex::new(HashMap::new()) }
+    }
+
+    fn broker(&self, session: &SessionStore) -> TResult<Broker> {
+        let mut brokers = self.brokers.lock().unwrap();
+        if let Some(broker) = brokers.get(&session.id) { return Ok(broker.clone()); }
+        let broker = Broker::new(self.root.clone(), self.approver.clone())
+            .with_boundary(self.boundary).with_policy(self.policy.clone());
+        broker.attach_read_ledger(session.dir().join("read-hashes.json"))?;
+        brokers.insert(session.id.clone(), broker.clone());
+        Ok(broker)
+    }
+
+    fn run(&self, method: &str, params: &Value) -> TResult<Value> {
+        if method == "health" {
+            return Ok(json!({"version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
+                "root": self.root, "boundary": self.boundary.as_str(), "hitl": self.hitl}));
+        }
+        let id = params["session"].as_str().unwrap_or("cli");
+        sanitize_id(id)?;
+        let store = SessionStore::open(&self.root, id)?;
+        let steering = SteeringQueue::file_backed(store.dir().join("steering.jsonl"));
+        match method {
+            "steer" => {
+                let text = required_string(params, "note")?.to_owned();
+                let allow_background = params.get("background").map(|v| serde_json::from_value(v.clone()))
+                    .transpose().map_err(|e| ToolError::new("validation", format!("background: {e}")))?
+                    .unwrap_or_default();
+                steering.submit(SteeringNote { text, allow_background })?;
+                Ok(json!({"queued": steering.pending()?}))
+            }
+            "steering" => Ok(json!({"pending": steering.pending()?})),
+            "wait" => Ok(self.broker(&store)?.wait_handle(required_string(params, "handle")?)),
+            "exec" => {
+                let code = required_string(params, "code")?;
+                let _run = store.lock_run()?;
+                let deadline = params["deadline_ms"].as_u64().unwrap_or(0);
+                let instant = if deadline == 0 { None } else { std::time::Instant::now().checked_add(Duration::from_millis(deadline)) };
+                let mut outcome = Sandbox::new(self.broker(&store)?.with_deadline(instant), store.kv(), SandboxLimits::default()).run(code);
+                apply_exec_meter(&mut outcome, 1, deadline, crate::kv::CONTEXT_HIGH_WATER_CHARS);
+                let notes = steering.drain()?;
+                for note in &notes {
+                    outcome.ledger.insert(0, format!("[STEERING] {}", note.text));
+                }
+                Ok(json!({"exec": render_ledger_value(&outcome), "steering": notes}))
+            }
+            _ => Err(ToolError::new("validation", format!("unknown method {method:?}"))),
+        }
     }
 }
 
+fn required_string<'a>(v: &'a Value, field: &str) -> TResult<&'a str> {
+    v[field].as_str().ok_or_else(|| ToolError::new("validation", format!("missing string field {field:?}")))
+}
+
+fn socket_error(path: &Path, e: impl std::fmt::Display) -> ToolError {
+    ToolError::new("daemon", format!("{}: {e}", path.display()))
+}
+
 pub fn serve(socket_path: &Path, state: Arc<DaemonState>) -> TResult<()> {
-    if let Some(parent) = socket_path.parent() { let _ = std::fs::create_dir_all(parent); }
-    let _ = std::fs::remove_file(socket_path);
-    let listener = UnixListener::bind(socket_path)
-        .map_err(|e| ToolError::new("daemon", format!("bind {}: {e}", socket_path.display())))?;
+    let fail = |e| socket_error(socket_path, e);
+    if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(fail)?;
+    }
+    let socket_lock = socket_path.with_extension("socket-lock");
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(socket_lock).map_err(fail)?;
+    lock.try_lock().map_err(|e| socket_error(socket_path, e))?;
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(socket_path) {
+            Ok(_) => return Err(socket_error(socket_path, "already in use")),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(socket_path).map_err(fail)?,
+            Err(e) => return Err(fail(e)),
+        },
+        Ok(_) => return Err(socket_error(socket_path, "existing path is not a socket")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(fail(e)),
+    }
+    let listener = UnixListener::bind(socket_path).map_err(fail)?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).map_err(fail)?;
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let st = state.clone();
-        std::thread::spawn(move || { let _ = handle_conn(stream, st); });
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(fail(e)),
+        };
+        let state = state.clone();
+        std::thread::Builder::new().spawn(move || {
+            if let Err(e) = handle_conn(stream, state) { eprintln!("{e}"); }
+        }).map_err(fail)?;
     }
     Ok(())
 }
 
 fn handle_conn(stream: UnixStream, state: Arc<DaemonState>) -> TResult<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(300)))
+        .map_err(|e| ToolError::new("daemon", e.to_string()))?;
     let writer_stream = stream.try_clone().map_err(|e| ToolError::new("daemon", e.to_string()))?;
     let conn = Arc::new(Conn {
         writer: Mutex::new(BufWriter::new(writer_stream)),
@@ -98,66 +185,36 @@ fn handle_conn(stream: UnixStream, state: Arc<DaemonState>) -> TResult<()> {
         let mut line = String::new();
         let n = {
             let mut r = conn.reader.lock().unwrap();
-            r.read_line(&mut line).map_err(|e| ToolError::new("daemon", e.to_string()))?
+            r.by_ref().take(MAX_REQUEST).read_line(&mut line).map_err(|e| ToolError::new("daemon", e.to_string()))?
         };
         if n == 0 { break; }
+        if !line.ends_with('\n') { return Err(ToolError::new("daemon", "unterminated or oversized request")); }
         let req: Value = match serde_json::from_str(line.trim()) {
             Ok(v) => v,
             Err(e) => {
-                reply(&conn, json!({"ok":false,"error":{"code":"validation","message":e.to_string()}}));
+                reply(&conn, json!({"ok":false,"error":{"code":"validation","message":e.to_string()}}))?;
                 continue;
             }
         };
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let result: Value = match method {
-            "health" => json!({"ok":true,"result":{"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id()}}),
-            "steer" => {
-                let note = req.get("params").and_then(|p| p.get("note")).and_then(|n| n.as_str()).unwrap_or("");
-                if note.trim().is_empty() {
-                    json!({"ok":false,"error":{"code":"validation","message":"note must be non-empty"}})
-                } else {
-                    let bg: Vec<String> = req.get("params").and_then(|p| p.get("background")).and_then(|v| v.as_array())
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                    let n = SteeringNote { text: note.to_string(), allow_background: bg };
-                    match state.steering.submit(n) {
-                        Ok(()) => json!({"ok":true,"result":{"queued":state.steering.len(),"cancelled":false}}),
-                        Err(e) => json!({"ok":false,"error":e.to_value()}),
-                    }
-                }
-            }
-            "steering" => json!({"ok":true,"result":{"pending":state.steering.len()}}),
-            "wait" => {
-                let handle = req.get("params").and_then(|p| p.get("handle")).and_then(|h| h.as_str()).unwrap_or("");
-                json!({"ok":true,"result":state.broker.wait_handle(handle)})
-            }
-            "exec" => {
-                let code = req.get("params").and_then(|p| p.get("code")).and_then(|c| c.as_str()).unwrap_or("");
-                let session = req.get("params").and_then(|p| p.get("session")).and_then(|s| s.as_str()).unwrap_or("daemon");
-                let kv = state.kv_for(session);
-                let mut out = Sandbox::new(state.broker.clone(), kv, state.limits.clone()).run(code);
-                apply_exec_meter(&mut out, 1, 0, crate::kv::CONTEXT_HIGH_WATER_CHARS);
-                // Next-turn boundary: surface queued steering notes without
-                // cancelling anything that already ran.
-                let notes = state.steering.drain();
-                for n in &notes { out.ledger.insert(0, format!("[STEERING] {}", n.text)); }
-                json!({"ok": out.error.is_none(), "result": render_ledger_value(&out),
-                    "steering": notes.iter().map(|n| json!({"text": n.text, "allow_background": n.allow_background})).collect::<Vec<_>>()})
-            }
-            _ => json!({"ok":false,"error":{"code":"validation","message":format!("unknown method {method:?}")}}),
+        let method = req["method"].as_str().unwrap_or("");
+        let id = &req["id"];
+        let mut result = match state.run(method, &req["params"]) {
+            Ok(result) if method == "exec" => json!({
+                "ok": result["exec"]["error"].is_null(), "result": result["exec"], "steering": result["steering"]
+            }),
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(e) => json!({"ok": false, "error": e.to_value()}),
         };
-        let mut result = result;
-        if !id.is_null() { result["id"] = id; }
-        reply(&conn, result);
+        if !id.is_null() { result["id"] = id.clone(); }
+        reply(&conn, result)?;
     }
     CURRENT.with(|c| *c.borrow_mut() = None);
     Ok(())
 }
 
-fn reply(conn: &Conn, v: Value) {
+fn reply(conn: &Conn, v: Value) -> TResult<()> {
     let mut w = conn.writer.lock().unwrap();
-    let _ = writeln!(w, "{v}");
-    let _ = w.flush();
+    writeln!(w, "{v}").and_then(|()| w.flush()).map_err(|e| ToolError::new("daemon", e.to_string()))
 }
 
 /// Minimal client used by `airlock --daemon` (and tests). HITL events are
@@ -166,13 +223,18 @@ pub fn client_request<F>(socket: &Path, req: &Value, mut decide: F) -> TResult<V
 where F: FnMut(&Value) -> bool {
     let stream = UnixStream::connect(socket)
         .map_err(|e| ToolError::retry("daemon", format!("connect {}: {e}", socket.display())))?;
+    let timeout = if req["method"] == "exec" { 330 } else { 5 };
+    stream.set_read_timeout(Some(Duration::from_secs(timeout)))
+        .map_err(|e| socket_error(socket, e))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| socket_error(socket, e))?;
     let mut writer = BufWriter::new(stream.try_clone().map_err(|e| ToolError::new("daemon", e.to_string()))?);
     let mut reader = BufReader::new(stream);
     writeln!(writer, "{req}").map_err(|e| ToolError::new("daemon", e.to_string()))?;
     writer.flush().map_err(|e| ToolError::new("daemon", e.to_string()))?;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| ToolError::new("daemon", e.to_string()))?;
+        let n = reader.by_ref().take(MAX_REQUEST).read_line(&mut line).map_err(|e| ToolError::new("daemon", e.to_string()))?;
         if n == 0 { return Err(ToolError::retry("daemon", "daemon closed connection")); }
         let v: Value = serde_json::from_str(line.trim()).map_err(|e| ToolError::new("daemon", e.to_string()))?;
         if v.get("event").and_then(|e| e.as_str()) == Some("hitl") {
@@ -190,16 +252,13 @@ where F: FnMut(&Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::Approver;
     #[test]
     fn daemon_exec_end_to_end() {
         let root = std::env::temp_dir().join(format!("airlock-dae-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("x.txt"), "daemon-ok").unwrap();
         let sock = root.join("h.sock");
-        let deny: Approver = Arc::new(|_| false);
-        let broker = Broker::new(root.clone(), deny);
-        let state = Arc::new(DaemonState { broker, kvs: Mutex::new(HashMap::new()), limits: SandboxLimits::default(), root: root.clone(), steering: SteeringQueue::in_memory() });
+        let state = Arc::new(DaemonState::new(root.clone(), Boundary::Host, "deny".into(), PolicyConfig::default()));
         let sock2 = sock.clone();
         std::thread::spawn(move || { let _ = serve(&sock2, state); });
         // wait for socket
@@ -217,13 +276,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("airlock-dae-steer-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir_all(&root).unwrap();
         let sock = root.join("s.sock");
-        let broker = Broker::new(root.clone(), crate::allow_approver());
-        let state = Arc::new(DaemonState { broker, kvs: Mutex::new(HashMap::new()),
-            limits: SandboxLimits::default(), root: root.clone(), steering: SteeringQueue::in_memory() });
+        let state = Arc::new(DaemonState::new(root.clone(), Boundary::External, "allow".into(), PolicyConfig::default()));
         let sock2 = sock.clone();
         std::thread::spawn(move || { let _ = serve(&sock2, state); });
         for _ in 0..100 { if sock.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
-        let q = client_request(&sock, &json!({"method":"steer","id":1,"params":{"note":"change course","background":["build"]}}), |_| false).unwrap();
+        let q = client_request(&sock, &json!({"method":"steer","id":1,"params":{"session":"s","note":"change course","background":["build"]}}), |_| false).unwrap();
         assert_eq!(q["ok"], true, "{q}");
         assert_eq!(q["result"]["queued"], 1);
         let exec = client_request(&sock, &json!({"method":"exec","id":2,"params":{"code":"text('ok')","session":"s"}}), |_| false).unwrap();
@@ -231,7 +288,7 @@ mod tests {
         assert!(exec["result"]["ledger"][0].as_str().unwrap().contains("[STEERING]"), "{exec}");
         let started = client_request(&sock, &json!({"method":"exec","id":3,"params":{"code":"const h=await tools.sh.run({cmd:'echo bg',async:true}); text(h.handle);","session":"s"}}), |_| false).unwrap();
         let handle = started["result"]["texts"][0].as_str().unwrap().to_string();
-        let waited = client_request(&sock, &json!({"method":"wait","id":4,"params":{"handle":handle}}), |_| false).unwrap();
+        let waited = client_request(&sock, &json!({"method":"wait","id":4,"params":{"session":"s","handle":handle}}), |_| false).unwrap();
         assert_eq!(waited["result"]["ok"], true, "{waited}");
         assert!(waited["result"]["value"]["stdout"].as_str().unwrap().contains("bg"));
         let _ = std::fs::remove_dir_all(&root);

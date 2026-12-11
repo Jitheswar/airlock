@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(Tier::parse("WORKHORSE"), Some(Tier::Workhorse));
         assert_eq!(Tier::parse("bulk"), Some(Tier::Bulk));
         assert_eq!(Tier::parse("nope"), None);
-        assert_eq!(Speed::parse("ultrafast"), Some(Speed::Ultrafast));
+        assert_eq!(Speed::parse("ultrafast"), None);
         assert_eq!(Speed::parse("fast"), Some(Speed::Fast));
         assert_eq!(Speed::parse("standard"), Some(Speed::Standard));
     }
@@ -123,8 +123,8 @@ mod tests {
         let guided = RoutingPolicy::for_profile(PromptProfile::Guided, Effort::Medium, true, None, Speed::Standard);
         assert_eq!(guided.tier, Tier::Workhorse);
         assert!(!guided.self_manage_context);
-        let bulk = RoutingPolicy::for_profile(PromptProfile::Guided, Effort::High, true, Some(Tier::Bulk), Speed::Ultrafast);
+        let bulk = RoutingPolicy::for_profile(PromptProfile::Guided, Effort::High, true, Some(Tier::Bulk), Speed::Fast);
         assert_eq!(bulk.base_effort, Effort::Medium);
-        assert_eq!(bulk.speed, Speed::Ultrafast);
+        assert_eq!(bulk.speed, Speed::Fast);
     }
 }

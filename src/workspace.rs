@@ -1,0 +1,313 @@
+use crate::{TResult, ToolError};
+use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
+use cap_std::fs::{Dir, File, OpenOptions, Permissions};
+use std::ffi::OsStr;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+const MAX_FILE: u64 = 32 * 1024 * 1024;
+
+pub(crate) struct Workspace {
+    original: PathBuf,
+    root: PathBuf,
+    dir: Dir,
+}
+
+pub(crate) struct WorkspaceFile {
+    parent: Dir,
+    name: PathBuf,
+}
+
+impl Workspace {
+    pub fn open(root: &Path) -> TResult<Self> {
+        let canonical = root.canonicalize().map_err(|e| io_error(root, e))?;
+        let dir = Dir::open_ambient_dir(&canonical, cap_std::ambient_authority())
+            .map_err(|e| io_error(root, e))?;
+        Ok(Self {
+            original: root.to_path_buf(),
+            root: canonical,
+            dir,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn relative(&self, path: &str) -> TResult<PathBuf> {
+        let requested = Path::new(path);
+        let path = if requested.is_absolute() {
+            requested
+                .strip_prefix(&self.root)
+                .or_else(|_| requested.strip_prefix(&self.original))
+                .map_err(|_| blocked(requested))?
+        } else {
+            requested
+        };
+        let mut relative = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(name) if !protected(name) => relative.push(name),
+                _ => return Err(blocked(requested)),
+            }
+        }
+        Ok(relative)
+    }
+
+    fn directory(&self, path: &Path, create: bool) -> TResult<Dir> {
+        let mut dir = self.dir.try_clone().map_err(|e| io_error(path, e))?;
+        for name in path {
+            if create {
+                match dir.create_dir(name) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(io_error(path, e)),
+                }
+            }
+            dir = dir.open_dir_nofollow(name).map_err(|e| io_error(path, e))?;
+        }
+        Ok(dir)
+    }
+
+    pub fn file(&self, path: &Path, create_parent: bool) -> TResult<WorkspaceFile> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| ToolError::new("validation", "expected a file path"))?;
+        let parent = self.directory(path.parent().expect("file has a parent"), create_parent)?;
+        Ok(WorkspaceFile {
+            parent,
+            name: name.into(),
+        })
+    }
+
+    pub fn files(&self, base: &Path, mut visit: impl FnMut(&Path) -> TResult<bool>) -> TResult<()> {
+        if let Some((parent, name)) = base.parent().zip(base.file_name()) {
+            let dir = self.directory(parent, false)?;
+            let meta = dir.symlink_metadata(name).map_err(|e| io_error(base, e))?;
+            if meta.is_file() {
+                visit(base)?;
+                return Ok(());
+            }
+            if !meta.is_dir() {
+                return Err(blocked(base));
+            }
+        }
+        let dir = self.directory(base, false)?;
+        walk(&dir, base, &mut visit, 0)?;
+        Ok(())
+    }
+}
+
+fn walk(
+    dir: &Dir,
+    prefix: &Path,
+    visit: &mut impl FnMut(&Path) -> TResult<bool>,
+    depth: usize,
+) -> TResult<bool> {
+    if depth > 64 {
+        return Err(ToolError::new(
+            "io",
+            format!(
+                "workspace search exceeded 64 levels at {}",
+                prefix.display()
+            ),
+        ));
+    }
+    let entries = dir.entries().map_err(|e| io_error(prefix, e))?;
+    let mut entries = entries
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|e| io_error(prefix, e))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if protected(&name) {
+            continue;
+        }
+        let path = prefix.join(&name);
+        let kind = entry.file_type().map_err(|e| io_error(&path, e))?;
+        let keep_going = if kind.is_dir() {
+            if matches!(name.to_str(), Some("target" | "node_modules")) {
+                continue;
+            }
+            let child = dir
+                .open_dir_nofollow(&name)
+                .map_err(|e| io_error(&path, e))?;
+            walk(&child, &path, visit, depth + 1)?
+        } else if kind.is_file() {
+            visit(&path)?
+        } else {
+            true
+        };
+        if !keep_going {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl WorkspaceFile {
+    fn open(&self) -> TResult<Option<File>> {
+        let meta = match self.parent.symlink_metadata(&self.name) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(&self.name, e)),
+        };
+        if !meta.is_file() {
+            return Err(blocked(&self.name));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt as _;
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let file = self
+            .parent
+            .open_with(&self.name, &options)
+            .map_err(|e| io_error(&self.name, e))?;
+        if !file
+            .metadata()
+            .map_err(|e| io_error(&self.name, e))?
+            .is_file()
+        {
+            return Err(blocked(&self.name));
+        }
+        Ok(Some(file))
+    }
+
+    pub fn read(&self) -> TResult<Option<(Vec<u8>, Permissions)>> {
+        let Some(file) = self.open()? else {
+            return Ok(None);
+        };
+        let permissions = file
+            .metadata()
+            .map_err(|e| io_error(&self.name, e))?
+            .permissions();
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io_error(&self.name, e))?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(ToolError::new(
+                "file_too_large",
+                format!("{} exceeds the 32 MiB file limit", self.name.display()),
+            ));
+        }
+        Ok(Some((bytes, permissions)))
+    }
+
+    pub fn read_existing(&self) -> TResult<(Vec<u8>, Permissions)> {
+        self.read()?
+            .ok_or_else(|| ToolError::new("not_found", format!("no file {}", self.name.display())))
+    }
+
+    pub fn copy_to(&self, destination: &Path) -> TResult<()> {
+        let input = self.open()?.ok_or_else(|| {
+            ToolError::new("not_found", format!("no file {}", self.name.display()))
+        })?;
+        let source = input.into_std();
+        let permissions = source
+            .metadata()
+            .map_err(|e| io_error(&self.name, e))?
+            .permissions();
+        let result = (|| -> io::Result<()> {
+            std::fs::create_dir_all(destination.parent().expect("copy has a parent"))?;
+            let mut output = std::fs::File::create(destination)?;
+            io::copy(&mut &source, &mut output)?;
+            output.set_permissions(permissions)
+        })();
+        result.map_err(|e| io_error(destination, e))
+    }
+
+    pub fn write(&self, bytes: &[u8], permissions: Option<Permissions>) -> TResult<()> {
+        let mut random = [0u8; 12];
+        getrandom::fill(&mut random)
+            .map_err(|e| ToolError::new("io", format!("temporary file name: {e}")))?;
+        let suffix = random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let name = format!(".airlock-write-{suffix}");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = self
+            .parent
+            .open_with(&name, &options)
+            .map_err(|e| io_error(&self.name, e))?;
+        let staged = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            Ok(())
+        })();
+        drop(file);
+        if let Err(e) = staged.and_then(|()| self.parent.rename(&name, &self.parent, &self.name)) {
+            self.parent.remove_file(&name).map_err(|cleanup| {
+                ToolError::new(
+                    "io",
+                    format!("write failed ({e}) and temporary file cleanup failed ({cleanup})"),
+                )
+            })?;
+            return Err(io_error(&self.name, e));
+        }
+        Ok(())
+    }
+}
+
+const PROTECTED_NAMES: &[&str] = &[
+    ".git",
+    ".airlock",
+    ".harness",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    "vault",
+    "secrets.enc",
+    "secrets.json",
+];
+const PROTECTED_PREFIXES: &[&str] = &[".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+const PROTECTED_SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx"];
+
+pub(crate) fn protected(name: &OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    #[cfg(windows)]
+    if name.ends_with([' ', '.']) || name.contains(':') {
+        return true;
+    }
+    PROTECTED_NAMES.contains(&name.as_str())
+        || PROTECTED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || PROTECTED_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+pub(crate) fn git_exclusions() -> impl Iterator<Item = String> {
+    let names = PROTECTED_NAMES.iter().map(|name| name.to_string());
+    let prefixes = PROTECTED_PREFIXES.iter().map(|prefix| format!("{prefix}*"));
+    let suffixes = PROTECTED_SUFFIXES.iter().map(|suffix| format!("*{suffix}"));
+    names.chain(prefixes).chain(suffixes).flat_map(|pattern| {
+        [
+            format!(":(exclude,glob,icase)**/{pattern}"),
+            format!(":(exclude,glob,icase)**/{pattern}/**"),
+        ]
+    })
+}
+
+fn blocked(path: &Path) -> ToolError {
+    ToolError::new(
+        "blocked",
+        format!(
+            "path {} is protected, outside the workspace, or a non-regular file",
+            path.display()
+        ),
+    )
+}
+
+fn io_error(path: &Path, error: io::Error) -> ToolError {
+    ToolError::new("io", format!("{}: {error}", path.display()))
+}

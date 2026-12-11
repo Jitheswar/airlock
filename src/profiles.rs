@@ -7,7 +7,7 @@
 //! id from `[models.<id>]` tables, so upgrading a model or ablating a
 //! scaffold is a config edit + `airlock bench`, never a code change.
 //!
-//! Config file (TOML subset, hand-parsed — zero new dependencies):
+//! Config file:
 //!
 //! ```toml
 //! [models.default]
@@ -23,8 +23,8 @@
 //! output_per_mtok = 10.0
 //! ```
 //!
-//! Search order (later files win per key): `$AIRLOCK_CONFIG`, then
-//! `~/.config/airlock/config.toml`, then `<root>/.airlock/config.toml`.
+//! Search order (later files win per key): user config, trusted workspace
+//! config, then the explicitly selected `$AIRLOCK_CONFIG` file.
 //! All security/determinism boundaries (sandbox isolation, taint/HITL,
 //! secret blocking, schema validation, snapshots, masking) are enforced by
 //! the broker/session layers and are *not* profile-configurable.
@@ -178,31 +178,20 @@ pub struct Profiles {
 impl Profiles {
     pub fn empty() -> Self { Self::default() }
     pub fn is_empty(&self) -> bool { self.by_model.is_empty() }
-    pub fn configured_models(&self) -> Vec<String> { self.by_model.keys().cloned().collect() }
 
     /// Resolve the effective profile for a model id:
     /// exact config > longest configured prefix > `[models.default]` > tier default.
     pub fn resolve(&self, model: &str) -> ModelProfile {
         let mut p = ModelProfile::tier_default(model);
-        let mut matched: Option<&ProfileConfig> = None;
-        if let Some(c) = self.by_model.get(model) { matched = Some(c); }
-        if matched.is_none() {
-            // family prefix: configured "gpt-5" covers "gpt-5-mini", "gpt-5.2", ...
-            let mut best_len = 0usize;
-            for (k, c) in &self.by_model {
-                if k.is_empty() || k == "default" { continue; }
-                if model.starts_with(k.as_str()) && k.len() > best_len {
-                    best_len = k.len(); matched = Some(c);
-                }
-            }
-        }
-        if matched.is_none() {
-            matched = self.by_model.get("default").or_else(|| self.by_model.get(""));
-        }
-        if let Some(c) = matched {
-            c.apply_to(&mut p);
-            p.explicit = true;
-        }
+        let defaults = self.by_model.get("default").or_else(|| self.by_model.get(""));
+        if let Some(c) = defaults { c.apply_to(&mut p); }
+        let matching = self.by_model.get(model).or_else(|| {
+            self.by_model.iter().filter(|(prefix, _)| {
+                !prefix.is_empty() && prefix.as_str() != "default" && model.starts_with(prefix.as_str())
+            }).max_by_key(|(prefix, _)| prefix.len()).map(|(_, config)| config)
+        });
+        if let Some(c) = matching { c.apply_to(&mut p); }
+        p.explicit = defaults.is_some() || matching.is_some();
         p
     }
 
@@ -216,148 +205,76 @@ impl Profiles {
     }
 }
 
-/// Parse the TOML subset used by `[models.<id>]` tables. Unknown keys are
-/// ignored (forward-compatible); malformed known values are an error.
 pub fn parse_config(text: &str) -> Result<Profiles, String> {
-    let mut out = Profiles::empty();
-    let mut section: Option<String> = None; // model id; "" = [models.default]/[models]
-    for (i, raw) in text.lines().enumerate() {
-        let line_no = i + 1;
-        let line = strip_comment(raw).trim();
-        if line.is_empty() { continue; }
-        if let Some(sec) = line.strip_prefix('[') {
-            let sec = sec.strip_suffix(']').ok_or_else(|| format!("line {line_no}: unterminated section"))?;
-            let sec = sec.trim();
-            if let Some(rest) = sec.strip_prefix("models.") {
-                section = Some(unquote(rest.trim()).to_string());
-            } else if sec == "models" {
-                section = Some(String::new());
-            } else {
-                section = None; // other tables: ignored
+    let config: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let Some(models) = config.get("models") else { return Ok(Profiles::empty()); };
+    let models = models.as_table().ok_or("[models] must be a table")?;
+    let mut profiles = Profiles::empty();
+    read_models(models, "", &mut profiles)?;
+    Ok(profiles)
+}
+
+fn read_models(table: &toml::Table, model: &str, profiles: &mut Profiles) -> Result<(), String> {
+    let mut config = ProfileConfig::default();
+    for (key, value) in table {
+        let error = || format!("invalid models.{model}.{key} value {value}");
+        let string = || value.as_str().ok_or_else(error);
+        match key.as_str() {
+            "thinking_mode" => config.thinking_mode = Some(ThinkingMode::parse(string()?).ok_or_else(error)?),
+            "default_effort" | "effort" => config.default_effort = Some(Effort::parse(string()?).ok_or_else(error)?),
+            "prompt_profile" => config.prompt_profile = Some(PromptProfile::parse(string()?).ok_or_else(error)?),
+            "allow_subagents" => config.allow_subagents = Some(value.as_bool().ok_or_else(error)?),
+            "input_per_mtok" | "output_per_mtok" => {
+                let price = value.as_float().or_else(|| value.as_integer().map(|n| n as f64))
+                    .filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(error)?;
+                if key == "input_per_mtok" { config.input_per_mtok = Some(price); }
+                else { config.output_per_mtok = Some(price); }
             }
-            continue;
+            _ => if let Some(child) = value.as_table() {
+                let child_model = if model.is_empty() { key.clone() } else { format!("{model}.{key}") };
+                read_models(child, &child_model, profiles)?;
+            },
         }
-        let Some(eq) = line.find('=') else {
-            if section.is_some() { return Err(format!("line {line_no}: expected key = value, got {line:?}")); }
-            continue;
+    }
+    if !config.is_empty() { profiles.by_model.insert(model.into(), config); }
+    Ok(())
+}
+
+fn config_paths(root: &Path, trusted: bool) -> Vec<(PathBuf, bool)> {
+    let mut paths = vec![(crate::provider::Vault::default_dir().join("config.toml"), false)];
+    if trusted {
+        paths.push((root.join(".harness.toml"), false));
+        paths.push((root.join(".airlock").join("config.toml"), false));
+    }
+    if let Some(path) = std::env::var_os("AIRLOCK_CONFIG").filter(|p| !p.is_empty()) {
+        paths.push((path.into(), true));
+    }
+    paths
+}
+
+pub fn load_profiles_gated(root: &Path, trusted: bool) -> Result<Profiles, String> {
+    load_config_paths(config_paths(root, trusted))
+}
+
+fn load_config_paths(paths: impl IntoIterator<Item = (PathBuf, bool)>) -> Result<Profiles, String> {
+    let mut profiles = Profiles::empty();
+    for (path, explicit) in paths {
+        let context = |error| format!("{}: {error}", path.display());
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(context(e.to_string())),
         };
-        let Some(model) = section.clone() else { continue };
-        let key = line[..eq].trim();
-        let val = unquote(line[eq + 1..].trim());
-        let err = |what: &str| format!("line {line_no}: invalid {what} value {val:?}");
-        let cfg = out.by_model.entry(model).or_default();
-        match key {
-            "thinking_mode" => cfg.thinking_mode = Some(ThinkingMode::parse(val).ok_or_else(|| err(key))?),
-            "default_effort" | "effort" => cfg.default_effort = Some(Effort::parse(val).ok_or_else(|| err(key))?),
-            "prompt_profile" => cfg.prompt_profile = Some(PromptProfile::parse(val).ok_or_else(|| err(key))?),
-            "allow_subagents" => cfg.allow_subagents = Some(parse_bool(val).ok_or_else(|| err(key))?),
-            "input_per_mtok" => cfg.input_per_mtok = Some(val.parse::<f64>().map_err(|_| err(key))?),
-            "output_per_mtok" => cfg.output_per_mtok = Some(val.parse::<f64>().map_err(|_| err(key))?),
-            _ => {} // forward-compatible
+        let parsed = parse_config(&text).map_err(context)?;
+        for (model, config) in parsed.by_model {
+            profiles.by_model.entry(model).or_default().merge_from(&config);
         }
     }
-    Ok(out)
+    Ok(profiles)
 }
 
-fn parse_bool(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-fn unquote(s: &str) -> &str {
-    (s.strip_prefix('"').and_then(|x| x.strip_suffix('"')))
-        .or_else(|| s.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
-        .unwrap_or(s)
-}
-
-fn strip_comment(line: &str) -> &str {
-    let mut in_q: Option<char> = None;
-    for (i, c) in line.char_indices() {
-        match in_q {
-            Some(q) if c == q => in_q = None,
-            Some(_) => {}
-            None if c == '"' || c == '\'' => in_q = Some(c),
-            None if c == '#' => return &line[..i],
-            _ => {}
-        }
-    }
-    line
-}
-
-/// Config candidate paths in increasing precedence.
-pub fn config_paths(root: &Path) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Ok(x) = std::env::var("AIRLOCK_CONFIG") {
-        if !x.is_empty() { v.push(PathBuf::from(x)); }
-    }
-    v.push(crate::provider::Vault::default_dir().join("config.toml"));
-    v.push(root.join(".harness.toml"));
-    v.push(root.join(".airlock").join("config.toml"));
-    v
-}
-
-/// Load profiles with the repo-local gate: user-level config is always read,
-/// but `<root>/...` files are skipped until the workspace is trusted.
-pub fn load_profiles_gated(root: &Path, trusted: bool) -> Profiles {
-    if trusted { return load_profiles_or_default(root); }
-    let mut merged = Profiles::empty();
-    let mut first_err: Option<String> = None;
-    let explicit = std::env::var("AIRLOCK_CONFIG").ok().map(PathBuf::from);
-    for path in config_paths(root) {
-        // An explicitly supplied config is always honoured; only implicit
-        // workspace-local files are gated by trust.
-        if path.starts_with(root) && explicit.as_ref() != Some(&path) { continue; }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        match parse_config(&text) {
-            Ok(parsed) => for (k, c) in parsed.by_model { merged.by_model.entry(k).or_default().merge_from(&c); },
-            Err(e) => if first_err.is_none() { first_err = Some(format!("{}: {e}", path.display())); },
-        }
-    }
-    if let Some(e) = first_err { eprintln!("warning: profile config partially invalid ({e}); using parsed entries"); }
-    merged
-}
-
-/// Load and merge all config files that exist (later wins per key).
-/// Missing files are fine; malformed files are reported, not fatal —
-/// the caller logs the error and proceeds with what parsed before it.
 pub fn load_profiles(root: &Path) -> Result<Profiles, String> {
-    let mut merged = Profiles::empty();
-    let mut first_err: Option<String> = None;
-    for path in config_paths(root) {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        match parse_config(&text) {
-            Ok(parsed) => {
-                for (k, c) in parsed.by_model {
-                    merged.by_model.entry(k).or_default().merge_from(&c);
-                }
-            }
-            Err(e) => {
-                if first_err.is_none() { first_err = Some(format!("{}: {e}", path.display())); }
-            }
-        }
-    }
-    match first_err {
-        Some(e) if merged.is_empty() => Err(e),
-        Some(e) => {
-            eprintln!("warning: profile config partially invalid ({e}); using parsed entries");
-            Ok(merged)
-        }
-        None => Ok(merged),
-    }
-}
-
-/// Load profiles, falling back to tier defaults with a stderr note on error.
-pub fn load_profiles_or_default(root: &Path) -> Profiles {
-    match load_profiles(root) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("warning: ignoring invalid profile config ({e})");
-            Profiles::empty()
-        }
-    }
+    load_profiles_gated(root, true)
 }
 
 #[cfg(test)]
@@ -444,13 +361,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".airlock")).unwrap();
         std::fs::write(dir.join(".airlock/config.toml"),
             "[models.gpt-5]\ndefault_effort = \"high\"\ninput_per_mtok = 2.5\n").unwrap();
-        // isolate from the developer's real user config by pointing AIRLOCK_CONFIG at nothing
-        let save = std::env::var("AIRLOCK_CONFIG").ok();
-        std::env::set_var("AIRLOCK_CONFIG", dir.join("does-not-exist.toml"));
-        std::env::set_var("XDG_CONFIG_HOME", dir.join("no-xdg"));
-        let ps = load_profiles(&dir).unwrap();
-        match save { Some(v) => std::env::set_var("AIRLOCK_CONFIG", v), None => std::env::remove_var("AIRLOCK_CONFIG") }
-        std::env::remove_var("XDG_CONFIG_HOME");
+        let ps = load_config_paths([(dir.join(".airlock/config.toml"), true)]).unwrap();
         let p = ps.resolve("gpt-5");
         assert_eq!(p.default_effort, Effort::High);
         assert_eq!(p.input_per_mtok, Some(2.5));

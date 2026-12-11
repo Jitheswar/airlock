@@ -7,7 +7,7 @@
 //! after the workspace has been explicitly trusted (`crate::trust`). Until
 //! then the default-safe rules apply: tainted mutations/egress escalate.
 
-use crate::error::TResult;
+use crate::error::{TResult, ToolError};
 use crate::trust::TrustState;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -35,7 +35,6 @@ fn pattern_matches(pattern: &str, tool: &str) -> bool {
     let p = pattern.trim().trim_matches(['"', '\'', ',', ']', '[']).trim();
     if p.is_empty() { return false; }
     if p == "*" { return true; }
-    if let Some(prefix) = p.strip_suffix(".*") { return tool.starts_with(prefix); }
     if let Some(prefix) = p.strip_suffix('*') { return tool.starts_with(prefix); }
     p == tool
 }
@@ -66,30 +65,19 @@ fn add_patterns(target: &mut Vec<String>, value: &str) {
     }
 }
 
-/// Hand-parse the small TOML subset used for policy (zero new dependencies).
 pub fn parse_harness_toml(text: &str) -> TResult<PolicyConfig> {
-    let mut cfg = PolicyConfig::default();
-    let mut section = String::new();
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() { continue; }
-        if let Some(s) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = s.trim().trim_start_matches("policy.").to_string();
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let (k, v) = (k.trim(), v.trim());
-        if section == "policy" || section.is_empty() {
-            match k {
-                "pre_authorized" => add_patterns(&mut cfg.pre_authorized, v),
-                "independent" => add_patterns(&mut cfg.independent, v),
-                "hitl_required" => add_patterns(&mut cfg.hitl_required, v),
-                _ => {}
-            }
-        }
+    #[derive(Deserialize)]
+    struct Config {
+        #[serde(flatten)]
+        top: PolicyConfig,
+        #[serde(default)]
+        policy: PolicyConfig,
     }
-    cfg.source = Some(".harness.toml".into());
-    Ok(cfg)
+    let config: Config = toml::from_str(text).map_err(|e| ToolError::new("config", e.to_string()))?;
+    let mut policy = config.top;
+    merge(&mut policy, config.policy);
+    policy.source = Some(".harness.toml".into());
+    Ok(policy)
 }
 
 /// Read bullet patterns under AGENTS.md headings that name a bucket.
@@ -135,19 +123,22 @@ fn merge(into: &mut PolicyConfig, from: PolicyConfig) {
 }
 
 /// Load repo-local policy only when the workspace is explicitly trusted.
-pub fn load_policy(root: &Path, trust: &TrustState) -> PolicyConfig {
-    if !trust.is_trusted(root) { return PolicyConfig::default(); }
-    let mut out = PolicyConfig::default();
-    if let Ok(text) = std::fs::read_to_string(root.join("AGENTS.md")) { merge(&mut out, parse_agents_md(&text)); }
-    if let Ok(text) = std::fs::read_to_string(root.join(".harness.toml")) {
-        if let Ok(c) = parse_harness_toml(&text) { merge(&mut out, c); }
+pub fn load_policy(root: &Path, trust: &TrustState) -> TResult<PolicyConfig> {
+    let mut policy = PolicyConfig::default();
+    if !trust.is_trusted(root) { return Ok(policy); }
+    for name in ["AGENTS.md", ".harness.toml"] {
+        let path = root.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let parsed = if name == "AGENTS.md" { parse_agents_md(&text) }
+                    else { parse_harness_toml(&text).map_err(|e| ToolError::new("config", format!("{}: {}", path.display(), e.message)))? };
+                merge(&mut policy, parsed);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ToolError::new("config", format!("{}: {e}", path.display()))),
+        }
     }
-    out
-}
-
-/// Ungated loader kept for programmatic callers that already own trust.
-pub fn load_policy_ungated(root: &Path) -> PolicyConfig {
-    load_policy(root, &TrustState { trusted_dirs: vec![root.to_path_buf()] })
+    Ok(policy)
 }
 
 #[cfg(test)]
@@ -202,9 +193,9 @@ hitl_required = ["git.push"]
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(".harness.toml"), "[policy]\nhitl_required = [\"git.push\"]\n").unwrap();
         let untrusted = TrustState::default();
-        assert!(load_policy(&dir, &untrusted).is_empty(), "untrusted repo config must be skipped");
+        assert!(load_policy(&dir, &untrusted).unwrap().is_empty(), "untrusted repo config must be skipped");
         let trusted = TrustState { trusted_dirs: vec![dir.clone()] };
-        let p = load_policy(&dir, &trusted);
+        let p = load_policy(&dir, &trusted).unwrap();
         assert_eq!(p.hitl_required, vec!["git.push"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

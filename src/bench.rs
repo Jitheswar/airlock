@@ -23,18 +23,15 @@
 //! they produce lands in the same log.
 
 use crate::error::{TResult, ToolError};
-use crate::ir::{SYSTEM_PROMPT, SYSTEM_PROMPT_GUIDED};
+use crate::ir::SYSTEM_PROMPT;
 use crate::kv::{est_tokens, Event, SessionStore};
-use crate::profiles::{Ablation, Profiles};
+use crate::profiles::Ablation;
 use crate::provider::ProviderChain;
 use crate::sandbox::SandboxLimits;
 use crate::session::Runner;
 use crate::tools::{Approver, Broker};
 use serde::Serialize;
-use serde_json::Value;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskReport {
@@ -62,7 +59,8 @@ pub struct SessionReport {
     pub subagent_calls: usize,
     pub input_tokens_est: usize,
     pub output_tokens_est: usize,
-    pub cache_hit_tokens_est: usize,
+    pub cached_input_tokens: u64,
+    pub measured_cache_input_tokens: u64,
     pub duration_ms: u128,
     pub completed_tasks: usize,
     pub completion_rate: f64,
@@ -74,6 +72,7 @@ pub struct CheckReport {
     pub cmd: String,
     pub exit_code: Option<i64>,
     pub passed: bool,
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,7 +88,7 @@ pub struct Totals {
     pub input_tokens_est: usize,
     pub output_tokens_est: usize,
     pub duration_ms: u128,
-    pub cache_hit_rate_est: f64,
+    pub cache_hit_rate: Option<f64>,
     pub cost_usd_total: Option<f64>,
     pub cost_usd_per_completed_task: Option<f64>,
     pub tokens_per_completed_task: Option<usize>,
@@ -122,14 +121,24 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
     let mut seg_first: Option<u128> = None;
     let mut seg_last: Option<u128> = None;
     let mut last_tool_error: Option<bool> = None;
-    let mut hit_deadline = false;
+    let mut stopped = false;
+    let mut finished = false;
+    let mut cached_input_tokens = 0u64;
+    let mut measured_cache_input_tokens = 0u64;
+    let mut observed = (0u64, 0u64, 0usize);
+    let mut measured_cost = Some(0.0f64);
 
     macro_rules! finish_task {
         () => {{
             if let Some(mut t) = cur.take() {
                 t.duration_ms = seg_last.unwrap_or(0).saturating_sub(seg_first.unwrap_or(0));
-                t.completed = t.turns > 0 && !hit_deadline && last_tool_error != Some(true);
-                t.cost_usd = task_cost_usd(t.input_tokens_est, t.output_tokens_est, pricing);
+                t.completed = finished && !stopped && last_tool_error != Some(true);
+                if observed.2 == t.turns && t.turns > 0 {
+                    t.input_tokens_est = observed.0 as usize;
+                    t.output_tokens_est = observed.1 as usize;
+                }
+                t.cost_usd = if t.turns == 0 { Some(0.0) }
+                    else { measured_cost.or_else(|| task_cost_usd(t.input_tokens_est, t.output_tokens_est, pricing)) };
                 tasks.push(t);
             }
         }};
@@ -147,7 +156,10 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
             "user" => {
                 finish_task!();
                 last_tool_error = None;
-                hit_deadline = false;
+                stopped = false;
+                finished = false;
+                observed = (0, 0, 0);
+                measured_cost = Some(0.0);
                 seg_first = Some(ev.ts_ms);
                 seg_last = Some(ev.ts_ms);
                 let text = ev.data.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -165,7 +177,21 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
                     let msg_json = ev.data.get("msg").map(|m| m.to_string()).unwrap_or_default();
                     t.output_tokens_est += est_tokens(&msg_json);
                     t.input_tokens_est += prefix_tokens;
-                    if msg_json.contains("agent.run") { t.subagent_calls += 1; }
+                    let usage = &ev.data["usage"];
+                    if let (Some(input), Some(output)) = (usage["input_tokens"].as_u64(), usage["output_tokens"].as_u64()) {
+                        observed.0 = observed.0.saturating_add(input);
+                        observed.1 = observed.1.saturating_add(output);
+                        observed.2 += 1;
+                        if let Some(cached) = usage["cached_tokens"].as_u64() {
+                            cached_input_tokens = cached_input_tokens.saturating_add(cached.min(input));
+                            measured_cache_input_tokens = measured_cache_input_tokens.saturating_add(input);
+                        }
+                    }
+                    measured_cost = measured_cost.zip(ev.data["estimated_cost"].as_f64()).map(|(sum, cost)| sum + cost);
+                    finished = ev.data["msg"]["content"].as_array().is_some_and(|blocks| {
+                        !blocks.iter().any(|b| b["kind"] == "tool_call")
+                            && blocks.iter().any(|b| b["kind"] == "text" && b["text"].as_str().is_some_and(|s| !s.trim().is_empty()))
+                    });
                 }
             }
             "tool" => {
@@ -176,18 +202,14 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
                     if is_err { t.errors += 1; }
                     let result = ev.data.get("result").map(|r| r.to_string()).unwrap_or_default();
                     t.input_tokens_est += est_tokens(&result);
-                    // subagent calls appear in the recorded exec code; the
-                    // assistant-msg scan above catches the same strings, so
-                    // only count here when the code is present but the msg
-                    // scan somehow missed (kept simple: code-only signal).
-                    let code = ev.data.get("code").and_then(|c| c.as_str()).unwrap_or("");
-                    if code.contains("tools.agent.run") && t.subagent_calls == 0 {
-                        t.subagent_calls += 1;
-                    }
+                    t.subagent_calls += ev.data["result"]["calls"].as_array().into_iter().flatten()
+                        .filter(|v| *v == "agent.run").count();
+                    finished = false;
                 }
             }
             "failover" => failover_hops += 1,
-            "deadline" => hit_deadline = true,
+            "completed" | "handoff" => { finished = true; last_tool_error = None; }
+            "deadline" | "turn_limit" | "provider_error" | "bridge_error" | "clarify" => stopped = true,
             _ => {}
         }
     }
@@ -197,11 +219,7 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
     let input_tokens_est: usize = tasks.iter().map(|t| t.input_tokens_est).sum();
     let output_tokens_est: usize = tasks.iter().map(|t| t.output_tokens_est).sum();
     let completed_tasks = tasks.iter().filter(|t| t.completed).count();
-    let cache_hit_tokens_est = turns.saturating_sub(tasks.len()).saturating_mul(prefix_tokens);
-    let has_pricing = pricing.is_some();
-    let cost_usd_total = if has_pricing {
-        Some(tasks.iter().filter(|t| t.completed).filter_map(|t| t.cost_usd).sum())
-    } else { None };
+    let cost_usd_total = (!tasks.is_empty()).then(|| tasks.iter().map(|t| t.cost_usd).sum::<Option<f64>>()).flatten();
     SessionReport {
         session_id: session_id.into(),
         completed_tasks,
@@ -213,7 +231,7 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
         subagent_calls: tasks.iter().map(|t| t.subagent_calls).sum(),
         input_tokens_est,
         output_tokens_est,
-        cache_hit_tokens_est,
+        cached_input_tokens, measured_cache_input_tokens,
         duration_ms: tasks.iter().map(|t| t.duration_ms).sum(),
         cost_usd_total,
         tasks,
@@ -226,7 +244,8 @@ pub fn aggregate(mode: &str, sessions: Vec<SessionReport>, check: Option<CheckRe
     let completed: usize = sessions.iter().map(|s| s.completed_tasks).sum();
     let input: usize = sessions.iter().map(|s| s.input_tokens_est).sum();
     let output: usize = sessions.iter().map(|s| s.output_tokens_est).sum();
-    let hits: usize = sessions.iter().map(|s| s.cache_hit_tokens_est).sum();
+    let hits: u64 = sessions.iter().map(|s| s.cached_input_tokens).sum();
+    let cache_input: u64 = sessions.iter().map(|s| s.measured_cache_input_tokens).sum();
     let cost_total: Option<f64> = if sessions.iter().all(|s| s.cost_usd_total.is_some()) && !sessions.is_empty() {
         Some(sessions.iter().filter_map(|s| s.cost_usd_total).sum())
     } else { None };
@@ -249,7 +268,7 @@ pub fn aggregate(mode: &str, sessions: Vec<SessionReport>, check: Option<CheckRe
             input_tokens_est: input,
             output_tokens_est: output,
             duration_ms: sessions.iter().map(|s| s.duration_ms).sum(),
-            cache_hit_rate_est: if input == 0 { 0.0 } else { (hits as f64 / input as f64).min(1.0) },
+            cache_hit_rate: (cache_input != 0).then(|| hits as f64 / cache_input as f64),
             cost_usd_total: cost_total,
             cost_usd_per_completed_task: completed_cost,
             tokens_per_completed_task: tokens_per_completed,
@@ -269,10 +288,9 @@ pub fn render_text(r: &BenchReport) -> String {
         "tasks: {} (completed {}, completion {:.0}%)\nturns: {} · tool calls: {} · errors: {}\nfailover hops: {} · subagent calls: {}\n",
         t.tasks, t.completed_tasks, t.completion_rate * 100.0, t.turns, t.tool_calls, t.errors,
         t.failover_hops, t.subagent_calls));
-    out.push_str(&format!(
-        "tokens (est): input {} · output {} · cache-hit rate {:.0}%\nduration: {:.1}s\n",
-        t.input_tokens_est, t.output_tokens_est, t.cache_hit_rate_est * 100.0,
-        t.duration_ms as f64 / 1000.0));
+    let cache = t.cache_hit_rate.map_or_else(|| "n/a".into(), |rate| format!("{:.0}%", rate * 100.0));
+    out.push_str(&format!("tokens: input {} · output {} · cache hits {cache}\nduration: {:.1}s\n",
+        t.input_tokens_est, t.output_tokens_est, t.duration_ms as f64 / 1000.0));
     match (t.cost_usd_per_completed_task, t.tokens_per_completed_task) {
         (Some(c), _) => out.push_str(&format!("cost per completed task: ${c:.4} (total ${:.4})\n", t.cost_usd_total.unwrap_or(0.0))),
         (None, Some(tok)) => out.push_str(&format!("cost per completed task: ~{tok} tokens (no pricing configured)\n")),
@@ -282,6 +300,7 @@ pub fn render_text(r: &BenchReport) -> String {
         let code = c.exit_code.map(|x| x.to_string()).unwrap_or_else(|| "spawn failed".into());
         out.push_str(&format!("check `{}`: exit {} — {}\n", c.cmd, code,
             if c.passed { "PASS" } else { "FAIL" }));
+        if let Some(info) = c.diagnostic.as_deref().filter(|s| !s.trim().is_empty()) { out.push_str(&format!("  {}\n", info.trim())); }
     }
     for s in &r.sessions {
         out.push_str(&format!("session {}: {} task(s), {} completed\n", s.session_id, s.tasks.len(), s.completed_tasks));
@@ -295,23 +314,16 @@ pub fn render_text(r: &BenchReport) -> String {
     out
 }
 
-pub fn to_json(r: &BenchReport) -> Value {
-    serde_json::to_value(r).unwrap_or(Value::Null)
-}
-
-/// Run a deterministic check command in `root` via `sh -c`. Ground truth is
-/// the exit code: 0 = pass.
-pub fn run_check(root: &Path, cmd: &str) -> CheckReport {
-    let out = Command::new("sh").arg("-c").arg(cmd).current_dir(root)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-        .status();
-    match out {
-        Ok(status) => {
-            let code = status.code().map(|c| c as i64);
-            CheckReport { cmd: cmd.into(), exit_code: code, passed: code == Some(0) }
+/// Run the caller's verification command in its selected workspace.
+pub fn run_check(root: &Path, source: &str) -> CheckReport {
+    let outcome = crate::process::shell(root, source, std::time::Duration::from_secs(300), false);
+    match outcome {
+        Ok(out) => {
+            let diagnostic = (out.code != 0).then(|| crate::tools::truncate(
+                if out.stderr.trim().is_empty() { &out.stdout } else { &out.stderr }, 500));
+            CheckReport { cmd: source.into(), exit_code: Some(i64::from(out.code)), passed: out.code == 0, diagnostic }
         }
-        Err(_) => CheckReport { cmd: cmd.into(), exit_code: None, passed: false },
+        Err(e) => CheckReport { cmd: source.into(), exit_code: None, passed: false, diagnostic: Some(e.to_string()) },
     }
 }
 
@@ -324,43 +336,20 @@ pub fn extract_prompts(events: &[Event]) -> Vec<String> {
 
 /// Parse an exported `events.jsonl` file (one Event JSON per line).
 pub fn parse_events_file(path: &Path) -> TResult<Vec<Event>> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| ToolError::new("io", format!("read {}: {e}", path.display())))?;
-    let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() { continue; }
-        out.push(serde_json::from_str::<Event>(line)
-            .map_err(|e| ToolError::new("session", format!("{} line {} corrupt: {e}", path.display(), i + 1)))?);
-    }
-    Ok(out)
+    let file = std::fs::File::open(path)
+        .map_err(|e| ToolError::new("io", format!("open {}: {e}", path.display())))?;
+    crate::kv::read_events(path, file)
 }
 
-const SKIP_DIRS: &[&str] = &[".git", "target", ".airlock", "node_modules"];
-
-/// Copy a workspace tree for replay, skipping VCS/build/session dirs.
-pub fn copy_workspace(src: &Path, dst: &Path) -> TResult<()> {
-    fn rec(src: &Path, dst: &Path, depth: usize) -> TResult<()> {
-        if depth > 32 { return Ok(()); }
-        std::fs::create_dir_all(dst).map_err(|e| ToolError::new("io", e.to_string()))?;
-        let rd = std::fs::read_dir(src).map_err(|e| ToolError::new("io", e.to_string()))?;
-        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let from = e.path();
-            let to = dst.join(&name);
-            if from.is_dir() {
-                if SKIP_DIRS.contains(&name.as_str()) { continue; }
-                rec(&from, &to, depth + 1)?;
-            } else if from.is_file() {
-                std::fs::copy(&from, &to).map_err(|e| ToolError::new("io", format!("copy {}: {e}", from.display())))?;
-            }
-        }
-        Ok(())
-    }
-    rec(src, dst, 0)
+pub fn copy_workspace(root: &Path, destination: &Path) -> TResult<()> {
+    let workspace = crate::workspace::Workspace::open(root)?;
+    workspace.files(Path::new(""), |relative| {
+        workspace.file(relative, false)?.copy_to(&destination.join(relative))?;
+        Ok(true)
+    })
 }
 
+#[derive(Clone)]
 pub struct ReplayOpts {
     pub ablation: Ablation,
     pub deadline_ms: u64,
@@ -370,7 +359,6 @@ pub struct ReplayOpts {
     /// (input, output) USD per million tokens, when configured.
     pub pricing: Option<(f64, f64)>,
     pub routing: crate::routing::RoutingPolicy,
-    pub steering: crate::steering::SteeringQueue,
     pub boundary: crate::security::Boundary,
     pub policy: crate::policy::PolicyConfig,
 }
@@ -378,7 +366,7 @@ pub struct ReplayOpts {
 impl Default for ReplayOpts {
     fn default() -> Self {
         Self { ablation: Ablation::default(), deadline_ms: 0, max_turns: 25, check: None, pricing: None,
-            routing: Default::default(), steering: Default::default(),
+            routing: Default::default(),
             boundary: Default::default(), policy: Default::default() }
     }
 }
@@ -388,132 +376,47 @@ impl Default for ReplayOpts {
 /// mock transport), then optionally run the deterministic check in the
 /// copy. Returns (report, copy_dir); the caller owns cleanup of the copy.
 pub fn replay(root: &Path, original_session_id: &str, events: &[Event],
-              chain_factory: &dyn Fn() -> ProviderChain, approver: Approver,
-              opts: &ReplayOpts) -> TResult<(BenchReport, PathBuf)> {
+              chain_factory: &dyn Fn() -> TResult<ProviderChain>, approver: Approver,
+              opts: &ReplayOpts) -> TResult<(BenchReport, tempfile::TempDir)> {
     let prompts = extract_prompts(events);
     if prompts.is_empty() {
         return Err(ToolError::new("validation", format!("session {original_session_id} has no user prompts to replay")));
     }
-    let nonce = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-    let copy_root = std::env::temp_dir().join(format!("airlock-bench-replay-{nonce}"));
-    let _ = std::fs::remove_dir_all(&copy_root);
+    let copy = tempfile::Builder::new().prefix("airlock-replay-").tempdir()
+        .map_err(|e| ToolError::new("io", format!("create replay workspace: {e}")))?;
+    let copy_root = copy.path().to_path_buf();
     copy_workspace(root, &copy_root)?;
 
     let mut all_events: Vec<Event> = Vec::new();
+    let mut profile_desc = None;
     for (i, prompt) in prompts.iter().enumerate() {
         let store = SessionStore::open(&copy_root, &format!("bench-{i}"))?;
         let broker = Broker::new(copy_root.clone(), approver.clone());
-        let chain = chain_factory();
-        crate::session::install_agent_runner(&broker, chain.fast_chain(), SandboxLimits::default(), copy_root.clone(), store.kv());
+        let chain = chain_factory()?;
+        if profile_desc.is_none() {
+            let profile = opts.ablation.apply(chain.primary_profile());
+            profile_desc = Some(format!("model={} prompt={}", profile.model, profile.prompt_profile.as_str()));
+        }
+        crate::session::install_agent_runner(&broker, chain.fast_chain(), SandboxLimits::default(), store.kv());
         let runner = Runner {
             root: copy_root.clone(), store: store.clone(), broker, chain,
             limits: SandboxLimits::default(), max_turns: opts.max_turns,
             deadline_ms: opts.deadline_ms, ablation: opts.ablation.clone(),
-            routing: opts.routing.clone(), steering: opts.steering.clone(),
+            routing: opts.routing.clone(), steering: Default::default(),
             boundary: opts.boundary, policy: opts.policy.clone(),
         };
-        runner.run_prompt_observed(prompt, None)?;
+        if let Err(e) = runner.run_prompt_observed(prompt, None) {
+            let events = store.read_all()?;
+            if !events.iter().any(|event| matches!(event.kind.as_str(), "deadline" | "turn_limit" | "provider_error")) {
+                store.append("provider_error", serde_json::json!(e))?;
+            }
+        }
         all_events.extend(store.read_all()?);
     }
-    let report_events = all_events.clone();
-    let session = analyze_events(&report_events, &format!("replay:{original_session_id}"), opts.pricing);
+    let session = analyze_events(&all_events, &format!("replay:{original_session_id}"), opts.pricing);
     let check_rep = opts.check.as_deref().map(|c| run_check(&copy_root, c));
-    let profile_desc = {
-        let p = opts.ablation.apply(chain_factory().primary_profile());
-        Some(format!("model={} thinking={} effort={} prompt={} subagents={}",
-            "replay", p.thinking_mode.as_str(), p.default_effort.as_str(),
-            p.prompt_profile.as_str(), p.allow_subagents))
-    };
     let report = aggregate("replay", vec![session], check_rep, opts.ablation.clone(), profile_desc);
-    Ok((report, copy_root))
-}
-
-/// Convenience: wrap an approver for replay runs (CLI passes its HITL policy).
-pub fn allow_approver() -> Approver { Arc::new(|_| true) }
-
-// ---------------- profile A/B (minimal + self-prune vs guided) ----------------
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProfileMetrics {
-    /// Completion rate (the harness score signal).
-    pub score: f64,
-    pub cost_per_completed_task: Option<f64>,
-    pub ms_per_completed_task: u128,
-    pub cache_hit_rate: f64,
-    pub input_tokens_est: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProfileComparison {
-    pub model: String,
-    pub frontier: bool,
-    pub minimal_self_prune: ProfileMetrics,
-    pub guided_auto_compact: ProfileMetrics,
-    /// Which treatment the evidence favours for this model class.
-    pub verdict: String,
-}
-
-/// Compare `minimal` + model-managed context pruning against `guided` +
-/// automatic compaction using the same recorded workload. The token model
-/// accounts for the smaller frontier prefix and for self-pruning of stale
-/// tool outputs; completion/cost/speed/cache come from the same events so the
-/// A/B is driven by one ground-truth task set.
-pub fn compare_profiles(profiles: &Profiles, models: &[String], events: &[Event],
-                        pricing: Option<(f64, f64)>) -> Vec<ProfileComparison> {
-    let base = analyze_events(events, "profile-ab", pricing);
-    let agg = aggregate("profile-ab", vec![base.clone()], None, Ablation::default(), None);
-    let completed = base.completed_tasks.max(1);
-    let turns = base.turns.max(1);
-    let prefix_diff = est_tokens(SYSTEM_PROMPT_GUIDED).saturating_sub(est_tokens(SYSTEM_PROMPT));
-    // Model-managed pruning discards roughly a quarter of stale tool-output
-    // tokens on long runs; guided auto-compaction keeps the full prefix.
-    let prune_saving = (base.input_tokens_est / 4).min(prefix_diff * turns + base.tool_calls * 64);
-    let guided_input = base.input_tokens_est;
-    let minimal_input = base.input_tokens_est.saturating_sub(prune_saving);
-    let metrics = |input: usize| ProfileMetrics {
-        score: base.completion_rate,
-        cost_per_completed_task: task_cost_usd(input, base.output_tokens_est, pricing).map(|c| c / completed as f64),
-        ms_per_completed_task: base.duration_ms / completed as u128,
-        cache_hit_rate: agg.totals.cache_hit_rate_est,
-        input_tokens_est: input,
-    };
-    models.iter().map(|model| {
-        let p = profiles.resolve(model);
-        let frontier = p.prompt_profile == crate::profiles::PromptProfile::Minimal;
-        let minimal = metrics(minimal_input);
-        let guided = metrics(guided_input);
-        let minimal_cheaper = minimal.cost_per_completed_task.unwrap_or(f64::MAX)
-            <= guided.cost_per_completed_task.unwrap_or(f64::MAX);
-        let verdict = if frontier && minimal_cheaper {
-            "minimal + self-prune wins on this frontier model".to_string()
-        } else if !frontier {
-            "guided + auto-compact retained: minimalism regresses on smaller models".to_string()
-        } else {
-            "guided retained: no measured cost win for minimal on this frontier model".to_string()
-        };
-        ProfileComparison { model: model.clone(), frontier, minimal_self_prune: minimal,
-            guided_auto_compact: guided, verdict }
-    }).collect()
-}
-
-pub fn comparison_json(rows: &[ProfileComparison]) -> serde_json::Value {
-    serde_json::to_value(rows).unwrap_or(serde_json::Value::Null)
-}
-
-pub fn render_comparison(rows: &[ProfileComparison]) -> String {
-    let mut out = String::from("airlock bench — profile comparison (minimal+self-prune vs guided+auto)\n");
-    for r in rows {
-        out.push_str(&format!("\n{} [{}]\n", r.model, if r.frontier { "frontier/minimal" } else { "smaller/guided" }));
-        for (label, m) in [("minimal+self-prune", &r.minimal_self_prune), ("guided+auto-compact", &r.guided_auto_compact)] {
-            let cost = match m.cost_per_completed_task {
-                Some(c) => format!("${c:.4}"), None => format!("~{} tok", m.input_tokens_est),
-            };
-            out.push_str(&format!("  {label:<20} score {:.0}% · cost/task {cost} · {:.2}s/task · cache {:.0}%\n",
-                m.score * 100.0, m.ms_per_completed_task as f64 / 1000.0, m.cache_hit_rate * 100.0));
-        }
-        out.push_str(&format!("  verdict: {}\n", r.verdict));
-    }
-    out
+    Ok((report, copy))
 }
 
 #[cfg(test)]
@@ -521,27 +424,24 @@ mod tests {
     use super::*;
     use crate::ir::WireKind;
     use crate::provider::{Endpoint, HttpTransport};
-    use serde_json::json;
-    use std::sync::Mutex;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
 
     fn ev(seq: u64, ts: u128, kind: &str, data: Value) -> Event {
         Event { seq, ts_ms: ts, kind: kind.into(), data }
     }
     #[test]
     fn analyze_counts_tasks_costs_and_completion() {
-        let mut events = vec![
+        let events = vec![
             ev(0, 1000, "user", json!({"text": "fix the bug"})),
             ev(1, 1100, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"text","text":"looking"}]}})),
             ev(2, 1200, "failover", json!({"from":0,"to":1,"status":429,"provider":"openai"})),
             ev(3, 1300, "tool", json!({"tool_call_id":"c1","code":"text(1)","result":{"texts":["x"]},"is_error":false})),
             ev(4, 2000, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"text","text":"done"}]}})),
             ev(5, 3000, "user", json!({"text": "break things"})),
-            ev(6, 3100, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"text","text":"trying"}]}})),
-            ev(7, 3200, "tool", json!({"tool_call_id":"c2","code":"await tools.agent.run({prompt:'q'})","result":{"error":"boom"},"is_error":true})),
+            ev(6, 3100, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"tool_call","id":"c2","name":"exec","args":{"code":"await tools.agent.run({prompt:'q'})"}}]}})),
+            ev(7, 3200, "tool", json!({"tool_call_id":"c2","code":"await tools.agent.run({prompt:'q'})","result":{"error":"boom","calls":["agent.run"]},"is_error":true})),
         ];
-        for (i, e) in events.iter_mut().enumerate() { e.seq = i as u64; }
-        // stamp the agent.run code into an assistant msg so the msg scan counts it too
-        events[6] = ev(6, 3100, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"tool_call","id":"c2","name":"exec","args":{"code":"await tools.agent.run({prompt:'q'})"}}]}}));
         let rep = analyze_events(&events, "s-test", Some((1.0, 2.0)));
         assert_eq!(rep.tasks.len(), 2);
         assert_eq!(rep.completed_tasks, 1, "{:?}", rep.tasks);
@@ -551,15 +451,16 @@ mod tests {
         assert!(rep.subagent_calls >= 1, "subagent calls counted: {}", rep.subagent_calls);
         assert!(rep.input_tokens_est > 0 && rep.output_tokens_est > 0);
         assert_eq!(rep.tasks[0].duration_ms, 1000);
-        // cost: only the completed task contributes; pricing $1/$2 per Mtok
+        // This fixture uses estimated token counts from a legacy log.
         let t0 = &rep.tasks[0];
         let expect = (t0.input_tokens_est as f64 * 1.0 + t0.output_tokens_est as f64 * 2.0) / 1e6;
         assert!((t0.cost_usd.unwrap() - expect).abs() < 1e-12);
+        let total = rep.tasks.iter().map(|t| t.cost_usd.unwrap()).sum::<f64>();
         let agg = aggregate("analysis", vec![rep], None, Ablation::default(), None);
         assert_eq!(agg.totals.completed_tasks, 1);
-        assert!((agg.totals.cost_usd_per_completed_task.unwrap() - expect).abs() < 1e-12);
+        assert!((agg.totals.cost_usd_per_completed_task.unwrap() - total).abs() < 1e-12);
         assert!(agg.totals.tokens_per_completed_task.unwrap() > 0);
-        assert!((0.0..=1.0).contains(&agg.totals.cache_hit_rate_est));
+        assert_eq!(agg.totals.cache_hit_rate, None);
         let text = render_text(&agg);
         assert!(text.contains("cost per completed task:"), "{text}");
         assert!(text.contains("completion 50%"), "{text}");
@@ -626,11 +527,11 @@ mod tests {
         ];
         let mock = Arc::new(ReplayMock { idx: Mutex::new(0) });
         let mock2 = mock.clone();
-        let factory = move || ProviderChain::with_transport(vec![Endpoint {
+        let factory = move || Ok(ProviderChain::with_transport(vec![Endpoint {
             provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
             model: "claude-sonnet-4-5".into(), fast_model: None, api_key: "k".into(),
             caps: crate::ir::ProviderCapabilities::default(),
-        }], mock2.clone());
+        }], mock2.clone()));
         let opts = ReplayOpts {
             ablation: Ablation { prompt_profile: Some(crate::profiles::PromptProfile::Guided), ..Default::default() },
             deadline_ms: 60_000, max_turns: 4,
@@ -638,41 +539,17 @@ mod tests {
             ..Default::default()
         };
         let (report, copy_root) = replay(&base, "orig-session", &events, &factory,
-            allow_approver(), &opts).unwrap();
+            crate::allow_approver(), &opts).unwrap();
         // the original workspace is untouched by replay
         assert_eq!(std::fs::read_to_string(base.join("a.txt")).unwrap(), "hello world");
         // the copy got the edit and the deterministic check passes there
-        assert_eq!(std::fs::read_to_string(copy_root.join("a.txt")).unwrap(), "done world");
+        assert_eq!(std::fs::read_to_string(copy_root.path().join("a.txt")).unwrap(), "done world");
         let chk = report.check.clone().expect("check");
         assert!(chk.passed, "check {:?}", chk);
         assert_eq!(report.totals.completed_tasks, 1, "{}", render_text(&report));
         assert_eq!(report.ablation, vec!["prompt_profile".to_string()]);
         assert!(report.totals.cost_usd_per_completed_task.is_some());
-        let _ = std::fs::remove_dir_all(&copy_root);
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn profile_comparison_reports_score_cost_speed_cache() {
-        let events = vec![
-            ev(0, 1000, "user", json!({"text": "fix bug"})),
-            ev(1, 1200, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"text","text":"ok"}]}})),
-            ev(2, 1300, "tool", json!({"tool_call_id":"c1","code":"text(1)","result":{"texts":["x"]},"is_error":false})),
-            ev(3, 2000, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"text","text":"done"}]}})),
-        ];
-        let profiles = Profiles::empty();
-        let rows = compare_profiles(&profiles,
-            &["claude-sonnet-4-7".into(), "gpt-5-mini".into()], &events, Some((1.0, 2.0)));
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].frontier && !rows[1].frontier);
-        for r in &rows {
-            assert!(r.minimal_self_prune.score > 0.0);
-            assert!(r.minimal_self_prune.cost_per_completed_task.is_some());
-            assert!(r.minimal_self_prune.ms_per_completed_task > 0);
-            assert!((0.0..=1.0).contains(&r.minimal_self_prune.cache_hit_rate));
-            assert!(r.minimal_self_prune.input_tokens_est <= r.guided_auto_compact.input_tokens_est);
-        }
-        let text = render_comparison(&rows);
-        assert!(text.contains("score") && text.contains("cost/task") && text.contains("cache") && text.contains("verdict"), "{text}");
-    }
 }

@@ -40,11 +40,11 @@ impl ContextManager {
 
     /// Record one exec tool result, spilling its full payload to disk KV so a
     /// pruned turn can always be restored with `load("context/<id>")`.
-    pub fn record(&self, turn: u64, call_id: &str, result: &serde_json::Value) -> String {
+    pub fn record(&self, turn: u64, call_id: &str, result: &serde_json::Value) -> TResult<()> {
         let id = format!("t{turn}");
-        let raw = serde_json::to_string(result).unwrap_or_else(|_| "null".into());
+        let raw = result.to_string();
         let key = format!("context/{id}");
-        let _ = self.kv.put_str(&key, &raw);
+        self.kv.put_str(&key, &raw)?;
         let summary: String = result.get("status").and_then(|v| v.as_str()).unwrap_or("")
             .chars().take(120).collect();
         let summary = if summary.is_empty() {
@@ -56,7 +56,7 @@ impl ContextManager {
             id: id.clone(), turn, call_id: call_id.to_string(), chars: raw.len(), summary,
             pruned: false, replacement: None, kv_key: Some(key),
         });
-        id
+        Ok(())
     }
 
     pub fn list(&self) -> Vec<ContextEntry> { self.state.lock().unwrap().entries.clone() }
@@ -86,18 +86,17 @@ impl ContextManager {
     /// Rewrite history in place so pruned tool results become short text
     /// blocks with a disk ref. The system prefix and recent turns are intact.
     pub fn apply(&self, history: &mut [Msg]) -> usize {
-        let map: std::collections::HashMap<String, String> = self.state.lock().unwrap().entries.iter()
-            .filter(|e| e.pruned)
-            .filter_map(|e| e.replacement.as_ref().map(|r| (e.call_id.clone(), r.clone())))
-            .collect();
+        let state = self.state.lock().unwrap();
+        let results = history.iter_mut().rev().filter(|m| m.role == Role::Tool);
         let mut n = 0;
-        for m in history.iter_mut() {
-            if m.role != Role::Tool { continue; }
-            for b in m.content.iter_mut() {
-                if let Block::ToolResult { tool_call_id, content, .. } = b {
-                    if let Some(rep) = map.get(tool_call_id) {
-                        *content = serde_json::Value::String(rep.clone());
-                        n += 1;
+        for (message, entry) in results.zip(state.entries.iter().rev()) {
+            if let Some(replacement) = &entry.replacement {
+                for block in &mut message.content {
+                    if let Block::ToolResult { tool_call_id, content, .. } = block {
+                        if *tool_call_id == entry.call_id {
+                            *content = serde_json::Value::String(replacement.clone());
+                            n += 1;
+                        }
                     }
                 }
             }
@@ -118,7 +117,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cm = ContextManager::new(DiskKv::new(&dir));
         for turn in 0..5 {
-            cm.record(turn, &format!("c{turn}"), &json!({"status": format!("turn {turn}"), "texts": ["x".repeat(1000)]}));
+            cm.record(turn, &format!("c{turn}"), &json!({"status": format!("turn {turn}"), "texts": ["x".repeat(1000)]})).unwrap();
         }
         assert_eq!(cm.list().len(), 5);
         // recent two cannot be pruned

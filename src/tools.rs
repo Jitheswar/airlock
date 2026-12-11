@@ -7,17 +7,18 @@
 //! MCP client). Credentials never pass through here to the guest.
 
 use crate::context::ContextManager;
-use crate::error::{err_blocked, err_denied, ToolError, TResult};
+use crate::error::{err_denied, ToolError, TResult};
 use crate::ir::deterministic_json;
 use crate::policy::{Bucket, PolicyConfig};
 use crate::security::Boundary;
 use crate::steering::ClarificationRequest;
+use crate::workspace::Workspace;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -75,73 +76,67 @@ pub struct HitlRequest {
 }
 
 pub type Approver = Arc<dyn Fn(&HitlRequest) -> bool + Send + Sync>;
-pub type AgentRunner = Arc<dyn Fn(&str, &Value) -> TResult<Value> + Send + Sync>;
+pub type AgentRunner = Arc<dyn Fn(&Broker, &str, &Value) -> TResult<Value> + Send + Sync>;
 pub type McpLoader = Arc<dyn Fn() -> TResult<Arc<dyn McpClientDyn>> + Send + Sync>;
 /// Optional code-driven browser/UI bridge (Playwright/CDP over MCP): returns
 /// a screenshot as (base64, mime) which the guest pipes into image(b64, mime).
 pub type VisualProvider = Arc<dyn Fn(&Value) -> TResult<(String, String)> + Send + Sync>;
 
-#[derive(Clone)]
-struct JobState { done: bool, value: Option<Value>, error: Option<String> }
+#[derive(Default)]
+struct Jobs {
+    state: Mutex<JobState>,
+    settled: Condvar,
+}
 
 #[derive(Default)]
-struct JobInner { jobs: Mutex<HashMap<String, JobState>>, seq: AtomicU64 }
+struct JobState {
+    entries: HashMap<String, Option<TResult<Value>>>,
+    finished: VecDeque<String>,
+}
 
-/// Registry of background jobs started by `{ async: true }`. Handles survive
-/// across exec turns because the registry lives in the broker's shared inner
-/// state; `await wait(handle)` is the only place the agent blocks.
-#[derive(Clone, Default)]
-pub struct JobRegistry { inner: Arc<JobInner> }
-
-impl JobRegistry {
-    pub fn spawn<F>(&self, f: F) -> String
-    where F: FnOnce() -> TResult<Value> + Send + 'static {
-        let n = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let handle = format!("job-{}-{}", std::process::id(), n);
-        self.inner.jobs.lock().unwrap().insert(handle.clone(),
-            JobState { done: false, value: None, error: None });
-        let jobs = self.inner.clone();
-        let h = handle.clone();
-        std::thread::spawn(move || {
-            let out = f();
-            let mut g = jobs.jobs.lock().unwrap();
-            if let Some(s) = g.get_mut(&h) {
-                s.done = true;
-                match out {
-                    Ok(v) => s.value = Some(v),
-                    Err(e) => s.error = Some(e.to_string()),
-                }
-            }
-        });
-        handle
-    }
-    /// Block until the job settles (or a generous safety timeout), then
-    /// return the same `{ok,value}` shape as a synchronous tool result.
-    pub fn wait(&self, handle: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(300);
-        loop {
-            let snap = {
-                let g = self.inner.jobs.lock().unwrap();
-                g.get(handle).cloned()
-            };
-            match snap {
-                None => return json!({"ok":false,"error":{"code":"wait_unknown_handle","message":format!("no job {handle}")}}),
-                Some(s) if s.done => return match (s.value, s.error) {
-                    (Some(v), _) => json!({"ok":true,"value":v}),
-                    (_, Some(e)) => json!({"ok":false,"error":{"code":"job_failed","message":e}}),
-                    _ => json!({"ok":true,"value":null}),
-                },
-                _ => {
-                    if Instant::now() > deadline {
-                        return json!({"ok":false,"error":{"code":"wait_timeout","message":format!("job {handle} did not settle")}});
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
+impl Jobs {
+    fn spawn(self: &Arc<Self>, work: impl FnOnce() -> TResult<Value> + Send + 'static) -> TResult<String> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let handle = format!("job-{}-{n}", std::process::id());
+        let mut state = self.state.lock().unwrap();
+        if state.entries.len() - state.finished.len() >= 32 {
+            return Err(ToolError::retry("job_limit", "32 background jobs are already running"));
         }
+        state.entries.insert(handle.clone(), None);
+        let jobs = self.clone();
+        let id = handle.clone();
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| Err(ToolError::new("job_failed", "background job panicked")));
+            let mut state = jobs.state.lock().unwrap();
+            state.entries.insert(id.clone(), Some(result));
+            state.finished.push_back(id);
+            if state.finished.len() > 128 {
+                if let Some(retired) = state.finished.pop_front() { state.entries.remove(&retired); }
+            }
+            jobs.settled.notify_all();
+        }) {
+            state.entries.remove(&handle);
+            return Err(ToolError::retry("job_start", format!("start background job: {e}")));
+        }
+        Ok(handle)
     }
-    pub fn status(&self, handle: &str) -> Option<Value> {
-        self.inner.jobs.lock().unwrap().get(handle).map(|s| json!({"done":s.done,"error":s.error}))
+
+    fn wait(&self, handle: &str, deadline: Option<Instant>) -> Value {
+        let timeout = Duration::from_secs(300);
+        let timeout = deadline.map_or(timeout, |d| timeout.min(d.saturating_duration_since(Instant::now())));
+        let state = self.state.lock().unwrap();
+        let (state, _) = self.settled.wait_timeout_while(state, timeout, |s| {
+            s.entries.get(handle).is_some_and(Option::is_none)
+        }).unwrap();
+        let error = |code, message| json!({"ok":false,"error":ToolError::new(code, message)});
+        match state.entries.get(handle) {
+            Some(Some(Ok(value))) => json!({"ok":true,"value":value}),
+            Some(Some(Err(e))) => json!({"ok":false,"error":e}),
+            Some(None) => error("wait_timeout", format!("job {handle} is still running")),
+            None => error("wait_unknown_handle", format!("job {handle} is unknown or expired")),
+        }
     }
 }
 
@@ -162,105 +157,89 @@ struct Taint { tainted: bool, sources: Vec<String> }
 /// turn. Files never read this session have no baseline and are not
 /// checked. The ledger can persist to `<session-dir>/read-hashes.json` so
 /// staleness also survives across REPL prompts within one session.
-pub struct ReadLedger {
-    hashes: Mutex<BTreeMap<PathBuf, String>>,
-    path: Mutex<Option<PathBuf>>,
-}
-
-impl Default for ReadLedger {
-    fn default() -> Self { Self { hashes: Mutex::new(BTreeMap::new()), path: Mutex::new(None) } }
+#[derive(Default)]
+struct ReadLedger {
+    state: Mutex<(Option<PathBuf>, BTreeMap<PathBuf, String>)>,
 }
 
 impl ReadLedger {
-    pub fn attach(&self, path: PathBuf) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&text) {
-                let mut g = self.hashes.lock().unwrap();
-                for (k, v) in m {
-                    if let Some(h) = v.as_str() { g.insert(PathBuf::from(k), h.to_string()); }
-                }
-            }
+    fn attach(&self, path: PathBuf) -> TResult<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.0.as_ref() == Some(&path) { return Ok(()); }
+        let hashes = match std::fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| ToolError::new("read_ledger", format!("{}: {e}", path.display())))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(ToolError::new("read_ledger", format!("{}: {e}", path.display()))),
+        };
+        *state = (Some(path), hashes);
+        Ok(())
+    }
+    fn record(&self, abs: &Path, hash: &str) -> TResult<()> {
+        let mut state = self.state.lock().unwrap();
+        let (path, hashes) = &mut *state;
+        hashes.insert(abs.to_path_buf(), hash.into());
+        if let Some(path) = path {
+            let data = serde_json::to_vec(hashes).map_err(|e| ToolError::new("read_ledger", e.to_string()))?;
+            crate::kv::atomic_write(path, &data).map_err(|e| ToolError::new("read_ledger", format!("{}: {e}", path.display())))?;
         }
-        *self.path.lock().unwrap() = Some(path);
+        Ok(())
     }
-    pub fn record(&self, abs: &Path, hash: &str) {
-        self.hashes.lock().unwrap().insert(abs.to_path_buf(), hash.into());
-        self.persist();
-    }
-    pub fn get(&self, abs: &Path) -> Option<String> {
-        self.hashes.lock().unwrap().get(abs).cloned()
-    }
-    pub fn len(&self) -> usize { self.hashes.lock().unwrap().len() }
-    pub fn is_empty(&self) -> bool { self.hashes.lock().unwrap().is_empty() }
-    fn persist(&self) {
-        let Some(path) = self.path.lock().unwrap().clone() else { return };
-        let m: BTreeMap<String, String> = self.hashes.lock().unwrap().iter()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.clone())).collect();
-        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-        if let Ok(text) = serde_json::to_string(&m) { let _ = std::fs::write(&path, text); }
+    fn get(&self, abs: &Path) -> Option<String> {
+        self.state.lock().unwrap().1.get(abs).cloned()
     }
 }
 
 struct Inner {
     root: PathBuf,
     tools: Mutex<BTreeMap<String, ToolDef>>,
-    approver: Approver,
     taint: Mutex<Taint>,
     mcp: Mutex<HashMap<String, Arc<dyn McpClientDyn>>>,
     loaders: Mutex<HashMap<String, McpLoader>>,
     agent_runner: Mutex<Option<AgentRunner>>,
-    reads: Arc<ReadLedger>,
-    subagents_allowed: AtomicBool,
+    reads: ReadLedger,
+    file_writes: Mutex<()>,
     /// Async job handles are shared across broker clones (Sandbox wraps the
     /// approver per exec) and across exec turns.
-    jobs: JobRegistry,
-    boundary: Boundary,
-    policy: Arc<Mutex<PolicyConfig>>,
+    jobs: Arc<Jobs>,
     visual: Arc<Mutex<Option<VisualProvider>>>,
     context: Arc<Mutex<Option<ContextManager>>>,
     clarifications: Arc<Mutex<Vec<ClarificationRequest>>>,
 }
 
 #[derive(Clone)]
-pub struct Broker { inner: Arc<Inner> }
+pub struct Broker {
+    inner: Arc<Inner>,
+    approver: Approver,
+    boundary: Boundary,
+    policy: Arc<PolicyConfig>,
+    deadline: Option<Instant>,
+    subagents_allowed: bool,
+    background_allowed: bool,
+}
 
 impl Broker {
     pub fn new(root: PathBuf, approver: Approver) -> Self {
-        let b = Self { inner: Arc::new(Inner {
-            root, tools: Mutex::new(BTreeMap::new()), approver,
+        let b = Self {
+            approver, boundary: Boundary::Host, policy: Arc::new(PolicyConfig::default()), deadline: None,
+            subagents_allowed: true, background_allowed: true,
+            inner: Arc::new(Inner {
+            root, tools: Mutex::new(BTreeMap::new()),
             taint: Mutex::new(Taint::default()), mcp: Mutex::new(HashMap::new()),
             loaders: Mutex::new(HashMap::new()), agent_runner: Mutex::new(None),
-            reads: Arc::new(ReadLedger::default()), subagents_allowed: AtomicBool::new(true),
-            jobs: JobRegistry::default(), boundary: Boundary::Host,
-            policy: Arc::new(Mutex::new(PolicyConfig::default())),
+            reads: ReadLedger::default(), file_writes: Mutex::new(()),
+            jobs: Arc::new(Jobs::default()),
             visual: Arc::new(Mutex::new(None)), context: Arc::new(Mutex::new(None)),
             clarifications: Arc::new(Mutex::new(Vec::new())),
         })};
         for t in builtin_tools() { b.register(t); }
         b
     }
-    /// Runtime security boundary (host vs external container).
-    pub fn with_boundary(self, boundary: Boundary) -> Self {
-        Self { inner: Arc::new(Inner {
-            root: self.inner.root.clone(), tools: Mutex::new(self.inner.tools.lock().unwrap().clone()),
-            approver: self.inner.approver.clone(), taint: Mutex::new(Taint {
-                tainted: self.is_tainted(), sources: self.taint_sources() }),
-            mcp: Mutex::new(self.inner.mcp.lock().unwrap().clone()),
-            loaders: Mutex::new(self.inner.loaders.lock().unwrap().clone()),
-            agent_runner: Mutex::new(self.inner.agent_runner.lock().unwrap().clone()),
-            reads: self.inner.reads.clone(),
-            subagents_allowed: AtomicBool::new(self.inner.subagents_allowed.load(Ordering::SeqCst)),
-            jobs: self.inner.jobs.clone(), boundary,
-            policy: self.inner.policy.clone(), visual: self.inner.visual.clone(),
-            context: self.inner.context.clone(), clarifications: self.inner.clarifications.clone(),
-        }) }
-    }
-    pub fn boundary(&self) -> Boundary { self.inner.boundary }
-    /// Three-bucket decision policy (only loaded from trusted repo config).
+    pub fn with_boundary(self, boundary: Boundary) -> Self { Self { boundary, ..self } }
     pub fn with_policy(self, policy: PolicyConfig) -> Self {
-        *self.inner.policy.lock().unwrap() = policy; self
+        Self { policy: Arc::new(policy), ..self }
     }
-    pub fn policy(&self) -> PolicyConfig { self.inner.policy.lock().unwrap().clone() }
+    pub fn with_deadline(self, deadline: Option<Instant>) -> Self { Self { deadline, ..self } }
+    pub(crate) fn deadline(&self) -> Option<Instant> { self.deadline }
     pub fn set_context_manager(&self, cm: ContextManager) { *self.inner.context.lock().unwrap() = Some(cm); }
     pub fn context_manager(&self) -> Option<ContextManager> { self.inner.context.lock().unwrap().clone() }
     /// Install an optional browser/UI screenshot provider and expose the tool.
@@ -279,54 +258,31 @@ impl Broker {
     pub fn take_clarification(&self) -> Option<ClarificationRequest> {
         self.inner.clarifications.lock().unwrap().drain(..).next()
     }
-    pub fn jobs(&self) -> JobRegistry { self.inner.jobs.clone() }
-    pub fn wait_handle(&self, handle: &str) -> Value { self.inner.jobs.wait(handle) }
-    pub fn root(&self) -> &Path { &self.inner.root }
-    pub fn approver(&self) -> Approver { self.inner.approver.clone() }
-    pub fn with_approver(&self, approver: Approver) -> Self {
-        let taint = {
-            let t = self.inner.taint.lock().unwrap();
-            Taint { tainted: t.tainted, sources: t.sources.clone() }
-        };
-        Self { inner: Arc::new(Inner {
-            root: self.inner.root.clone(),
-            tools: Mutex::new(self.inner.tools.lock().unwrap().clone()),
-            approver,
-            taint: Mutex::new(taint),
-            mcp: Mutex::new(self.inner.mcp.lock().unwrap().clone()),
-            loaders: Mutex::new(self.inner.loaders.lock().unwrap().clone()),
-            agent_runner: Mutex::new(self.inner.agent_runner.lock().unwrap().clone()),
-            // share the read ledger + subagent gate across approver swaps
-            // (Sandbox wraps the approver on every exec)
-            reads: self.inner.reads.clone(),
-            subagents_allowed: AtomicBool::new(self.inner.subagents_allowed.load(Ordering::SeqCst)),
-            jobs: self.inner.jobs.clone(),
-            boundary: self.inner.boundary,
-            policy: self.inner.policy.clone(),
-            visual: self.inner.visual.clone(),
-            context: self.inner.context.clone(),
-            clarifications: self.inner.clarifications.clone(),
-        }) }
-    }
+    pub fn wait_handle(&self, handle: &str) -> Value { self.inner.jobs.wait(handle, self.deadline) }
+    pub fn approver(&self) -> Approver { self.approver.clone() }
+    pub fn with_approver(self, approver: Approver) -> Self { Self { approver, ..self } }
     pub fn register(&self, def: ToolDef) {
         self.inner.tools.lock().unwrap().insert(def.full(), def);
     }
     pub fn set_agent_runner(&self, r: AgentRunner) {
         *self.inner.agent_runner.lock().unwrap() = Some(r);
     }
-    /// Per-model profile gate: when false, `tools.agent.run` rejects
-    /// deterministically instead of delegating (see profiles.rs).
-    pub fn set_allow_subagents(&self, allow: bool) {
-        self.inner.subagents_allowed.store(allow, Ordering::SeqCst);
+    pub fn with_subagents(self, allowed: bool) -> Self {
+        Self { subagents_allowed: allowed, ..self }
     }
-    pub fn subagents_allowed(&self) -> bool { self.inner.subagents_allowed.load(Ordering::SeqCst) }
+    pub fn without_background(self) -> Self {
+        Self { background_allowed: false, ..self }
+    }
     /// Persist the read ledger inside a session dir (loaded if present).
-    pub fn attach_read_ledger(&self, path: PathBuf) { self.inner.reads.attach(path); }
-    pub fn read_ledger(&self) -> Arc<ReadLedger> { self.inner.reads.clone() }
+    pub fn attach_read_ledger(&self, path: PathBuf) -> TResult<()> { self.inner.reads.attach(path) }
     /// Recorded content hash for a workspace-relative path, if read this session.
     pub fn recorded_hash(&self, path: &str) -> Option<String> {
-        let (_, abs) = self.resolve(path).ok()?;
-        self.inner.reads.get(&abs)
+        let root = Workspace::open(&self.inner.root).ok()?;
+        let rel = root.relative(path).ok()?;
+        self.inner.reads.get(&root.root().join(rel))
+    }
+    pub(crate) fn is_mutating(&self, namespace: &str, name: &str) -> bool {
+        self.inner.tools.lock().unwrap().get(&format!("{namespace}.{name}")).is_some_and(|tool| tool.mutating)
     }
     pub fn all_tools(&self) -> Vec<ToolDef> {
         self.inner.tools.lock().unwrap().values().cloned().collect()
@@ -426,15 +382,20 @@ impl Broker {
             .ok_or_else(|| ToolError::new("not_found", format!("unknown tool {full}")))?;
         let (call_args, want_async) = Self::normalize_call_args(&full, args);
         crate::schema::validate(&call_args, &def.input_schema)?;
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(ToolError::new("deadline", "prompt deadline reached before tool call"));
+        }
         let tainted = self.is_tainted();
-        let bucket: Bucket = self.inner.policy.lock().unwrap().classify(&full, tainted);
-        let cmd = call_args.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-        let boundary = self.inner.boundary;
+        let cmd = call_args["cmd"].as_str().unwrap_or("");
+        let boundary = self.boundary;
+        let network = full == "sh.run" && call_args.get("network").and_then(Value::as_bool) == Some(true);
+        let policy_tool = if network { "sh.run:network" } else { &full };
+        let bucket = self.policy.classify(policy_tool, tainted && (def.mutating || def.egress || network));
         let needs_hitl = boundary.hitl_enabled() && match bucket {
             // Explicit buckets decide the boundary; CaMeL taint alone only
             // escalates in the default (unclassified) case.
-            Bucket::PreAuthorized | Bucket::Independent =>
-                full == "sh.run" && boundary.command_needs_hitl(cmd),
+            Bucket::PreAuthorized => full == "sh.run" && boundary.command_needs_hitl(cmd),
+            Bucket::Independent => network || full == "sh.run" && boundary.command_needs_hitl(cmd),
             Bucket::HitlRequired => true,
         };
         if needs_hitl {
@@ -443,20 +404,24 @@ impl Broker {
                 args_summary: truncate(&deterministic_json(&call_args), 500),
                 reason: format!("bucket {} — {}; mutating/egress calls escalate to HITL",
                     bucket.as_str(),
-                    if tainted { format!("tainted by {}", self.taint_sources().join(", ")) } else { "destructive command or explicit HITL rule".into() }),
+                    if tainted { format!("tainted by {}", self.taint_sources().join(", ")) } else if network { "network access requested".into() }
+                    else { "destructive command or explicit HITL rule".into() }),
                 tainted,
             };
-            if !(self.inner.approver)(&req) {
+            if !(self.approver)(&req) {
                 return Err(err_denied(format!("HITL denied {full}")));
             }
         }
         let is_mcp = self.inner.mcp.lock().unwrap().contains_key(&def.ns)
             || self.inner.loaders.lock().unwrap().contains_key(&def.ns);
-        if want_async && (full == "sh.run" || is_mcp) {
+        if want_async {
+            if !self.background_allowed || (full != "sh.run" && !is_mcp) {
+                return Err(ToolError::new("async_unavailable", "this tool or execution mode does not support background jobs"));
+            }
             let this = self.clone();
             let d = def.clone();
             let a = call_args.clone();
-            let handle = self.inner.jobs.spawn(move || this.finish_call(&d, &a));
+            let handle = self.inner.jobs.spawn(move || this.finish_call(&d, &a))?;
             return Ok(json!({"handle": handle, "async": true, "status": "running",
                 "cmd": cmd, "hint": "await wait(handle) to block on the result"}));
         }
@@ -502,7 +467,7 @@ impl Broker {
                 let n = cm.prune(&ids, replacement)?;
                 Ok(json!({"pruned": n, "ids": ids}))
             }
-            "policy.buckets" => Ok(self.inner.policy.lock().unwrap().summary()),
+            "policy.buckets" => Ok(self.policy.summary()),
             _ => {
                 if self.inner.mcp.lock().unwrap().contains_key(&def.ns) {
                     let client = self.inner.mcp.lock().unwrap().get(&def.ns).unwrap().clone();
@@ -520,7 +485,7 @@ impl Broker {
     }
 
     fn agent_run(&self, args: &Value) -> TResult<Value> {
-        if !self.subagents_allowed() {
+        if !self.subagents_allowed {
             return Err(ToolError::new("subagents_disabled",
                 "tools.agent.run is disabled for this model by its profile ([models.<id>] allow_subagents = false); do the work directly in this exec"));
         }
@@ -529,30 +494,7 @@ impl Broker {
         let schema = args.get("schema").cloned().unwrap_or(json!({"type":"object"}));
         let runner = self.inner.agent_runner.lock().unwrap().clone()
             .ok_or_else(|| ToolError::new("agent_unavailable", "no subagent runner configured"))?;
-        runner(prompt, &schema)
-    }
-
-    // ---------- path confinement + secret blocking ----------
-    fn resolve(&self, path: &str) -> TResult<(PathBuf, PathBuf)> {
-        let root_canon = fs_canonical(&self.inner.root);
-        // Build the joined path from the *canonical* root so both sides of the
-        // containment check use the same representation. On macOS the temp dir
-        // is a symlink (/var -> /private/var) and on Windows canonicalize()
-        // returns a \\?\ verbatim path; joining against the raw root made every
-        // relative path look like it escaped the workspace.
-        let joined = if Path::new(path).is_absolute() {
-            canonicalize_or_nearest(Path::new(path))
-        } else {
-            root_canon.join(path)
-        };
-        let norm = lexical_normalize(&joined);
-        if is_blocked_rel(&norm, &root_canon) {
-            return Err(err_blocked(format!("path {path:?} is blocked (secret/vault material is never exposed to tools)")));
-        }
-        if !norm.starts_with(&root_canon) {
-            return Err(err_blocked(format!("path {path:?} escapes workspace root")));
-        }
-        Ok((root_canon, norm))
+        runner(self, prompt, &schema)
     }
 
     /// Ground-truth staleness check: if this session read the file before,
@@ -574,33 +516,38 @@ impl Broker {
 
     fn fs_read(&self, args: &Value) -> TResult<Value> {
         let path = req_str(args, "path")?;
-        let (_, abs) = self.resolve(&path)?;
-        let bytes = std::fs::read(&abs).map_err(|e| ToolError::new("io", format!("read {path}: {e}")))?;
-        match String::from_utf8(bytes.clone()) {
-            Ok(content) => {
-                let hash = crate::kv::content_hash(&bytes);
-                self.inner.reads.record(&abs, &hash);
-                let max = args.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(512 * 1024) as usize;
-                let (content, truncated) = if content.len() > max {
-                    (content[..max].to_string(), true)
-                } else { (content, false) };
-                Ok(json!({"path": path, "content": content, "bytes": bytes.len(), "truncated": truncated, "content_hash": hash}))
-            }
-            Err(_) => Err(ToolError::new("binary", format!("{path} is not UTF-8 text"))),
-        }
+        let root = Workspace::open(&self.inner.root)?;
+        let rel = root.relative(&path)?;
+        let (bytes, _) = root.file(&rel, false)?.read_existing()?;
+        let content = std::str::from_utf8(&bytes).map_err(|_| ToolError::new("binary", format!("{path} is not UTF-8 text")))?;
+        let hash = crate::kv::content_hash(&bytes);
+        self.inner.reads.record(&root.root().join(&rel), &hash)?;
+        let max = args.get("max_bytes").and_then(Value::as_u64).unwrap_or(512 * 1024).min(512 * 1024);
+        let truncated = content.len() as u64 > max;
+        let content = if truncated { &content[..content.floor_char_boundary(max as usize)] } else { content };
+        Ok(json!({"path":path,"content":content,"bytes":bytes.len(),"truncated":truncated,"content_hash":hash}))
     }
+
     fn fs_write(&self, args: &Value) -> TResult<Value> {
         let path = req_str(args, "path")?;
         let content = req_str(args, "content")?;
-        let (_, abs) = self.resolve(&path)?;
-        if abs.exists() {
-            let current = std::fs::read(&abs).map_err(io_err)?;
-            self.check_stale(&abs, &path, &current)?;
-        }
-        if let Some(parent) = abs.parent() { std::fs::create_dir_all(parent).map_err(io_err)?; }
-        std::fs::write(&abs, content.as_bytes()).map_err(io_err)?;
+        let root = Workspace::open(&self.inner.root)?;
+        let rel = root.relative(&path)?;
+        let key = root.root().join(&rel);
+        let _write = self.inner.file_writes.lock().unwrap();
+        let file = root.file(&rel, true)?;
+        let permissions = if let Some((current, permissions)) = file.read()? {
+            self.check_stale(&key, &path, &current)?;
+            Some(permissions)
+        } else {
+            if self.inner.reads.get(&key).is_some() {
+                return Err(ToolError::retry("STALE_FILE", format!("{path} was removed after it was read")));
+            }
+            None
+        };
+        file.write(content.as_bytes(), permissions)?;
         let hash = crate::kv::content_hash(content.as_bytes());
-        self.inner.reads.record(&abs, &hash);
+        self.inner.reads.record(&key, &hash)?;
         Ok(json!({"path": path, "bytes": content.len(), "content_hash": hash}))
     }
     fn fs_edit(&self, args: &Value) -> TResult<Value> {
@@ -608,9 +555,14 @@ impl Broker {
         let search = req_str(args, "search")?;
         let replace = req_str(args, "replace")?;
         if search.is_empty() { return Err(ToolError::new("validation", "fs.edit: search must be non-empty")); }
-        let (_, abs) = self.resolve(&path)?;
-        let content = std::fs::read_to_string(&abs).map_err(|e| ToolError::new("io", format!("read {path}: {e}")))?;
-        self.check_stale(&abs, &path, content.as_bytes())?;
+        let root = Workspace::open(&self.inner.root)?;
+        let rel = root.relative(&path)?;
+        let key = root.root().join(&rel);
+        let _write = self.inner.file_writes.lock().unwrap();
+        let file = root.file(&rel, false)?;
+        let (bytes, permissions) = file.read_existing()?;
+        let content = std::str::from_utf8(&bytes).map_err(|_| ToolError::new("binary", format!("{path} is not UTF-8 text")))?;
+        self.check_stale(&key, &path, &bytes)?;
         let occ: Vec<usize> = content.match_indices(&search).map(|(i, _)| i).collect();
         if occ.len() != 1 {
             let mut details = BTreeMap::new();
@@ -623,55 +575,51 @@ impl Broker {
                 }).collect();
                 details.insert("occurrences_lines".into(), Value::Array(lines));
             } else {
-                details.insert("nearest_lines".into(), nearest_lines(&content, &search));
+                details.insert("nearest_lines".into(), nearest_lines(content, &search));
             }
             return Err(ToolError::new("edit_no_unique_match",
                 format!("fs.edit: search occurs {} time(s) in {path}; needs exactly 1", occ.len()))
                 .with_detail("details", Value::Object(details.into_iter().collect())));
         }
         let new_content = format!("{}{}{}", &content[..occ[0]], replace, &content[occ[0] + search.len()..]);
-        std::fs::write(&abs, new_content.as_bytes()).map_err(io_err)?;
+        file.write(new_content.as_bytes(), Some(permissions))?;
         let hash = crate::kv::content_hash(new_content.as_bytes());
-        self.inner.reads.record(&abs, &hash);
+        self.inner.reads.record(&key, &hash)?;
         Ok(json!({"path": path, "replaced_bytes": search.len(), "new_bytes": new_content.len(), "content_hash": hash}))
     }
     fn fs_glob(&self, args: &Value) -> TResult<Value> {
         let pattern = req_str(args, "pattern")?;
-        let root = self.inner.root.clone();
-        let mut out = Vec::new();
-        walk_files(&root, &root, &mut |rel| {
-            if glob_match(&pattern, &rel) { out.push(rel); }
-        });
-        out.sort();
-        out.truncate(1000);
-        Ok(json!({"pattern": pattern, "matches": out}))
+        let root = Workspace::open(&self.inner.root)?;
+        let mut matches = Vec::new();
+        root.files(Path::new(""), |relative| {
+            let path = slash_path(relative);
+            if glob_match(&pattern, &path) { matches.push(path); }
+            Ok(matches.len() < 1000)
+        })?;
+        Ok(json!({"pattern": pattern, "matches": matches}))
     }
+
     fn fs_grep(&self, args: &Value) -> TResult<Value> {
         let pattern = req_str(args, "pattern")?;
-        let re = regex::Regex::new(&pattern).map_err(|e| ToolError::new("validation", format!("bad regex: {e}")))?;
-        let path_arg = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-        let base_rel = path_arg.to_string();
-        let (root, base_abs) = self.resolve(&base_rel)?;
-        // `base_abs` is canonical, so the walk root must be canonical too —
-        // otherwise strip_prefix fails on macOS (/var -> /private/var) and
-        // Windows (\\?\ verbatim paths), yielding no files at all.
+        let regex = regex::Regex::new(&pattern).map_err(|e| ToolError::new("validation", format!("bad regex: {e}")))?;
+        let root = Workspace::open(&self.inner.root)?;
+        let base = root.relative(args["path"].as_str().unwrap_or("."))?;
         let mut matches = Vec::new();
-        let mut files = Vec::new();
-        if base_abs.is_file() { files.push(base_abs.clone()); }
-        else { walk_files(&root, &base_abs, &mut |rel| files.push(root.join(rel))); }
-        files.sort();
-        'outer: for f in &files {
-            let Ok(content) = std::fs::read_to_string(f) else { continue };
-            if content.contains('\0') { continue; }
+        root.files(&base, |relative| {
+            let file = root.file(relative, false)?;
+            let Some((bytes, _)) = file.read()? else { return Ok(true); };
+            let Ok(content) = std::str::from_utf8(&bytes) else { return Ok(true); };
+            if content.contains('\0') { return Ok(true); }
+            let path = slash_path(relative);
             for (i, line) in content.lines().enumerate() {
-                if re.is_match(line) {
-                    let rel = f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/");
-                    matches.push(json!({"path": rel, "line": i + 1, "text": truncate(line, 300)}));
-                    if matches.len() >= 200 { break 'outer; }
+                if regex.is_match(line) {
+                    matches.push(json!({"path": path, "line": i + 1, "text": truncate(line, 300)}));
+                    if matches.len() >= 200 { return Ok(false); }
                 }
             }
-        }
-        Ok(json!({"pattern": pattern, "matches": matches}))
+            Ok(true)
+        })?;
+        Ok(json!({"pattern":pattern,"matches":matches}))
     }
 
     fn sh_run(&self, args: &Value) -> TResult<Value> {
@@ -682,15 +630,17 @@ impl Broker {
         let timeout_ms = args.get("timeoutMs").or_else(|| args.get("timeout_ms"))
             .and_then(|v| v.as_u64()).unwrap_or(30_000).min(300_000);
         let start = Instant::now();
-        // External boundary trusts the container: no inner net jail.
-        let jail = if want_net || !self.inner.boundary.network_jail() { Jailed::No } else { Jailed::Net };
-        let output = run_shell(&self.inner.root, &cmd_str, timeout_ms, jail);
-        match output {
-            Ok((status, stdout, stderr, jailed)) => Ok(json!({
-                "cmd": cmd_str, "exit_code": status, "stdout": stdout, "stderr": stderr,
-                "duration_ms": start.elapsed().as_millis(), "network_jailed": jailed})),
-            Err(e) => Err(ToolError::retry("io", format!("sh.run failed to spawn: {e}"))),
+        let isolated = !want_net && self.boundary.network_jail();
+        let mut timeout = Duration::from_millis(timeout_ms);
+        if let Some(deadline) = self.deadline {
+            timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+            if timeout.is_zero() { return Err(ToolError::new("deadline", "prompt deadline reached before starting shell")); }
         }
+        let out = crate::process::shell(&self.inner.root, &cmd_str, timeout, isolated)?;
+        Ok(json!({
+            "cmd": cmd_str, "exit_code": out.code, "stdout": out.stdout, "stderr": out.stderr,
+            "duration_ms": start.elapsed().as_millis(), "network_jailed": isolated,
+        }))
     }
 
     fn git_status(&self, _args: &Value) -> TResult<Value> {
@@ -704,73 +654,18 @@ impl Broker {
         Ok(json!({"branch": branch, "files": files, "clean": files.is_empty()}))
     }
     fn git_diff(&self, args: &Value) -> TResult<Value> {
-        let mut a = vec!["diff", "--no-color"];
-        let path = args.get("path").and_then(|v| v.as_str());
-        let out = if let Some(p) = path {
-            let (_, abs) = self.resolve(p)?;
-            let rel = abs.strip_prefix(fs_canonical(&self.inner.root)).unwrap_or(abs.as_path()).to_path_buf();
-            a.push("--"); a.push(rel.to_str().unwrap_or(p));
-            run_git(&self.inner.root, &a)?
-        } else { run_git(&self.inner.root, &a)? };
+        let mut argsv = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"];
+        let workspace = Workspace::open(&self.inner.root)?;
+        let path;
+        if let Some(request) = args["path"].as_str() {
+            path = format!(":(literal){}", slash_path(&workspace.relative(request)?));
+            argsv.push(&path);
+        }
+        let exclusions = crate::workspace::git_exclusions().collect::<Vec<_>>();
+        argsv.extend(exclusions.iter().map(String::as_str));
+        let out = run_git(workspace.root(), &argsv)?;
         Ok(json!({"diff": truncate(&out, 64 * 1024), "truncated": out.len() > 64 * 1024}))
     }
-}
-
-#[derive(PartialEq)]
-enum Jailed { Net, No }
-
-fn run_shell(root: &Path, cmd_str: &str, timeout_ms: u64, jail: Jailed) -> std::io::Result<(i64, String, String, bool)> {
-    let make = |jailed: bool| -> Command {
-        let mut c = if jailed {
-            let mut c = Command::new("unshare");
-            c.args(["--net", "--fork", "sh", "-c", cmd_str]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", cmd_str]);
-            c
-        };
-        c.current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        c.env_remove("AIRLOCK_API_KEY");
-        c
-    };
-    let mut child = match make(jail == Jailed::Net) .spawn() {
-        Ok(c) => c,
-        Err(e) if jail == Jailed::Net => { let _ = e; make(false).spawn()? }
-        Err(e) => return Err(e),
-    };
-    let mut jailed = jail == Jailed::Net;
-    // If unshare failed (exit code 1 with telltale stderr and no real output), retry without jail.
-    let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    loop {
-        match child.try_wait()? {
-            Some(_status) => break,
-            None => {
-                if Instant::now() > deadline {
-                    let _ = child.kill();
-                    let out = child.wait_with_output()?;
-                    return Ok((-1, truncate(&String::from_utf8_lossy(&out.stdout), 64 * 1024),
-                        format!("timeout after {timeout_ms}ms\n{}", String::from_utf8_lossy(&out.stderr)), jailed));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-    }
-    let out = child.wait_with_output()?;
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    if jailed && !out.status.success() && (stderr.contains("unshare") || stderr.contains("permission") || stderr.contains("Operation not permitted")) {
-        // jail unavailable in this environment: retry unjailed, honestly report it
-        let mut c2 = make(false);
-        let child2 = c2.spawn()?;
-        let out2 = child2.wait_with_output()?;
-        jailed = false;
-        return Ok((out2.status.code().map(|c| c as i64).unwrap_or(-1),
-            truncate(&String::from_utf8_lossy(&out2.stdout), 64 * 1024),
-            truncate(&String::from_utf8_lossy(&out2.stderr), 64 * 1024), jailed));
-    }
-    Ok((out.status.code().map(|c| c as i64).unwrap_or(-1),
-        truncate(&String::from_utf8_lossy(&out.stdout), 64 * 1024),
-        truncate(&stderr, 64 * 1024), jailed))
 }
 
 pub fn run_git(root: &Path, args: &[&str]) -> TResult<String> {
@@ -783,7 +678,6 @@ pub fn run_git(root: &Path, args: &[&str]) -> TResult<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn io_err(e: std::io::Error) -> ToolError { ToolError::new("io", e.to_string()) }
 fn req_str(args: &Value, k: &str) -> TResult<String> {
     args.get(k).and_then(|v| v.as_str()).map(String::from)
         .ok_or_else(|| ToolError::new("validation", format!("missing string field '{k}'")))
@@ -792,65 +686,8 @@ pub fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…[truncated {} chars]", s.chars().take(max).collect::<String>(), s.chars().count() - max) }
 }
 
-pub fn fs_canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
-/// Canonicalize `p`, or the nearest existing ancestor when `p` doesn't exist
-/// yet (e.g. a write to a new file). Keeps paths comparable to a canonicalized
-/// workspace root on platforms where canonicalization rewrites the prefix.
-fn canonicalize_or_nearest(p: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(p) {
-        return c;
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = p;
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        cur = parent;
-        if let Ok(c) = std::fs::canonicalize(cur) {
-            let mut out = c;
-            for name in tail.into_iter().rev() {
-                out.push(name);
-            }
-            return lexical_normalize(&out);
-        }
-    }
-    lexical_normalize(p)
-}
-
-fn lexical_normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => { out.pop(); }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Hard-blocked secret material, checked on the workspace-relative path.
-pub fn is_blocked_rel(abs_norm: &Path, root_canon: &Path) -> bool {
-    let rel = abs_norm.strip_prefix(root_canon).unwrap_or(abs_norm);
-    let comps: Vec<String> = rel.components().filter_map(|c| match c {
-        Component::Normal(s) => Some(s.to_string_lossy().into_owned()), _ => None }).collect();
-    for c in &comps {
-        let lc = c.to_lowercase();
-        if lc == ".ssh" || lc == ".gnupg" || lc == "vault" || lc == ".airlock" {
-            // .airlock blocked only for its secrets file; checked below too
-            if lc != ".airlock" { return true; }
-        }
-        if lc.starts_with(".env") { return true; }
-        if lc == "credentials" && comps.iter().any(|x| x == ".aws") { return true; }
-        if lc.starts_with("id_rsa") || lc.starts_with("id_dsa") || lc.starts_with("id_ecdsa") || lc.starts_with("id_ed25519") { return true; }
-        if lc.ends_with(".pem") || lc.ends_with(".key") || lc.ends_with(".p12") || lc.ends_with(".pfx") { return true; }
-        if lc == "secrets.enc" || lc == "secrets.json" { return true; }
-    }
-    comps.len() >= 2 && comps[comps.len() - 2] == ".airlock"
+fn slash_path(path: &Path) -> String {
+    path.iter().map(|name| name.to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
 fn nearest_lines(content: &str, search: &str) -> Value {
@@ -902,28 +739,6 @@ fn seg_rec(p: &[char], mut pidx: usize, t: &[char], mut ti: usize) -> bool {
     ti == t.len()
 }
 
-fn walk_files(root: &Path, base: &Path, f: &mut dyn FnMut(String)) {
-    fn rec(dir: &Path, root: &Path, f: &mut dyn FnMut(String), depth: usize) {
-        if depth > 24 { return; }
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
-                if matches!(name.as_str(), ".git" | "node_modules" | "target" | ".airlock") { continue; }
-                rec(&p, root, f, depth + 1);
-            } else if p.is_file() {
-                if let Ok(rel) = p.strip_prefix(root) {
-                    f(rel.to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
-    }
-    rec(base, root, f, 0);
-}
-
 /// `tools.describe()` rendering: rich contract first (semantics, edge
 /// cases, caveats, when to use/skip), then exact schemas. This depth is
 /// on-demand only — the static prefix keeps 1-line micro-signatures.
@@ -957,7 +772,7 @@ pub fn builtin_tools() -> Vec<ToolDef> {
                 {"type":"object","properties":{"cmd":{"type":"string"},"network":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1},"timeoutMs":{"type":"integer","minimum":1},"async":{"type":"boolean"}},"required":["cmd"],"additionalProperties":false},
                 {"type":"array","prefixItems":[{"type":"string"},{"type":"object","properties":{"network":{"type":"boolean"},"timeoutMs":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1},"async":{"type":"boolean"}},"additionalProperties":false}],"minItems":1,"maxItems":2}
             ]})).mutating().egress()
-            .contract("Runs a shell command string in the workspace and returns exit_code, stdout, stderr (each capped at 64KiB), duration, and whether the network jail applied. By default the command runs under `unshare --net` with no network access; pass `network:true` only when the task genuinely needs egress, because that also makes the call egress-flagged for HITL when the session is tainted. `timeout_ms` defaults to 30s and is capped at 300s; a timeout kills the process and returns exit_code -1 with the captured output so far. Use it for builds, test suites, and other ground-truth checks \u{2014} its exit code is the deterministic signal \u{2014} and remember that files it modifies will trip STALE_FILE on your next fs.edit until you re-read them. Skip it for plain file reads/edits, which the fs tools do with confinement and hashing."),
+            .contract("Runs a shell command string in the workspace and returns exit_code, stdout, stderr (each capped at 64KiB), duration, and whether the network jail applied. Host mode requires a Linux network namespace for offline commands. Request `network:true` only when the task needs egress and the user can approve it. `timeout_ms` defaults to 30s and is capped at 300s; a timeout kills the process and returns exit_code -1 with the captured output so far. Use it for builds, test suites, and other ground-truth checks \u{2014} its exit code is the deterministic signal \u{2014} and remember that files it modifies will trip STALE_FILE on your next fs.edit until you re-read them. Skip it for plain file reads/edits, which the fs tools do with confinement and hashing."),
         ToolDef::new("git", "status", "git status --porcelain.",
             json!({"type":"object","properties":{},"additionalProperties":false}))
             .contract("Returns the current branch and porcelain status entries (status code + path) for the workspace. Use it to see exactly what changed before reviewing a diff or declaring a task done. It is read-only and cheap, and safe to call any number of times. Skip it when you only need file contents \u{2014} fs.read and git.diff answer those directly." ),
@@ -966,7 +781,7 @@ pub fn builtin_tools() -> Vec<ToolDef> {
             .contract("Returns the unstaged `git diff` (no color), optionally scoped to one workspace path, truncated at 64KiB with a `truncated` flag. Use it to review your own edits line-by-line before finishing, and to confirm a snapshot/rewind restored what you expected. Caveat: it shows only unstaged changes against the index, so brand-new untracked files appear in git.status but not here. Skip it for files you have the full content of already; the diff adds nothing over fs.read there."),
         ToolDef::new("agent", "run", "Run a bounded subagent on a cheap/fast model; returns JSON validated against `schema`.",
             json!({"type":"object","properties":{"prompt":{"type":"string"},"schema":{"type":"object"}},"required":["prompt"],"additionalProperties":false})).egress()
-            .contract("Delegates one bounded subtask to a subagent running on the fast model tier and returns a JSON value validated against your `schema` (default: any object). The subagent gets the same sandboxed tools, with depth capped at 2 and at most 4 concurrent subagents; exceeding either is a retryable error, and output that is not schema-valid JSON is rejected rather than trusted. Use it when a parallelizable side-quest would otherwise pollute your context \u{2014} summarised findings in, bulk work out. Skip it for fact-finding you can finish in one direct exec, and note some model profiles disable delegation entirely (`allow_subagents=false`), in which case this call rejects with `subagents_disabled` and you should just do the work yourself."),
+            .contract("Delegates one bounded subtask to a subagent running on the fast model tier and returns a JSON value validated against your `schema` (default: any object). The subagent can make one exec call through the same broker, has no delegation or background jobs, and must return JSON that validates against the requested schema. Use it when a parallelizable side-quest would otherwise pollute your context \u{2014} summarised findings in, bulk work out. Skip it for fact-finding you can finish in one direct exec, and note some model profiles disable delegation entirely (`allow_subagents=false`), in which case this call rejects with `subagents_disabled` and you should just do the work yourself."),
         ToolDef::new("context", "list", "List compact turn summaries/sizes for model-managed context pruning.",
             json!({"type":"object","properties":{},"additionalProperties":false}))
             .contract("Returns the tracked exec turns as compact entries (id, turn number, character size, one-line summary, pruned flag). Use it to decide which stale tool outputs to prune via tools.context.prune. The last two turns are protected and cannot be pruned, and the static system/tool prefix is never touched. On guided profiles the harness may already have masked old outputs at the edge of the window; list reflects only what is still live."),
@@ -1125,12 +940,12 @@ mod tests {
         std::fs::write(root.join("a.txt"), "v1").unwrap();
         let ledger_path = root.join(".airlock").join("sessions").join("s1").join("read-hashes.json");
         let b1 = broker(&root);
-        b1.attach_read_ledger(ledger_path.clone());
+        b1.attach_read_ledger(ledger_path.clone()).unwrap();
         b1.call("fs", "read", &json!({"path":"a.txt"})).unwrap();
         std::fs::write(root.join("a.txt"), "v2-external").unwrap();
         // a fresh broker (next REPL prompt) sharing the session ledger still catches it
         let b2 = broker(&root);
-        b2.attach_read_ledger(ledger_path);
+        b2.attach_read_ledger(ledger_path).unwrap();
         let e = b2.call("fs", "edit", &json!({"path":"a.txt","search":"v2","replace":"x"})).unwrap_err();
         assert_eq!(e.code, "STALE_FILE", "{e}");
         let _ = std::fs::remove_dir_all(&root);
@@ -1140,10 +955,9 @@ mod tests {
     fn subagent_gate_by_profile() {
         let root = tmp();
         let b = broker(&root);
-        b.set_allow_subagents(false);
-        let e = b.call("agent", "run", &json!({"prompt":"x"})).unwrap_err();
+        let disabled = b.clone().with_subagents(false);
+        let e = disabled.call("agent", "run", &json!({"prompt":"x"})).unwrap_err();
         assert_eq!(e.code, "subagents_disabled", "{e}");
-        b.set_allow_subagents(true);
         // allowed again: fails only because no runner is installed in this test
         let e2 = b.call("agent", "run", &json!({"prompt":"x"})).unwrap_err();
         assert_eq!(e2.code, "agent_unavailable", "{e2}");
@@ -1161,7 +975,7 @@ mod tests {
     #[test]
     fn async_sh_run_returns_handle_and_waits() {
         let root = tmp();
-        let b = broker(&root);
+        let b = broker(&root).with_boundary(Boundary::External);
         let r = b.call("sh", "run", &json!(["echo async-ok", {"async": true, "timeoutMs": 5000}])).unwrap();
         assert_eq!(r["async"], true);
         let handle = r["handle"].as_str().unwrap().to_string();
@@ -1230,9 +1044,13 @@ mod tests {
         let c = calls.clone();
         let b = Broker::new(root.clone(), Arc::new(move |_| { *c.lock().unwrap() += 1; true }));
         let host = b.clone().with_boundary(crate::security::Boundary::Host);
-        host.call("sh", "run", &json!({"cmd": "echo harmless"})).unwrap();
-        host.call("sh", "run", &json!({"cmd": "rm -rf nowhere"})).unwrap();
-        assert_eq!(*calls.lock().unwrap(), 1, "host mode escalates destructive commands");
+        let out = host.call("sh", "run", &json!({"cmd": "echo harmless"}));
+        match out {
+            Ok(value) => assert_eq!(value["network_jailed"], true),
+            Err(e) => assert_eq!(e.code, "network_isolation"),
+        }
+        host.call("sh", "run", &json!({"cmd": "echo check", "network": true})).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1, "host mode escalates network-enabled commands");
         let ext = b.with_boundary(crate::security::Boundary::External);
         ext.call("sh", "run", &json!({"cmd": "rm -rf nowhere"})).unwrap();
         assert_eq!(*calls.lock().unwrap(), 1, "external mode bypasses internal HITL");
@@ -1258,7 +1076,7 @@ mod tests {
         let root = tmp();
         let kv = crate::kv::DiskKv::new(&root.join("sess"));
         let cm = crate::context::ContextManager::new(kv);
-        for t in 0..3 { cm.record(t, &format!("c{t}"), &json!({"status": "big", "texts": ["x".repeat(500)]})); }
+        for t in 0..3 { cm.record(t, &format!("c{t}"), &json!({"status": "big", "texts": ["x".repeat(500)]})).unwrap(); }
         let b = broker(&root);
         b.set_context_manager(cm);
         let list = b.call("context", "list", &json!({})).unwrap();
@@ -1274,7 +1092,7 @@ mod tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/main.rs"), "fn main() { exec(); }\n").unwrap();
         std::fs::write(root.join("notes.txt"), "hello grep world\n").unwrap();
-        let b = broker(&root);
+        let b = broker(&root).with_boundary(Boundary::External);
         let g = b.call("fs", "glob", &json!({"pattern":"src/**/*.rs"})).unwrap();
         assert!(g["matches"].as_array().unwrap().iter().any(|m| m.as_str() == Some("src/main.rs")), "{g}");
         let gr = b.call("fs", "grep", &json!({"pattern":"grep"})).unwrap();

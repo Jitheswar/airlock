@@ -33,38 +33,33 @@ impl Default for SandboxLimits {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CallRecord {
-    pub id: i64,
-    pub tool: String,
-    pub args_summary: String,
-    pub executed: bool,
-    pub mutating: bool,
+struct PendingCall {
+    namespace: String,
+    name: String,
+    args_json: String,
 }
 
 #[derive(Default)]
 struct SharedInner {
-    pending: BTreeMap<i64, CallRecord>,
+    pending: BTreeMap<i64, PendingCall>,
     next_id: i64,
     texts: Vec<String>,
     text_bytes: usize,
-    spill_counter: u64,
     media: Vec<Value>,
+    media_bytes: usize,
     plan: Option<String>,
     done: Vec<String>,
-    aborted: Vec<String>,
-    store_writes: Vec<String>,
+    calls: Vec<String>,
     handoff: Option<Value>,
     paused_ms: u128,
-    interrupt_reason: Option<String>,
     caught: Option<String>,
 }
 
-pub struct Shared { inner: Mutex<SharedInner> }
+struct Shared { inner: Mutex<SharedInner> }
 
 impl Shared {
     fn new() -> Self { Self { inner: Mutex::new(SharedInner::default()) } }
-    pub fn paused_ms(&self) -> u128 { self.inner.lock().unwrap().paused_ms }
+    fn paused_ms(&self) -> u128 { self.inner.lock().unwrap().paused_ms }
     fn add_pause(&self, ms: u128) { self.inner.lock().unwrap().paused_ms += ms; }
 }
 
@@ -75,11 +70,11 @@ pub struct SandboxOutcome {
     pub media: Vec<Value>,
     pub plan: Option<String>,
     pub done: Vec<String>,
+    pub calls: Vec<String>,
     pub aborted_orphans: Vec<String>,
     /// Structured completion handoff emitted via handoff({...}).
     pub handoff: Option<Value>,
     pub error: Option<String>,      // 1:1 line-mapped, host frames stripped
-    pub result_json: Option<Value>, // if script returned a value via text-less completion? (kept for tests)
     /// Effective exec wall time in ms (HITL pause time excluded).
     pub elapsed_ms: u64,
     /// Real resource signal for the model, e.g. `[exec: 0.4s / 30.0s]` from
@@ -92,7 +87,6 @@ pub struct Sandbox {
     broker: Broker,
     kv: DiskKv,
     limits: SandboxLimits,
-    shared: Arc<Shared>,
 }
 
 const PRELUDE: &str = r#"
@@ -119,8 +113,7 @@ function __make(ns, fn) {
     return thenable;
   };
 }
-globalThis.tools = { __ns: {} };
-globalThis.__mkTool = __make;
+globalThis.tools = Object.create(null);
 globalThis.wait = function(h) {
   if (h && typeof h === "object" && h.__hid !== undefined) return h;
   if (typeof h === "number" && __byId.has(h)) return __byId.get(h);
@@ -131,11 +124,19 @@ globalThis.wait = function(h) {
   }
   return Promise.reject(new Error("wait(): unknown handle " + h));
 };
-globalThis.text = function(s) { __host_text(String(s)); };
-globalThis.image = function(b64, mime) { __host_media("image", String(b64), String(mime || "image/png")); };
-globalThis.audio = function(b64, mime) { __host_media("audio", String(b64), String(mime || "audio/mpeg")); };
-globalThis.store = function(k, v) { __host_store(String(k), JSON.stringify(v === undefined ? null : v)); };
-globalThis.load = function(k) { const r = __host_load(String(k)); return r === null ? undefined : JSON.parse(r); };
+function __readResult(encoded) {
+  const result = JSON.parse(encoded);
+  if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
+  return result.value;
+}
+globalThis.text = function(s) { __readResult(__host_text(String(s))); };
+globalThis.image = function(b64, mime) { __readResult(__host_media("image", String(b64), String(mime || "image/png"))); };
+globalThis.audio = function(b64, mime) { __readResult(__host_media("audio", String(b64), String(mime || "audio/mpeg"))); };
+globalThis.store = function(k, v) { __readResult(__host_store(String(k), JSON.stringify(v === undefined ? null : v))); };
+globalThis.load = function(k) {
+  const data = __readResult(__host_load(String(k)));
+  return data.found ? data.value : undefined;
+};
 globalThis.setPlan = function(s) { __host_plan(String(s)); };
 globalThis.context = {
   list() { return JSON.parse(__host_context_list()); },
@@ -145,53 +146,70 @@ globalThis.clarify = function(question, background) { __host_clarify(String(ques
 globalThis.handoff = function(o) { __host_handoff(JSON.stringify(o === undefined ? {} : o)); };
 globalThis.tools.search = function(q) { return JSON.parse(__host_search(String(q || ""))); };
 globalThis.tools.describe = function(name) { return __host_describe(String(name)); };
+for (const [ns, names] of Object.entries(JSON.parse(__host_toolmap()))) {
+  const group = Object.create(null);
+  for (const name of names) group[name] = __make(ns, name);
+  tools[ns] = group;
+}
+function namespace(ns) {
+  return new Proxy(Object.create(null), {
+    get(_, name) { return typeof name === "string" ? __make(ns, name) : undefined; }
+  });
+}
+globalThis.tools = new Proxy(tools, {
+  get(target, ns) {
+    if (typeof ns !== "string") return undefined;
+    if (!(ns in target)) target[ns] = namespace(ns);
+    return target[ns];
+  }
+});
 "#;
 
 impl Sandbox {
     pub fn new(broker: Broker, kv: DiskKv, limits: SandboxLimits) -> Self {
-        // Wrap the approver so HITL wait time is measured and excluded from the wall clock.
-        let shared = Arc::new(Shared::new());
-        let prev = broker.approver();
-        let sh = shared.clone();
-        let timed: crate::tools::Approver = Arc::new(move |req: &crate::tools::HitlRequest| {
-            let t = Instant::now();
-            let ok = prev(req);
-            sh.add_pause(t.elapsed().as_millis());
-            ok
-        });
-        let broker = broker.with_approver(timed);
-        Self { broker, kv, limits, shared }
+        Self { broker, kv, limits }
     }
-
 }
 
-/// Execute one registered pending call against the broker (free fn so the
-/// JS host closure owns Arc clones rather than borrowing `&self`).
-fn host_exec_impl(broker: &Broker, shared: &Shared, id: i64) -> Value {
-    let (ns, name, args_json) = {
-        let g = shared.inner.lock().unwrap();
-        match g.pending.get(&id) {
-            Some(r) => {
-                let parts: Vec<&str> = r.tool.splitn(2, '.').collect();
-                (parts[0].to_string(), parts.get(1).cloned().unwrap_or("").to_string(), r.args_summary.clone())
-            }
-            None => return json!({"ok": false, "error": {"code":"orphan_expired","message":format!("call {id} no longer pending"),"retryable":false}}),
-        }
-    };
-    let args: Value = serde_json::from_str(&args_json).unwrap_or(Value::Null);
-    let def_mutating = broker.all_tools().iter()
-        .find(|t| t.full() == format!("{ns}.{name}"))
-        .map(|t| t.mutating).unwrap_or(false);
-    let result = broker.call(&ns, &name, &args);
-    let mut g = shared.inner.lock().unwrap();
-    if let Some(rec) = g.pending.get_mut(&id) { rec.executed = true; }
+fn host_result(result: crate::TResult<Value>) -> String {
     match result {
-        Ok(v) => {
-            if def_mutating { g.done.push(format!("{ns}.{name}")); }
-            json!({"ok": true, "value": v})
-        }
-        Err(e) => json!({"ok": false, "error": e.to_value()}),
+        Ok(value) => json!({"ok":true,"value":value}),
+        Err(error) => json!({"ok":false,"error":error}),
+    }.to_string()
+}
+
+fn host_exec(broker: &Broker, shared: &Shared, id: i64) -> crate::TResult<Value> {
+    let call = shared.inner.lock().unwrap().pending.remove(&id)
+        .ok_or_else(|| crate::ToolError::new("orphan_expired", format!("call {id} is no longer pending")))?;
+    let args: Value = serde_json::from_str(&call.args_json)
+        .map_err(|e| crate::ToolError::new("validation", format!("tool arguments: {e}")))?;
+    shared.inner.lock().unwrap().calls.push(format!("{}.{}", call.namespace, call.name));
+    let result = broker.call(&call.namespace, &call.name, &args)?;
+    if broker.is_mutating(&call.namespace, &call.name) {
+        shared.inner.lock().unwrap().done.push(format!("{}.{}", call.namespace, call.name));
     }
+    Ok(result)
+}
+
+fn emit_text(shared: &Shared, kv: &DiskKv, text: String) -> crate::TResult<Value> {
+    let mut state = shared.inner.lock().unwrap();
+    let remaining = TEXT_TURN_CAP.saturating_sub(state.text_bytes);
+    let output = if text.len() <= remaining.saturating_sub(256) {
+        text
+    } else {
+        let key = format!("spill/{}", crate::kv::content_hash(text.as_bytes()));
+        let reference = format!("[spilled: load({key:?})]");
+        if reference.len() > remaining {
+            return Err(crate::ToolError::new("output_limit", "text output exceeded the per-turn limit"));
+        }
+        let preview = text.floor_char_boundary((remaining - reference.len()).saturating_sub(1).min(1024).min(text.len()));
+        let output = if preview == 0 { reference } else { format!("{}\n{reference}", &text[..preview]) };
+        kv.put_str(&key, &text)?;
+        output
+    };
+    state.text_bytes += output.len();
+    state.texts.push(output);
+    Ok(Value::Null)
 }
 
 impl Sandbox {
@@ -204,18 +222,17 @@ impl Sandbox {
         runtime.set_memory_limit(self.limits.heap_bytes);
         runtime.set_max_stack_size(self.limits.max_stack);
         let start = Instant::now();
-        let shared = self.shared.clone();
+        let shared = Arc::new(Shared::new());
+        let deadline = self.broker.deadline();
+        let ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let limits = self.limits.clone();
-        let ticks = Arc::new(Mutex::new(0u64));
         {
-            let ticks2 = ticks.clone();
+            let ticks = ticks.clone();
+            let shared = shared.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                let mut n = ticks2.lock().unwrap();
-                *n += 1;
-                if *n > limits.cpu_ticks { return true; }
-                let paused = shared.paused_ms() as u64;
-                let elapsed = start.elapsed().as_millis() as u64;
-                elapsed.saturating_sub(paused) > limits.wall_ms
+                ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= limits.cpu_ticks
+                    || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    || start.elapsed().as_millis().saturating_sub(shared.paused_ms()) >= limits.wall_ms as u128
             })));
         }
         let ctx = match Context::full(&runtime) {
@@ -224,24 +241,28 @@ impl Sandbox {
         };
         // NOTE: no module loader is installed and no host fs/net/env globals exist.
         let kv = self.kv.clone();
-        let broker = self.broker.clone();
+        let old_approver = self.broker.approver();
+        let pause = shared.clone();
+        let broker = self.broker.clone().with_approver(Arc::new(move |request| {
+            let start = Instant::now();
+            let approved = old_approver(request);
+            pause.add_pause(start.elapsed().as_millis());
+            approved
+        }));
         let reg_err = ctx.with(|ctx| -> Result<(), rquickjs::Error> {
             let g = ctx.globals();
             {
-                let sh = self.shared.clone();
+                let sh = shared.clone();
                 g.set("__host_register", Func::from(move |ns: String, name: String, args_json: String| {
                     let mut inner = sh.inner.lock().unwrap();
                     inner.next_id += 1;
                     let id = inner.next_id;
-                    inner.pending.insert(id, CallRecord {
-                        id, tool: format!("{ns}.{name}"),
-                        args_summary: args_json, executed: false, mutating: false,
-                    });
+                    inner.pending.insert(id, PendingCall { namespace: ns, name, args_json });
                     id
                 }))?;
             }
             {
-                let sh = self.shared.clone();
+                let sh = shared.clone();
                 g.set("__host_caught", Func::from(move |txt: String| {
                     sh.inner.lock().unwrap().caught = Some(txt);
                 }))?;
@@ -249,7 +270,7 @@ impl Sandbox {
             {
                 // Blocking wait on a background job is excluded from the
                 // sandbox wall clock, just like a HITL approval pause.
-                let sh = self.shared.clone();
+                let sh = shared.clone();
                 let b = broker.clone();
                 g.set("__host_wait", Func::from(move |handle: String| {
                     let t = Instant::now();
@@ -290,78 +311,79 @@ impl Sandbox {
                 }))?;
             }
             {
-                let sh = self.shared.clone();
+                let sh = shared.clone();
                 g.set("__host_handoff", Func::from(move |json_text: String| {
                     let v: Value = serde_json::from_str(&json_text).unwrap_or(Value::Null);
                     sh.inner.lock().unwrap().handoff = Some(v);
                 }))?;
             }
-            g.set("__host_namespaces", Func::from({
-                let tools = broker.all_tools();
-                let mut ns_set: std::collections::BTreeSet<String> = tools.iter().map(|t| t.ns.clone()).collect();
-                ns_set.insert("agent".into());
-                let v: Vec<String> = ns_set.into_iter().collect();
-                move || serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())
-            }))?;
             {
-                let tools = broker.all_tools();
-                g.set("__host_toolmap", Func::from(move || {
-                    let m: std::collections::BTreeMap<String, Vec<String>> = {
-                        let mut mm: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                        for t in &tools { mm.entry(t.ns.clone()).or_default().push(t.name.clone()); }
-                        mm
-                    };
-                    serde_json::to_string(&m).unwrap_or_else(|_| "{}".into())
-                }))?;
+                let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for tool in broker.all_tools() {
+                    names.entry(tool.ns).or_default().push(tool.name);
+                }
+                let toolmap = json!(names).to_string();
+                g.set("__host_toolmap", Func::from(move || toolmap.clone()))?;
             }
             {
                 let hb = broker.clone();
-                let hs = self.shared.clone();
+                let hs = shared.clone();
                 g.set("__host_exec", Func::from(move |id: i64| {
-                    serde_json::to_string(&host_exec_impl(&hb, &hs, id)).unwrap_or_else(|_| "{\"ok\":false}".into())
+                    host_result(host_exec(&hb, &hs, id))
                 }))?;
             }
             {
-                let sh = self.shared.clone();
+                let sh = shared.clone();
                 let kv2 = kv.clone();
-                g.set("__host_text", Func::from(move |s: String| {
-                    let mut inner = sh.inner.lock().unwrap();
-                    if inner.text_bytes + s.len() > TEXT_TURN_CAP {
-                        inner.spill_counter += 1;
-                        let key = format!("spill/{}", inner.spill_counter);
-                        let _ = kv2.put_str(&key, &s);
-                        let preview: String = s.chars().take(1024).collect();
-                        inner.texts.push(format!("{preview}\n[spilled: load(\"{key}\") — full text in disk KV]"));
-                        inner.text_bytes += preview.len();
-                    } else {
-                        inner.text_bytes += s.len();
-                        inner.texts.push(s);
-                    }
-                }))?;
+                g.set("__host_text", Func::from(move |s: String| host_result(emit_text(&sh, &kv2, s))))?;
             }
             {
-                let sh = self.shared.clone();
+                let sh = shared.clone();
                 g.set("__host_media", Func::from(move |kind: String, b64: String, mime: String| {
-                    sh.inner.lock().unwrap().media.push(json!({"kind": kind, "mime": mime, "data_b64": b64}));
+                    let mut state = sh.inner.lock().unwrap();
+                    let result = if b64.len() > (4 * 1024 * 1024_usize).saturating_sub(state.media_bytes) || state.media.len() >= 16 {
+                        Err(crate::ToolError::new("output_limit", "media exceeds the per-turn output limit"))
+                    } else if !matches!(kind.as_str(), "image" | "audio") || !mime.starts_with(&format!("{kind}/")) {
+                        Err(crate::ToolError::new("validation", "invalid media type"))
+                    } else {
+                        state.media_bytes += b64.len();
+                        state.media.push(json!({"kind": kind, "mime": mime, "data_b64": b64}));
+                        Ok(Value::Null)
+                    };
+                    host_result(result)
                 }))?;
             }
             {
-                let sh = self.shared.clone();
                 let kv_s = kv.clone();
-                g.set("__host_store", Func::from(move |k: String, vjson: String| {
-                    let v: Value = serde_json::from_str(&vjson).unwrap_or(Value::Null);
-                    let _ = kv_s.put(&k, &v);
-                    sh.inner.lock().unwrap().store_writes.push(k);
+                g.set("__host_store", Func::from(move |key: String, value: String| {
+                    host_result((|| {
+                        if ["context/", "mask/", "spill/"].iter().any(|prefix| key.starts_with(prefix)) {
+                            return Err(crate::ToolError::new("validation", format!("reserved KV key {key:?}")));
+                        }
+                        let value = serde_json::from_str(&value)
+                            .map_err(|e| crate::ToolError::new("validation", format!("KV value: {e}")))?;
+                        kv_s.put(&key, &value)?;
+                        Ok(Value::Null)
+                    })())
                 }))?;
             }
             {
                 let kv2 = kv.clone();
-                g.set("__host_load", Func::from(move |k: String| -> Option<String> {
-                    kv2.get(&k).ok().map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "null".into()))
+                g.set("__host_load", Func::from(move |key: String| {
+                    let data = if key.starts_with("spill/") {
+                        kv2.get_str(&key).map(Value::String)
+                    } else {
+                        kv2.get(&key)
+                    };
+                    host_result(match data {
+                        Ok(value) => Ok(json!({"found":true,"value":value})),
+                        Err(e) if e.code == "kv_not_found" => Ok(json!({"found":false})),
+                        Err(e) => Err(e),
+                    })
                 }))?;
             }
             {
-                let sh = self.shared.clone();
+                let sh = shared.clone();
                 g.set("__host_plan", Func::from(move |s: String| {
                     sh.inner.lock().unwrap().plan = Some(s);
                 }))?;
@@ -383,72 +405,33 @@ impl Sandbox {
         });
         if let Err(e) = reg_err { return self.fail(&format!("host registration: {e}")); }
 
-        // Build tools.<ns>.<fn> functions from the live registry (+ lazy MCP namespaces not yet loaded stay callable via dispatch fallback).
-        let toolmap_json: String = ctx.with(|ctx| {
-            let _: rquickjs::Value = ctx.eval(PRELUDE).unwrap_or(rquickjs::Value::new_undefined(ctx.clone()));
-            let ns_json: String = ctx.eval("__host_namespaces()").unwrap_or_default();
-            let map_json: String = ctx.eval("__host_toolmap()").unwrap_or_default();
-            let m: BTreeMap<String, Vec<String>> = serde_json::from_str(&map_json).unwrap_or_default();
-            let _ = ns_json;
-            let mut js = String::from("for (const [ns, fns] of Object.entries(");
-            js.push_str(&map_json);
-            js.push_str(")) { globalThis.tools[ns] = {}; for (const fn of fns) globalThis.tools[ns][fn] = __mkTool(ns, fn); }\n");
-            for ns in m.keys() {
-                js.push_str(&format!("if (!globalThis.tools[\"{ns}\"]) globalThis.tools[\"{ns}\"] = {{}};\n"));
-            }
-            // proxy fallback: any tools.<ns>.<fn> not pre-registered still registers a pending call (lazy MCP)
-            js.push_str(r#"globalThis.tools = new Proxy(globalThis.tools, { get(t, ns) {
-              if (typeof ns !== "string") return undefined;
-              if (!(ns in t)) t[ns] = new Proxy({}, { get(_, fn) {
-                if (typeof fn !== "string") return undefined;
-                return __mkTool(ns, fn);
-              }});
-              return t[ns];
-            }});
-            "#);
-            js
-        });
-        let _ = ctx.with(|ctx| -> Result<(), rquickjs::Error> {
-            let _: rquickjs::Value = ctx.eval(toolmap_json.as_str())?;
-            Ok(())
-        });
+        if let Err(e) = ctx.with(|ctx| ctx.eval::<(), _>(PRELUDE)) {
+            return self.fail(&format!("sandbox bootstrap: {e}"));
+        }
 
         // Wrap in async IIFE; leading newline keeps user line numbers 1:1 after adjustment (-1).
         let wrapped = format!("(async () => {{ try {{\n{code}\n}} catch (e) {{ __host_caught(String(e) + ((e && e.code) ? ' ' + JSON.stringify({{code:e.code,retryable:!!e.retryable,details:e.details||null}}) : '') + '\\n' + ((e && e.stack) ? String(e.stack) : '')); }} }})()");
-        let shared2 = self.shared.clone();
+        let shared2 = shared.clone();
         let ticks2 = ticks.clone();
         let limits2 = self.limits.clone();
         let drive: Result<Option<String>, String> = ctx.with(|ctx| -> Result<Option<String>, String> {
             let promise: rquickjs::Promise = ctx.eval(wrapped.as_str()).map_err(|e| format!("{e:?}"))?;
             loop {
-                if let Some(res) = promise.result::<rquickjs::Value>() {
-                    match res {
-                        Ok(_) => return Ok(None),
-                        Err(e) => return Ok(Some(map_js_error(&format!("{e:?}")))),
-                    }
+                if let Some(result) = promise.result::<rquickjs::Value>() {
+                    return match result {
+                        Ok(_) => Ok(None),
+                        Err(e) => Ok(Some(map_js_error(&format!("{e:?}")))),
+                    };
                 }
-                let elapsed = start.elapsed().as_millis() as u64;
-                let paused = shared2.paused_ms() as u64;
-                if elapsed.saturating_sub(paused) > limits2.wall_ms {
-                    shared2.inner.lock().unwrap().interrupt_reason = Some("wall_clock".into());
-                    return Ok(Some("wall_clock limit exceeded".into()));
+                let elapsed = start.elapsed().as_millis().saturating_sub(shared2.paused_ms());
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) || elapsed >= limits2.wall_ms as u128 {
+                    return Ok(Some("wall clock limit exceeded".into()));
                 }
-                if *ticks2.lock().unwrap() > limits2.cpu_ticks {
-                    shared2.inner.lock().unwrap().interrupt_reason = Some("cpu".into());
-                    return Ok(Some("cpu limit exceeded".into()));
+                if ticks2.load(std::sync::atomic::Ordering::Relaxed) >= limits2.cpu_ticks {
+                    return Ok(Some("CPU limit exceeded".into()));
                 }
-                if ctx.execute_pending_job() {
-                    // progress
-                } else {
-                    if let Some(res) = promise.result::<rquickjs::Value>() {
-                        match res { Ok(_) => return Ok(None), Err(e) => return Ok(Some(map_js_error(&format!("{e:?}")))) }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    let effective = (start.elapsed().as_millis() as u64)
-                        .saturating_sub(shared2.paused_ms() as u64);
-                    if effective > limits2.wall_ms * 4 + 1000 {
-                        return Ok(Some("sandbox stalled (pending promise with no jobs)".into()));
-                    }
+                if !ctx.execute_pending_job() && promise.result::<rquickjs::Value>().is_none() {
+                    return Ok(Some("sandbox stalled: pending promise has no runnable jobs".into()));
                 }
             }
         });
@@ -457,35 +440,27 @@ impl Sandbox {
             Err(raw) => Some(map_js_error(&raw)),
         };
         if err.is_none() {
-            if let Some(raw_stack) = self.shared.inner.lock().unwrap().caught.take() {
+            if let Some(raw_stack) = shared.inner.lock().unwrap().caught.take() {
                 err = Some(map_js_error(&raw_stack));
             }
         }
-        let paused = self.shared.paused_ms() as u64;
+        let paused = shared.paused_ms() as u64;
         let elapsed_ms = (start.elapsed().as_millis() as u64).saturating_sub(paused);
-        self.finish(None, err, elapsed_ms)
+        self.finish(&shared, err, elapsed_ms)
     }
 
-    fn finish(&self, _result: Option<Value>, error: Option<String>, elapsed_ms: u64) -> SandboxOutcome {
-        let mut g = self.shared.inner.lock().unwrap();
-        // Settlement: cancel un-awaited orphans (they never executed).
-        let mut aborted = Vec::new();
-        let pending_ids: Vec<i64> = g.pending.iter()
-            .filter(|(_, r)| !r.executed)
-            .map(|(id, _)| *id).collect();
-        for id in &pending_ids {
-            if let Some(r) = g.pending.get(id) {
-                aborted.push(format!("{}#{} {}", r.tool, id, truncate_summary(&r.args_summary)));
-            }
-        }
-        g.aborted = aborted.clone();
-        g.pending.retain(|_, r| r.executed);
-        let texts = g.texts.clone();
-        let media = g.media.clone();
-        let plan = g.plan.clone();
-        let done = g.done.clone();
-        let handoff = g.handoff.clone();
-        drop(g);
+    fn finish(&self, shared: &Shared, error: Option<String>, elapsed_ms: u64) -> SandboxOutcome {
+        let mut state = shared.inner.lock().unwrap();
+        let aborted = std::mem::take(&mut state.pending).into_iter().map(|(id, call)| {
+            format!("{}.{name}#{id} {}", call.namespace, crate::tools::truncate(&call.args_json, 120), name = call.name)
+        }).collect::<Vec<_>>();
+        let texts = std::mem::take(&mut state.texts);
+        let media = std::mem::take(&mut state.media);
+        let plan = state.plan.take();
+        let done = std::mem::take(&mut state.done);
+        let calls = std::mem::take(&mut state.calls);
+        let handoff = state.handoff.take();
+        drop(state);
         let mut ledger: Vec<String> = Vec::new();
         for d in &done { ledger.push(format!("[DONE] {d}")); }
         for a in &aborted { ledger.push(format!("[ABORTED_ORPHAN] {a}")); }
@@ -495,23 +470,21 @@ impl Sandbox {
         let status_line = Some(format!("[exec: {:.1}s / {:.1}s]",
             elapsed_ms as f64 / 1000.0, self.limits.wall_ms as f64 / 1000.0));
         SandboxOutcome {
-            ledger, texts, media, plan, done, aborted_orphans: aborted, handoff, error, result_json: None,
+            ledger, texts, media, plan, done, calls, aborted_orphans: aborted, handoff, error,
             elapsed_ms, status_line,
         }
     }
     fn fail(&self, msg: &str) -> SandboxOutcome {
         SandboxOutcome {
             ledger: vec![format!("[ERROR] {msg}")], texts: vec![], media: vec![], plan: None,
-            done: vec![], aborted_orphans: vec![], handoff: None, error: Some(msg.to_string()), result_json: None,
+            done: vec![], calls: vec![], aborted_orphans: vec![], handoff: None, error: Some(msg.to_string()),
             elapsed_ms: 0,
             status_line: Some(format!("[exec: 0.0s / {:.1}s]", self.limits.wall_ms as f64 / 1000.0)),
         }
     }
 }
 
-fn truncate_summary(s: &str) -> String {
-    if s.len() > 120 { format!("{}…", &s[..120]) } else { s.to_string() }
-}
+
 
 /// Map a QuickJS error to a 1:1 line-mapped string with host frames stripped.
 /// Our wrapper adds exactly one leading line, so guest lines = reported - 1.
@@ -653,6 +626,7 @@ mod tests {
     #[test]
     fn stale_file_recovery_in_one_script() {
         let (root, b, kv) = setup();
+        let b = b.with_boundary(crate::security::Boundary::External);
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         // read -> external change via sh.run -> edit must reject STALE_FILE
         // -> catch, re-read, edit succeeds, all in a single exec turn.
@@ -693,6 +667,7 @@ mod tests {
     #[test]
     fn wait_async_job_across_exec_turns() {
         let (root, b, kv) = setup();
+        let b = b.with_boundary(crate::security::Boundary::External);
         let r = b.call("sh", "run", &json!(["echo job-done", {"async": true}])).unwrap();
         let handle = r["handle"].as_str().unwrap().to_string();
         let limits = SandboxLimits::default();
@@ -726,9 +701,9 @@ mod tests {
     fn context_list_and_prune_from_guest() {
         let (root, b, kv) = setup();
         let cm = crate::context::ContextManager::new(kv.clone());
-        cm.record(0, "c0", &json!({"status": "turn 0"}));
-        cm.record(1, "c1", &json!({"status": "turn 1"}));
-        cm.record(2, "c2", &json!({"status": "turn 2"}));
+        cm.record(0, "c0", &json!({"status": "turn 0"})).unwrap();
+        cm.record(1, "c1", &json!({"status": "turn 1"})).unwrap();
+        cm.record(2, "c2", &json!({"status": "turn 2"})).unwrap();
         b.set_context_manager(cm);
         let out = Sandbox::new(b, kv, SandboxLimits::default()).run(
             "const l = context.list(); text('n=' + l.length); const r = context.prune(['t0']); text('p=' + r.pruned);");

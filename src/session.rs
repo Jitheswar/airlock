@@ -5,7 +5,7 @@ use crate::context::ContextManager;
 use crate::error::{ToolError, TResult};
 use crate::handoff::Handoff;
 use crate::ir::{extract_exec_code, Msg, Role};
-use crate::kv::{est_tokens, mask_observations, DiskKv, SessionStore, CONTEXT_HIGH_WATER_CHARS};
+use crate::kv::{mask_observations, DiskKv, SessionStore, CONTEXT_HIGH_WATER_CHARS};
 use crate::profiles::{Ablation, ModelProfile};
 use crate::provider::{CompleteOpts, ProviderChain};
 use crate::routing::{Route, RoutingPolicy, TurnSignal};
@@ -15,81 +15,19 @@ use crate::steering::SteeringQueue;
 use crate::policy::PolicyConfig;
 use crate::tools::Broker;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(test)]
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 pub const INLINE_TOOL_LIMIT: usize = 20;
-pub const MAX_AGENT_DEPTH: usize = 2;
-pub const MAX_AGENT_CONCURRENCY: usize = 4;
 /// Edge-of-window fallback threshold for self-managing (frontier) profiles.
 pub const CONTEXT_HARD_LIMIT_CHARS: usize = 240_000;
 
-pub fn git_is_repo(root: &Path) -> bool {
-    Command::new("git").args(["rev-parse", "--is-inside-work-tree"]).current_dir(root)
-        .env("GIT_CONFIG_NOSYSTEM", "1").output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true").unwrap_or(false)
-}
-
-fn git_env(root: &Path, index: &Path, args: &[&str]) -> TResult<String> {
-    let out = Command::new("git").args(args).current_dir(root)
-        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_INDEX_FILE", index)
-        .output().map_err(|e| ToolError::new("git", e.to_string()))?;
-    if !out.status.success() {
-        return Err(ToolError::new("git", format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Snapshot the working tree via a scratch index + `git write-tree`.
-/// Returns the tree hash, or None when root is not a git repository.
-pub fn git_snapshot(root: &Path, store: &SessionStore, turn: u64) -> TResult<Option<String>> {
-    if !git_is_repo(root) { return Ok(None); }
-    let index = store.path_for_snapshot_index(turn);
-    let _ = std::fs::remove_file(&index);
-    git_env(root, &index, &["add", "-A"])?;
-    let tree = git_env(root, &index, &["write-tree"])?.trim().to_string();
-    store.append("snapshot", json!({"turn": turn, "tree": tree}))?;
-    Ok(Some(tree))
-}
-
-pub fn git_rewind(root: &Path, store: &SessionStore, turn: u64) -> TResult<String> {
-    let snaps = store.snapshots()?;
-    let tree = snaps.get(&turn).cloned()
-        .ok_or_else(|| ToolError::new("not_found", format!("no snapshot for turn {turn}")))?;
-    if !git_is_repo(root) { return Err(ToolError::new("git", "workspace is not a git repository")); }
-    let tmp_index = store.dir().join(format!("rewind-index.{turn}"));
-    let _ = std::fs::remove_file(&tmp_index);
-    git_env(root, &tmp_index, &["read-tree", &tree])?;
-    // Files present now but absent in the snapshot tree must be deleted.
-    // Enumerate via a scratch `add -A` index so untracked files (never added
-    // to the real index) are seen too.
-    let scan_index = store.dir().join(format!("scan-index.{turn}"));
-    let _ = std::fs::remove_file(&scan_index);
-    let _ = git_env(root, &scan_index, &["add", "-A"]);
-    let now_files: Vec<String> = git_env(root, &scan_index, &["ls-files"]).unwrap_or_default()
-        .lines().map(|s| s.to_string()).collect();
-    let _ = std::fs::remove_file(&scan_index);
-    let tree_files: std::collections::HashSet<String> = git_env(root, &tmp_index, &["ls-tree", "-r", "--name-only", &tree])?
-        .lines().map(|s| s.to_string()).collect();
-    // restore snapshot contents
-    let out = Command::new("git").args(["checkout-index", "-f", "-a"]).current_dir(root)
-        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_INDEX_FILE", &tmp_index)
-        .output().map_err(|e| ToolError::new("git", e.to_string()))?;
-    if !out.status.success() {
-        return Err(ToolError::new("git", format!("checkout-index: {}", String::from_utf8_lossy(&out.stderr))));
-    }
-    for f in &now_files {
-        if !tree_files.contains(f) {
-            let p = root.join(f);
-            if p.is_file() { let _ = std::fs::remove_file(&p); }
-        }
-    }
-    let _ = std::fs::remove_file(&tmp_index);
-    Ok(tree)
-}
+pub use crate::snapshots::{git_rewind, git_snapshot};
 
 /// Live notice emitted during a turn (used by the interactive UI to show
 /// what the model is doing, Claude-Code style).
@@ -104,9 +42,10 @@ pub fn render_ledger_value(out: &SandboxOutcome) -> Value {
         "status": out.status_line,
         "elapsed_ms": out.elapsed_ms,
         "texts": out.texts,
-        "media": out.media.iter().map(|m| json!({"kind": m.get("kind"), "mime": m.get("mime")})).collect::<Vec<_>>(),
+        "media": out.media,
         "plan": out.plan,
         "done": out.done,
+        "calls": out.calls,
         "aborted_orphans": out.aborted_orphans,
         "error": out.error,
         "ledger": out.ledger,
@@ -122,7 +61,7 @@ pub fn render_ledger_value(out: &SandboxOutcome) -> Value {
 pub fn apply_exec_meter(out: &mut SandboxOutcome, turn: usize, deadline_ms: u64, ctx_limit: usize) {
     let ctx_chars = out.status_line.as_deref().unwrap_or("").len()
         + out.texts.iter().map(|t| t.len()).sum::<usize>();
-    let meter = ResourceMeter { ctx_chars, ctx_limit, cache_hit_rate: 0.0, cost_usd: None };
+    let meter = ResourceMeter { ctx_chars, ctx_limit, cache_hit_rate: None, cost_usd: None };
     let status = meter.render(turn, out.elapsed_ms, deadline_ms);
     out.status_line = Some(status.clone());
     out.ledger.push(status);
@@ -131,6 +70,9 @@ pub fn apply_exec_meter(out: &mut SandboxOutcome, turn: usize, deadline_ms: u64,
 pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
     let mut out = Vec::new();
     for ev in events {
+        if matches!(ev.kind.as_str(), "user" | "assistant" | "steering" | "clarify") {
+            close_unfinished_tool_call(&mut out);
+        }
         match ev.kind.as_str() {
             "user" => {
                 if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) { out.push(Msg::user(t)); }
@@ -160,7 +102,21 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
             _ => {}
         }
     }
+    close_unfinished_tool_call(&mut out);
     out
+}
+
+fn close_unfinished_tool_call(history: &mut Vec<Msg>) {
+    if let Some(message) = history.last().filter(|m| m.role == Role::Assistant) {
+        let calls = message.content.iter().filter_map(|block| {
+            if let crate::ir::Block::ToolCall { id, .. } = block {
+                Some(Msg::tool_result(id, json!({
+                    "error": "The prior process ended before recording the tool result. Verify the workspace before retrying."
+                }), true))
+            } else { None }
+        }).collect::<Vec<_>>();
+        history.extend(calls);
+    }
 }
 
 /// One-line per-turn resource meter. It is appended only to the latest
@@ -170,12 +126,12 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
 pub struct ResourceMeter {
     pub ctx_chars: usize,
     pub ctx_limit: usize,
-    pub cache_hit_rate: f64,
+    pub cache_hit_rate: Option<f64>,
     pub cost_usd: Option<f64>,
 }
 
 impl Default for ResourceMeter {
-    fn default() -> Self { Self { ctx_chars: 0, ctx_limit: CONTEXT_HIGH_WATER_CHARS, cache_hit_rate: 0.0, cost_usd: None } }
+    fn default() -> Self { Self { ctx_chars: 0, ctx_limit: CONTEXT_HIGH_WATER_CHARS, cache_hit_rate: None, cost_usd: None } }
 }
 
 impl ResourceMeter {
@@ -185,57 +141,9 @@ impl ResourceMeter {
         let cost = match self.cost_usd { Some(c) => format!("${c:.4}"), None => "n/a".into() };
         let elapsed = elapsed_ms as f64 / 1000.0;
         let deadline = if deadline_ms > 0 { format!("{:.1}s", deadline_ms as f64 / 1000.0) } else { "no deadline".into() };
-        format!("[turn {turn} | ctx: {ctx_k}k/{limit_k}k | cache: {:.0}% | cost: {cost} | elapsed: {elapsed:.1}s/{deadline}]",
-            (self.cache_hit_rate * 100.0).round())
+        let cache = self.cache_hit_rate.map_or_else(|| "n/a".into(), |rate| format!("{:.0}%", rate * 100.0));
+        format!("[turn {turn} | ctx: {ctx_k}k/{limit_k}k | cache: {cache} | cost: {cost} | elapsed: {elapsed:.1}s/{deadline}]")
     }
-}
-
-/// Real resource signal clock for one prompt run. Every exec result carries
-/// the full meter above: actual elapsed time against the run's deadline,
-/// context usage, cache-hit estimate, and cost so far.
-/// Cumulative estimated USD from recorded events and the model's pricing.
-fn cumulative_cost(store: &SessionStore, profile: &ModelProfile) -> Option<f64> {
-    let (pin, pout) = (profile.input_per_mtok?, profile.output_per_mtok?);
-    let mut input = 0usize;
-    let mut output = 0usize;
-    for e in store.read_all().unwrap_or_default() {
-        match e.kind.as_str() {
-            "user" => input += e.data.get("text").and_then(|v| v.as_str()).map(est_tokens).unwrap_or(0),
-            "assistant" => {
-                output += e.data.get("msg").map(|m| m.to_string()).map(|s| est_tokens(&s)).unwrap_or(0);
-                input += est_tokens(crate::ir::SYSTEM_PROMPT);
-            }
-            "tool" => input += e.data.get("result").map(|r| r.to_string()).map(|s| est_tokens(&s)).unwrap_or(0),
-            _ => {}
-        }
-    }
-    Some((input as f64 * pin + output as f64 * pout) / 1_000_000.0)
-}
-
-/// Synthesize a concise handoff from recorded evidence when the model did
-/// not emit one explicitly.
-fn synthesize_handoff(store: &SessionStore) -> Handoff {
-    let mut changed = Vec::new();
-    let mut checked = Vec::new();
-    let mut attention = Vec::new();
-    for e in store.read_all().unwrap_or_default() {
-        if e.kind != "tool" { continue; }
-        let is_err = e.data.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
-        if is_err {
-            let err = e.data.get("result").and_then(|r| r.get("error")).and_then(|v| v.as_str()).unwrap_or("tool error");
-            let item = crate::tools::truncate(err, 160);
-            if !attention.contains(&item) { attention.push(item); }
-        }
-        let done = e.data.get("result").and_then(|r| r.get("done")).and_then(|v| v.as_array());
-        for d in done.into_iter().flatten().filter_map(|v| v.as_str()) {
-            let item = if d == "sh.run" || d == "git.status" || d == "git.diff" || d == "fs.read" {
-                format!("{d} (read-only/check)")
-            } else { d.to_string() };
-            let bucket = if d == "sh.run" || d == "git.status" || d == "git.diff" || d == "fs.read" { &mut checked } else { &mut changed };
-            if !bucket.contains(&item) { bucket.push(item); }
-        }
-    }
-    Handoff { what_changed: changed, what_checked: checked, needs_attention: attention }
 }
 
 pub struct TurnClock {
@@ -247,10 +155,10 @@ pub struct TurnClock {
 impl TurnClock {
     pub fn new(deadline_ms: u64) -> Self { Self { start: Instant::now(), deadline_ms, meter: ResourceMeter::default() } }
     pub fn elapsed_ms(&self) -> u64 { self.start.elapsed().as_millis() as u64 }
-    pub fn past_deadline(&self) -> bool {
-        self.deadline_ms > 0 && self.elapsed_ms() > self.deadline_ms
+    pub fn deadline(&self) -> Option<Instant> {
+        (self.deadline_ms != 0).then(|| self.start.checked_add(std::time::Duration::from_millis(self.deadline_ms))).flatten()
     }
-    pub fn status(&self, turn: usize, _exec_ms: u64) -> String {
+    pub fn status(&self, turn: usize) -> String {
         self.meter.render(turn, self.elapsed_ms(), self.deadline_ms)
     }
 }
@@ -304,6 +212,8 @@ impl Runner {
     }
 
     pub fn run_prompt_observed(&self, prompt: &str, observer: Option<TurnObserver>) -> TResult<String> {
+        let _run = self.store.lock_run()?;
+        let events = self.store.read_all()?;
         let profile = self.effective_profile();
         let sys_prompt: &'static str = profile.prompt_profile.prompt();
         let caps = self.chain.primary_caps();
@@ -313,9 +223,14 @@ impl Runner {
             RoutingPolicy::for_profile(profile.prompt_profile, profile.default_effort,
                 caps.may_switch_effort(), None, crate::ir::Speed::Standard)
         } else { self.routing.clone() };
-        let broker = self.broker.clone().with_boundary(self.boundary).with_policy(self.policy.clone());
-        broker.set_allow_subagents(profile.allow_subagents);
-        broker.attach_read_ledger(self.store.dir().join("read-hashes.json"));
+        let broker = self.broker.clone().with_boundary(self.boundary)
+            .with_policy(self.policy.clone()).with_subagents(profile.allow_subagents);
+        for event in &events {
+            for source in event.data["taint"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                broker.force_taint(source);
+            }
+        }
+        broker.attach_read_ledger(self.store.dir().join("read-hashes.json"))?;
         let kv = self.store.kv();
         let cm = ContextManager::new(kv.clone());
         broker.set_context_manager(cm.clone());
@@ -323,23 +238,29 @@ impl Runner {
         let mut history = events_to_history(&self.store.read_all()?);
         let signatures = self.signatures_for_prompt();
         let mut clock = TurnClock::new(self.deadline_ms);
-        let start_turn = self.store.snapshots()?.keys().max().map(|m| m + 1).unwrap_or(0);
+        let start_turn = events.iter().filter_map(|e| {
+            matches!(e.kind.as_str(), "snapshot" | "tool").then(|| e.data["turn"].as_u64()).flatten()
+        }).max().map_or_else(
+            || events.iter().filter(|e| e.kind == "tool").count() as u64,
+            |turn| turn.saturating_add(1),
+        );
         let mut final_text = String::new();
         let mut signal = TurnSignal::Normal;
-        let mut completed_handoff = false;
-        let mut previous_response_id: Option<String> = None;
+        let deadline = clock.deadline();
+        let broker = broker.with_deadline(deadline);
+        let mut estimated_cost = Some(0.0);
+        let mut completed = false;
         let threshold = if routing.self_manage_context { CONTEXT_HARD_LIMIT_CHARS } else { CONTEXT_HIGH_WATER_CHARS };
-        let cost = cumulative_cost(&self.store, &profile);
+
         for turn in start_turn..start_turn.saturating_add(self.max_turns as u64) {
-            if turn > start_turn && clock.past_deadline() {
-                let _ = self.store.append("deadline", json!({
-                    "turn": turn, "elapsed_ms": clock.elapsed_ms(), "deadline_ms": clock.deadline_ms}));
-                break;
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                self.store.append("deadline", json!({"turn":turn,"elapsed_ms":clock.elapsed_ms()}))?;
+                return Err(ToolError::new("deadline", "prompt deadline reached"));
             }
             // Drain live steering notes without cancelling in-flight work.
-            let notes: Vec<String> = self.steering.drain().into_iter().map(|n| n.text).collect();
+            let notes: Vec<String> = self.steering.drain()?.into_iter().map(|n| n.text).collect();
             if !notes.is_empty() {
-                for n in &notes { let _ = self.store.append("steering", json!({"text": n})); }
+                for n in &notes { self.store.append("steering", json!({"text": n}))?; }
                 history = events_to_history(&self.store.read_all()?);
             }
             let mut msgs = vec![Msg::system(sys_prompt)];
@@ -352,39 +273,52 @@ impl Runner {
             // profiles only fall back at the hard limit.
             if joined > threshold {
                 let mut vals: Vec<Value> = msgs.iter().map(|m| m.to_value()).collect();
-                let n = mask_observations(&mut vals, &kv, 2);
-                if n > 0 { let _ = self.store.append("masking", json!({"masked": n, "fallback": true})); }
+                let n = mask_observations(&mut vals, &kv, 2)?;
+                if n > 0 { self.store.append("masking", json!({"masked": n, "fallback": true}))?; }
                 msgs = vals.iter().filter_map(Msg::from_value).collect();
                 if msgs.first().map(|m| m.role) != Some(Role::System) {
                     msgs.insert(0, Msg::system(sys_prompt));
                 }
             }
             let turn_no = (turn - start_turn + 1) as usize;
-            clock.meter = ResourceMeter {
-                ctx_chars: joined, ctx_limit: threshold,
-                cache_hit_rate: if turn_no > 1 { (turn_no - 1) as f64 / turn_no as f64 } else { 0.0 },
-                cost_usd: cost,
-            };
             let route: Route = routing.decide(signal);
-            // Abstract intent -> capability-filtered wire controls.
             let complete_opts = CompleteOpts {
-                effort_override: self.ablation.effort.or(Some(route.effort)),
+                effort_override: self.ablation.effort,
                 thinking_override: self.ablation.thinking_mode,
-                speed: Some(route.speed), caps: Some(caps),
-                steering_queue: notes, previous_response_id: previous_response_id.clone(),
+                speed: Some(route.speed),
+                routed_effort: Some(route.effort),
+                deadline,
             };
-            let (assistant, hits) = self.chain.complete(&msgs, &signatures, complete_opts)?;
-            if assistant.response_id.is_some() { previous_response_id = assistant.response_id.clone(); }
-            for h in &hits {
-                let _ = self.store.append("failover", json!({"from": h.from, "to": h.to, "status": h.status, "provider": h.provider}));
-            }
+            let response = match self.chain.complete(&msgs, &signatures, complete_opts) {
+                Ok(response) => response,
+                Err(e) => {
+                    self.store.append(if e.code == "deadline" { "deadline" } else { "provider_error" }, json!(e))?;
+                    return Err(e);
+                }
+            };
+            estimated_cost = estimated_cost.zip(response.estimated_cost).map(|(total, next)| total + next);
+            clock.meter = ResourceMeter {
+                ctx_chars: msgs.iter().map(|m| m.to_value().to_string().len()).sum(),
+                ctx_limit: threshold,
+                cache_hit_rate: response.usage.as_ref().and_then(|u| u.cache_rate()),
+                cost_usd: estimated_cost,
+            };
+            for h in &response.failover { self.store.append("failover", json!(h))?; }
+            let assistant = response.message;
             final_text = assistant.text_only();
-            let _ = self.store.append("assistant", json!({"msg": assistant.to_value()}));
-            history.push(assistant.clone());
-            let Some((call_id, code)) = extract_exec_code(&assistant) else { break };
-            let _ = git_snapshot(&self.root, &self.store, turn);
+            let exec = extract_exec_code(&assistant)?;
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                self.store.append("deadline", json!({"turn":turn,"elapsed_ms":clock.elapsed_ms()}))?;
+                return Err(ToolError::new("deadline", "prompt deadline reached"));
+            }
+            if exec.is_some() { git_snapshot(&self.root, &self.store, turn)?; }
+            self.store.append("assistant", json!({
+                "msg": assistant.to_value(), "usage": response.usage, "estimated_cost": response.estimated_cost,
+            }))?;
+            history.push(assistant);
+            let Some((call_id, code)) = exec else { completed = true; break; };
             let mut outcome = Sandbox::new(broker.clone(), kv.clone(), self.limits.clone()).run(&code);
-            let status = clock.status(turn_no, outcome.elapsed_ms);
+            let status = clock.status(turn_no);
             outcome.status_line = Some(status.clone());
             outcome.ledger.push(status);
             if let Some(obs) = &observer {
@@ -392,9 +326,13 @@ impl Runner {
             }
             let result = render_ledger_value(&outcome);
             let is_err = outcome.error.is_some();
-            let _ = cm.record(turn, &call_id, &result);
-            let _ = self.store.append("tool", json!({
-                "tool_call_id": call_id, "code": code, "result": result, "is_error": is_err}));
+            self.store.append("tool", json!({
+                "turn": turn, "tool_call_id": call_id, "code": code, "result": result, "is_error": is_err, "taint": broker.taint_sources()}))?;
+            cm.record(turn, &call_id, &result)?;
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                self.store.append("deadline", json!({"turn":turn,"elapsed_ms":clock.elapsed_ms()}))?;
+                return Err(ToolError::new("deadline", "prompt deadline reached"));
+            }
             if !final_text.is_empty() { final_text.push('\n'); }
             for t in &outcome.texts { final_text.push_str(t); final_text.push('\n'); }
             history.push(Msg::tool_result(&call_id, result, is_err));
@@ -405,24 +343,24 @@ impl Runner {
                 match serde_json::from_value::<Handoff>(hv) {
                     Ok(h) if h.validate().is_ok() => {
                         let rendered = h.render();
-                        let _ = self.store.append("handoff", serde_json::to_value(&h).unwrap_or(Value::Null));
+                        self.store.append("handoff", json!(h))?;
                         final_text.push('\n');
                         final_text.push_str(&rendered);
-                        completed_handoff = true;
+                        completed = true;
                         break;
                     }
                     Ok(h) => {
-                        let _ = self.store.append("handoff_invalid", json!({"error": "handoff exceeds limits or has empty items", "received": h}));
+                        self.store.append("handoff_invalid", json!({"error": "handoff exceeds limits or has empty items", "received": h}))?;
                     }
-                    Err(e) => { let _ = self.store.append("handoff_invalid", json!({"error": e.to_string()})); }
+                    Err(e) => { self.store.append("handoff_invalid", json!({"error": e.to_string()}))?; }
                 }
             }
             // Non-blocking clarification: background jobs keep running.
             if let Some(c) = broker.take_clarification() {
-                let _ = self.store.append("clarify", serde_json::to_value(&c).unwrap_or(Value::Null));
+                self.store.append("clarify", json!(c))?;
                 final_text.push_str(&format!("\n[awaiting clarification] {} — allowed background tasks: {}",
                     c.question, if c.background.is_empty() { "none".into() } else { c.background.join(", ") }));
-                break;
+                return Ok(final_text);
             }
             let mutating = outcome.done.iter().filter(|d| !d.starts_with("[JOB_WAIT]")).count();
             let text_bytes: usize = outcome.texts.iter().map(|t| t.len()).sum();
@@ -430,62 +368,37 @@ impl Runner {
                 else if mutating == 0 && text_bytes < 2000 { TurnSignal::MechanicalRead }
                 else { TurnSignal::Normal };
         }
-        if !completed_handoff {
-            let h = synthesize_handoff(&self.store);
-            if !final_text.is_empty() { final_text.push('\n'); }
-            final_text.push_str(&h.render());
+        if !completed {
+            self.store.append("turn_limit", json!({"max_turns":self.max_turns}))?;
+            return Err(ToolError::retry("turn_limit", format!("reached {} model turns; resume the session to continue", self.max_turns)));
         }
+        self.store.append("completed", json!({}))?;
         Ok(final_text)
     }
 }
 
-// ---------------- subagents ----------------
-pub struct AgentCtx { running: AtomicUsize }
-
-pub fn install_agent_runner(broker: &Broker, chain: ProviderChain, limits: SandboxLimits, root: PathBuf, kv: DiskKv) {
-    let ctx = Arc::new(AgentCtx { running: AtomicUsize::new(0) });
-    let runner = make_agent_runner(chain, limits, broker.clone(), root, kv, 0, ctx);
-    broker.set_agent_runner(runner);
-}
-
-fn make_agent_runner(chain: ProviderChain, limits: SandboxLimits, broker: Broker, _root: PathBuf, kv: DiskKv, depth: usize, ctx: Arc<AgentCtx>) -> crate::tools::AgentRunner {
-    let fast = chain.fast_chain();
-    Arc::new(move |prompt: &str, schema: &Value| {
-        if depth >= MAX_AGENT_DEPTH {
-            return Err(ToolError::new("agent_depth", format!("subagent depth limit ({MAX_AGENT_DEPTH}) reached")));
-        }
-        let cur = ctx.running.fetch_add(1, Ordering::SeqCst);
-        if cur >= MAX_AGENT_CONCURRENCY {
-            ctx.running.fetch_sub(1, Ordering::SeqCst);
-            return Err(ToolError::retry("agent_concurrency", format!("subagent concurrency limit ({MAX_AGENT_CONCURRENCY}) reached")));
-        }
-        let sub = SubCtx { chain: &fast, broker: &broker, limits: &limits, kv: &kv };
-        let result = run_subagent_once(&sub, prompt, schema);
-        ctx.running.fetch_sub(1, Ordering::SeqCst);
-        result
-    })
-}
-
-struct SubCtx<'a> { chain: &'a ProviderChain, broker: &'a Broker, limits: &'a SandboxLimits, kv: &'a DiskKv }
-
-fn run_subagent_once(ctx: &SubCtx, prompt: &str, schema: &Value) -> TResult<Value> {
-    let (chain, broker, limits, kv) = (ctx.chain, ctx.broker, ctx.limits, ctx.kv);
-    // The subagent runs on the fast tier: its prompt profile follows the
-    // fast model's resolved profile, and effort/thinking resolve per
-    // endpoint inside the chain (CompleteOpts::default = profile values).
-    let base = chain.primary_profile().prompt_profile.prompt();
-    let sys = format!("{base}\nYou are a subagent. Answer with ONLY a JSON value matching this schema: {}.", crate::ir::deterministic_json(schema));
-    let msgs = vec![Msg::system(&sys), Msg::user(prompt)];
-    let (assistant, _hits) = chain.complete(&msgs, &[], CompleteOpts::default())?;
-    if let Some((_id, code)) = extract_exec_code(&assistant) {
-        // one exec round, then a final completion
-        let outcome = Sandbox::new(broker.clone(), kv.clone(), limits.clone()).run(&code);
-        let ledger = render_ledger_value(&outcome);
-        let msgs2 = vec![Msg::system(&sys), Msg::user(prompt), assistant.clone(), Msg::tool_result("subexec", ledger, outcome.error.is_some())];
-        let (a2, _) = chain.complete(&msgs2, &[], CompleteOpts::default())?;
-        return parse_json_value(&a2.text_only(), schema);
-    }
-    parse_json_value(&assistant.text_only(), schema)
+pub fn install_agent_runner(broker: &Broker, chain: ProviderChain, limits: SandboxLimits, kv: DiskKv) {
+    broker.set_agent_runner(Arc::new(move |parent, prompt, schema| {
+        let broker = parent.clone().with_subagents(false).without_background();
+        let base = chain.primary_profile().prompt_profile.prompt();
+        let system = format!("{base}\nYou are a subagent. Return JSON matching this schema: {}.", crate::ir::deterministic_json(schema));
+        let mut messages = vec![Msg::system(&system), Msg::user(prompt)];
+        let options = CompleteOpts { deadline: broker.deadline(), ..Default::default() };
+        let assistant = chain.complete(&messages, &[], options.clone())?.message;
+        let reply = if let Some((id, code)) = extract_exec_code(&assistant)? {
+            let outcome = Sandbox::new(broker, kv.clone(), limits.clone()).run(&code);
+            messages.push(assistant);
+            messages.push(Msg::tool_result(&id, render_ledger_value(&outcome), outcome.error.is_some()));
+            let reply = chain.complete(&messages, &[], options)?.message;
+            if extract_exec_code(&reply)?.is_some() {
+                return Err(ToolError::new("agent_turn_limit", "subagent can execute at most one tool call"));
+            }
+            reply
+        } else {
+            assistant
+        };
+        parse_json_value(&reply.text_only(), schema)
+    }));
 }
 
 fn parse_json_value(text: &str, schema: &Value) -> TResult<Value> {
@@ -567,15 +480,15 @@ mod tests {
     #[test]
     fn turn_clock_formats_real_signals() {
         let c = TurnClock::new(90_000);
-        let st = c.status(3, 450);
+        let st = c.status(3);
         assert!(st.starts_with("[turn 3 | ctx: "), "{st}");
-        assert!(st.contains(" | cache: 0% | cost: n/a | elapsed: "), "{st}");
+        assert!(st.contains(" | cache: n/a | cost: n/a | elapsed: "), "{st}");
         assert!(st.contains("/90.0s]"), "{st}");
         let c0 = TurnClock::new(0);
-        assert!(c0.status(1, 0).contains("no deadline"), "{}", c0.status(1, 0));
+        assert!(c0.status(1).contains("no deadline"), "{}", c0.status(1));
         let past = TurnClock { start: Instant::now() - std::time::Duration::from_secs(5), deadline_ms: 1000, meter: ResourceMeter::default() };
-        assert!(past.past_deadline());
-        assert!(!TurnClock::new(0).past_deadline());
+        assert!(past.deadline().is_some_and(|d| Instant::now() > d));
+        assert!(TurnClock::new(0).deadline().is_none());
     }
 
     struct CaptureMock { requests: Mutex<Vec<Value>>, idx: Mutex<usize> }
@@ -644,7 +557,7 @@ mod tests {
         }], mock);
         let runner = Runner { root: root.clone(), store: store.clone(), broker, chain,
             limits: SandboxLimits::default(), max_turns: 25, deadline_ms: 1, ablation: Ablation::default(), routing: Default::default(), steering: Default::default(), boundary: Default::default(), policy: Default::default() };
-        runner.run_prompt("loop forever").unwrap();
+        assert_eq!(runner.run_prompt("loop forever").unwrap_err().code, "deadline");
         let evs = store.read_all().unwrap();
         let tools = evs.iter().filter(|e| e.kind == "tool").count();
         assert!(tools < 25, "deadline must stop the loop, ran {tools} execs");
@@ -686,8 +599,10 @@ mod tests {
         std::fs::write(root.join("hello.txt"), "world").unwrap();
         let store = SessionStore::open(&root, "meter").unwrap();
         let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let mut call = exec_response("const r=await tools.fs.read({path:'hello.txt'}); text(r.content);");
+        call["usage"] = json!({"prompt_tokens":1000,"completion_tokens":200,"prompt_tokens_details":{"cached_tokens":500}});
         let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
-            exec_response("const r=await tools.fs.read({path:'hello.txt'}); text(r.content);"),
+            call,
             text_response("done")]), requests: Mutex::new(vec![]) });
         let profiles = crate::profiles::parse_config("[models.m]\ninput_per_mtok=1.0\noutput_per_mtok=2.0\n").unwrap();
         let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), profiles);
@@ -697,7 +612,7 @@ mod tests {
         let tool = evs.iter().find(|e| e.kind == "tool").unwrap();
         let sig = tool.data["result"]["zz_signal"].as_str().unwrap();
         assert!(sig.starts_with("[turn 1 | ctx: "), "{sig}");
-        assert!(sig.contains(" | cache: 0% | cost: $"), "{sig}");
+        assert!(sig.contains(" | cache: 50% | cost: $0.0014"), "{sig}");
         assert!(sig.contains("elapsed: "), "{sig}");
         assert_eq!(tool.data["result"]["status"].as_str(), Some(sig));
         let reqs = mock.requests.lock().unwrap();

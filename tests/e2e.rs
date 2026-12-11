@@ -132,6 +132,8 @@ fn mock_release_server(tar_bytes: Vec<u8>, tag: &str) -> std::net::SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let tag = tag.to_string();
+    use sha2::{Digest as _, Sha256};
+    let digest = format!("sha256:{:x}", Sha256::digest(&tar_bytes));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
@@ -146,7 +148,15 @@ fn mock_release_server(tar_bytes: Vec<u8>, tag: &str) -> std::net::SocketAddr {
             let (ctype, body): (&str, Vec<u8>) = if first.contains(".tar.gz") {
                 ("application/gzip", tar_bytes.clone())
             } else {
-                ("application/json", format!("{{\"tag_name\":\"{tag}\",\"assets\":[{{\"name\":\"airlock-linux-x86_64.tar.gz\",\"browser_download_url\":\"http://{addr}/airlock-linux-x86_64.tar.gz\"}}]}}").into_bytes())
+                ("application/json", json!({
+                    "tag_name": tag,
+                    "assets": [{
+                        "name": "airlock-linux-x86_64.tar.gz",
+                        "url": format!("http://{addr}/asset-api"),
+                        "browser_download_url": format!("http://{addr}/airlock-linux-x86_64.tar.gz"),
+                        "digest": digest,
+                    }],
+                }).to_string().into_bytes())
             };
             let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
             let _ = s.write_all(head.as_bytes());
@@ -173,7 +183,7 @@ fn update_downloads_and_replaces_binary() {
     let stage = root.join("stage");
     std::fs::create_dir_all(&stage).unwrap();
     let fake = stage.join("airlock");
-    std::fs::write(&fake, "#!/bin/sh\necho airlock 1.2.2-fake\n").unwrap();
+    std::fs::write(&fake, "#!/bin/sh\necho airlock 1.2.2\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -193,7 +203,7 @@ fn update_downloads_and_replaces_binary() {
     assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
     assert!(stdout.contains("updated"), "stdout={stdout} stderr={stderr}");
     let rerun = Command::new(&exe).arg("--version").output().unwrap();
-    assert!(String::from_utf8_lossy(&rerun.stdout).contains("1.2.2-fake"), "{rerun:?}");
+    assert!(String::from_utf8_lossy(&rerun.stdout).contains("1.2.2"), "{rerun:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -227,7 +237,7 @@ fn update_managed_install_flips_current_version() {
     let stage = root.join("stage");
     std::fs::create_dir_all(&stage).unwrap();
     let fake = stage.join("airlock");
-    std::fs::write(&fake, "#!/bin/sh\necho airlock 1.2.2-fake\n").unwrap();
+    std::fs::write(&fake, "#!/bin/sh\necho airlock 1.2.2\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -246,7 +256,7 @@ fn update_managed_install_flips_current_version() {
     assert_eq!(std::fs::read_to_string(install.join("current-version")).unwrap().trim(), "v1.2.2");
     assert!(rel.join("airlock").exists(), "old release kept for rollback");
     let rerun = Command::new(&bin).arg("--version").output().unwrap();
-    assert!(String::from_utf8_lossy(&rerun.stdout).contains("1.2.2-fake"), "{rerun:?}");
+    assert!(String::from_utf8_lossy(&rerun.stdout).contains("1.2.2"), "{rerun:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -318,36 +328,6 @@ fn external_boundary_skips_internal_hitl() {
 }
 
 #[test]
-fn bench_compare_profiles_reports_metrics() {
-    let root = tmp_root("compare");
-    let events = root.join("workload.jsonl");
-    let body = [
-        json!({"seq":0,"ts_ms":1000,"kind":"user","data":{"text":"fix bug"}}),
-        json!({"seq":1,"ts_ms":1100,"kind":"assistant","data":{"msg":{"role":"assistant","content":[{"kind":"text","text":"ok"}]}}}),
-        json!({"seq":2,"ts_ms":1200,"kind":"tool","data":{"tool_call_id":"c1","code":"text(1)","result":{"texts":["x"]},"is_error":false}}),
-        json!({"seq":3,"ts_ms":2000,"kind":"assistant","data":{"msg":{"role":"assistant","content":[{"kind":"text","text":"done"}]}}}),
-    ].iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
-    std::fs::write(&events, body).unwrap();
-    let config = root.join("pricing.toml");
-    std::fs::write(&config, "[models.claude-sonnet-4-7]\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\n").unwrap();
-    let bin = env!("CARGO_BIN_EXE_airlock");
-    let out = Command::new(bin).args(["--root", &root.to_string_lossy(), "bench",
-        "--events", &events.to_string_lossy(), "--compare-profiles", "--json",
-        "--model", "claude-sonnet-4-7"])
-        .env("AIRLOCK_CONFIG", &config).output().unwrap();
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("JSON expected ({e}): {stdout}"));
-    let rows = v.as_array().expect("comparison rows");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["frontier"], true);
-    assert!(rows[0]["minimal_self_prune"]["score"].as_f64().unwrap() > 0.0);
-    assert!(rows[0]["minimal_self_prune"]["cost_per_completed_task"].is_number());
-    assert!(rows[0]["minimal_self_prune"]["cache_hit_rate"].is_number());
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
 fn repo_config_skipped_until_explicit_trust() {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = ENV_LOCK.lock().unwrap();
@@ -385,6 +365,7 @@ fn repl_model_command_logs_in_inline() {
     let mut child = Command::new(bin)
         .args(["--root", &root.to_string_lossy()])
         .env("HOME", &home)
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("absent-bus").display()))
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env_remove("ANTHROPIC_API_KEY").env_remove("OPENAI_API_KEY")
         .env_remove("XAI_API_KEY").env_remove("GLM_API_KEY")
@@ -406,4 +387,527 @@ fn repl_model_command_logs_in_inline() {
     assert!(combined.contains("stored anthropic credential"), "{combined}");
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+fn airlock_cli(root: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_airlock"));
+    cmd.arg("--root").arg(root).env("XDG_CONFIG_HOME", root.join("test-config"));
+    cmd
+}
+
+#[test]
+fn cli_rejects_invalid_flags_and_unknown_resume() {
+    let root = tempfile::tempdir().unwrap();
+    for flag in ["--boundary", "--tier", "--speed", "--hitl"] {
+        let result = airlock_cli(root.path()).args([flag, "typo", "exec", "text(123)"]).output().unwrap();
+        assert!(!result.status.success(), "{flag} was accepted");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid value"));
+    }
+    let result = airlock_cli(root.path()).args(["resume", "missing", "test"]).output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no session \"missing\""));
+    assert!(!root.path().join(".airlock").exists());
+}
+
+#[test]
+fn repl_sessions_status_and_multiline_work_over_piped_input() {
+    let root = tempfile::tempdir().unwrap();
+    let mut child = airlock_cli(root.path()).stdin(Stdio::piped())
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "/help\n/status\n/resume missing\n/exec text(6 + \\").unwrap();
+    writeln!(stdin, "7)\n/new\n/sessions\n/quit").unwrap();
+    drop(stdin);
+    let result = child.wait_with_output().unwrap();
+    let output = String::from_utf8_lossy(&result.stdout);
+    let errors = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{errors}");
+    assert!(output.contains("/resume <session-id>") && output.lines().any(|l| l == "13"), "{output}\n{errors}");
+    assert!(output.contains("no session \"missing\""), "{output}");
+    assert!(errors.contains("not a git repository"), "{errors}");
+    assert!(!output.contains("Working tree clean."));
+    assert_eq!(std::fs::read_dir(root.path().join(".airlock/sessions")).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_drains_large_output_and_cleans_up_timed_out_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let output = airlock_cli(root.path()).args(["--boundary", "external", "exec", r#"
+        const output = await tools.sh.run({cmd:"head -c 170000 /dev/zero; head -c 190000 /dev/zero >&2", timeoutMs:3000});
+        text(JSON.stringify([output.exit_code, output.stdout.length, output.stderr.length, output.stdout.includes("truncated"), output.stderr.includes("truncated")]));
+        const timeout = await tools.sh.run({cmd:"(sleep 0.4; touch should-not-exist) & wait", timeoutMs:80});
+        text(JSON.stringify([timeout.exit_code, timeout.stderr]));
+    "#]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let ledger: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let big: Value = serde_json::from_str(ledger["texts"][0].as_str().unwrap()).unwrap();
+    assert_eq!(big[0], 0);
+    assert!(big[1].as_u64().unwrap() >= 65_536 && big[2].as_u64().unwrap() >= 65_536);
+    assert_eq!(&big.as_array().unwrap()[3..], &[true, true]);
+    let timeout: Value = serde_json::from_str(ledger["texts"][1].as_str().unwrap()).unwrap();
+    assert_eq!(timeout[0], -1);
+    assert!(timeout[1].as_str().unwrap().contains("80 ms"));
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    assert!(!root.path().join("should-not-exist").exists());
+}
+
+#[test]
+fn network_enabled_shell_cannot_skip_host_approval() {
+    let root = tempfile::tempdir().unwrap();
+    let output = airlock_cli(root.path()).args(["--hitl", "deny", "exec", r#"
+        try {
+            await tools.sh.run({cmd:"touch unexpected", network:true});
+        } catch (e) { text(e.code); }
+    "#]).output().unwrap();
+    let ledger: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(ledger["texts"], json!(["hitl_denied"]));
+    assert!(!root.path().join("unexpected").exists());
+}
+
+#[test]
+fn rewind_preserves_session_and_real_index() {
+    let root = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git").current_dir(root.path()).args(args).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        result.stdout
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.path().join("staged.txt"), "index
+").unwrap();
+    git(&["add", "--", "staged.txt"]);
+    let real_index = git(&["ls-files", "--stage"]);
+    std::fs::write(root.path().join("staged.txt"), "working
+").unwrap();
+    let name = if cfg!(windows) { "space name.txt" } else { "line
+break.txt" };
+    std::fs::write(root.path().join(name), "original
+").unwrap();
+    let store = airlock::kv::SessionStore::create(root.path()).unwrap();
+    airlock::session::git_snapshot(root.path(), &store, 0).unwrap().unwrap();
+    store.append("user", json!({"text":"a later message"})).unwrap();
+    std::fs::write(root.path().join(name), "changed
+").unwrap();
+    std::fs::write(root.path().join("extra.txt"), "new
+").unwrap();
+    let result = airlock_cli(root.path()).args(["rewind", "0", "--session", &store.id]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(std::fs::read_to_string(root.path().join(name)).unwrap(), "original
+");
+    assert_eq!(std::fs::read_to_string(root.path().join("staged.txt")).unwrap(), "working
+");
+    assert!(!root.path().join("extra.txt").exists());
+    assert_eq!(store.read_all().unwrap()[1].data["text"], "a later message");
+    assert_eq!(git(&["ls-files", "--stage"]), real_index);
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_uses_only_configured_mcp_and_propagates_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let launcher = bin.join("claude");
+    std::fs::write(&launcher, r#"#!/bin/sh
+config=
+while [ "$#" -ne 0 ]; do
+    if [ "$1" = "--mcp-config" ]; then config=$2; shift; fi
+    if [ "$1" = "--tools" ] && [ -z "$2" ]; then restricted=yes; shift; fi
+    shift
+done
+test "$restricted" = yes || exit 11
+grep -q '"--session","bridge-test"' "$config" || exit 12
+grep -q '"--hitl","deny"' "$config" || exit 13
+grep -q 'fixture prompt' || exit 14
+echo "subscription unavailable" >&2
+exit 42
+"#).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let result = airlock_cli(root.path()).args(["bridge", "claude", "fixture prompt", "--session", "bridge-test"])
+        .env("PATH", path).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{result:?}");
+    assert!(stderr.contains("code 42: subscription unavailable"), "{stderr}");
+    assert!(!stderr.contains("fixture prompt"));
+    assert!(result.stdout.is_empty());
+    let store = airlock::kv::SessionStore::resume(root.path(), "bridge-test").unwrap();
+    let events = store.read_all().unwrap();
+    assert_eq!(events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["user", "bridge_error"]);
+}
+
+#[test]
+fn session_concurrent_writers_keep_unique_contiguous_events() {
+    let root = tempfile::tempdir().unwrap();
+    let session = airlock::kv::SessionStore::create(root.path()).unwrap();
+    let payload = "a".repeat(6000);
+    std::thread::scope(|scope| {
+        for writer in 0..6 {
+            let session = &session;
+            let payload = &payload;
+            scope.spawn(move || {
+                for slot in 0..15 {
+                    session.append("fixture", json!({"writer": writer, "slot": slot, "payload": payload})).unwrap();
+                }
+            });
+        }
+    });
+    let all = session.read_all().unwrap();
+    assert_eq!(all.len(), 90);
+    assert!(all.iter().enumerate().all(|(i, event)| event.seq == i as u64 && event.data["payload"] == payload));
+    assert_eq!(all.iter().map(|e| (e.data["writer"].as_u64().unwrap(), e.data["slot"].as_u64().unwrap())).collect::<std::collections::HashSet<_>>().len(), all.len());
+}
+
+#[test]
+fn file_tools_bound_unicode_and_hide_protected_files() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("unicode.txt"), "aèz").unwrap();
+    std::fs::write(root.path().join(".env"), "fixture-value").unwrap();
+    std::fs::write(root.path().join("ordinary.txt"), "fixture-value").unwrap();
+    let output = airlock_cli(root.path()).args(["exec", r#"
+        const read = await tools.fs.read({path:"unicode.txt",max_bytes:2});
+        const matches = await tools.fs.grep({pattern:"fixture-value"});
+        const files = await tools.fs.glob({pattern:"**"});
+        text(JSON.stringify({read,matches:matches.matches,files:files.matches}));
+    "#]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let data: Value = serde_json::from_str(result["texts"][0].as_str().unwrap()).unwrap();
+    assert_eq!(data["read"]["content"], "a");
+    assert_eq!(data["read"]["truncated"], true);
+    assert_eq!(data["matches"], json!([{"path":"ordinary.txt","line":1,"text":"fixture-value"}]));
+    assert_eq!(data["files"], json!(["ordinary.txt","unicode.txt"]));
+}
+
+#[test]
+fn spilled_text_is_restorable_after_two_exec_turns() {
+    let root = tempfile::tempdir().unwrap();
+    let exec = |source: &str| {
+        let output = airlock_cli(root.path()).args(["exec", "--session", "spill-test", source]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        result["texts"][0].as_str().unwrap().to_owned()
+    };
+    let a = exec("text('A'.repeat(10000))");
+    let b = exec("text('B'.repeat(11000))");
+    let key = |output: &str| output.split("load(\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    let (a, b) = (key(&a), key(&b));
+    assert_ne!(a, b);
+    assert_eq!(exec(&format!("text(load({a:?}).length + ':' + load({b:?}).length + ':' + load({a:?})[0])")), "10000:11000:A");
+}
+
+struct HttpRequest {
+    path: String,
+    headers: std::collections::BTreeMap<String, String>,
+    body: Value,
+}
+
+fn http_fixture(
+    count: usize,
+    mut reply: impl FnMut(usize, HttpRequest) -> (u16, &'static str, String) + Send + 'static,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::Read as _;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let addr = server.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        for step in 0..count {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut stream = loop {
+                match server.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(3));
+                    }
+                    Err(e) => panic!("fixture request {step} did not arrive: {e}"),
+                }
+            };
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let path = first.split_whitespace().nth(1).unwrap().to_owned();
+            let mut headers = std::collections::BTreeMap::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0);
+                if line.trim().is_empty() { break; }
+                let (key, value) = line.split_once(':').unwrap();
+                headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
+            }
+            let mut bytes = vec![0u8; headers["content-length"].parse().unwrap()];
+            reader.read_exact(&mut bytes).unwrap();
+            let body = serde_json::from_slice(&bytes).unwrap();
+            let (status, kind, reply) = reply(step, HttpRequest { path, headers, body });
+            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap_or_else(|e| {
+                assert!(matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "{e}");
+            });
+        }
+    });
+    (addr, worker)
+}
+
+#[test]
+fn responses_wire_exec_and_cross_process_steering() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("readme.txt"), "office-hours").unwrap();
+    let ws = root.path().to_owned();
+    let (addr, server) = http_fixture(2, move |step, request| {
+        assert_eq!(request.path, "/v1/responses");
+        assert_eq!(request.body["tool_choice"], Value::Null);
+        assert_eq!(request.body["tools"][0]["name"], "exec");
+        assert!(request.body.get("previous_response_id").is_none());
+        assert!(request.body.get("messages").is_none());
+        if step == 0 {
+            let queued = airlock_cli(&ws).args(["steer","--session","conversation","Use the short title"]).output().unwrap();
+            assert!(queued.status.success(), "{queued:?}");
+            let arguments = json!({"code":"const r = await tools.fs.read({path:'readme.txt'}); text(r.content); image('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+XHsUAAAAASUVORK5CYII=','image/png');"}).to_string();
+            (200, "application/json", json!({
+                "status":"completed",
+                "output":[{"type":"function_call","call_id":"call1","name":"exec","arguments":arguments}],
+                "usage":{"input_tokens":1000,"output_tokens":50,"input_tokens_details":{"cached_tokens":250}},
+            }).to_string())
+        } else {
+            let inputs = request.body["input"].as_array().unwrap();
+            let output = inputs.iter().find(|part| part["type"] == "function_call_output").unwrap();
+            assert_eq!(output["call_id"], "call1");
+            let parts = output["output"].as_array().unwrap();
+            assert_eq!(parts[0]["type"], "input_image");
+            assert!(parts[0]["image_url"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"));
+            let text = parts[1]["text"].as_str().unwrap();
+            assert!(text.contains("office-hours") && text.contains("cache: 25%"), "{text}");
+            assert!(!text.contains("iVBOR"));
+            assert!(inputs.iter().any(|part| part["content"] == "[steering] Use the short title"));
+            (200, "application/json", json!({
+                "status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Office hours"}]}]
+            }).to_string())
+        }
+    });
+    let spec = format!("openai:gpt-6-fixture:http://{addr}/v1");
+    let result = airlock_cli(root.path()).args(["run", "Read the schedule", "--session","conversation","--provider",&spec])
+        .env("OPENAI_API_KEY","fixture-token").output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Office hours");
+    server.join().unwrap();
+}
+
+#[test]
+fn prompt_deadline_times_out_an_inflight_http_request() {
+    let root = tempfile::tempdir().unwrap();
+    let (addr, server) = http_fixture(1, |_, _| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        (200, "application/json", json!({"choices":[{"message":{"content":"too late"}}]}).to_string())
+    });
+    let spec = format!("openai:gpt-test:http://{addr}/v1");
+    let start = std::time::Instant::now();
+    let result = airlock_cli(root.path()).args(["--deadline-secs","1","run","say hello","--session","deadline","--provider",&spec])
+        .env("OPENAI_API_KEY","fixture-token").output().unwrap();
+    assert!(!result.status.success(), "{result:?}");
+    assert!(start.elapsed() < std::time::Duration::from_millis(1850));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("[deadline]"), "{result:?}");
+    let store = airlock::kv::SessionStore::resume(root.path(), "deadline").unwrap();
+    assert!(store.read_all().unwrap().iter().any(|e| e.kind == "deadline"));
+    server.join().unwrap();
+}
+
+#[test]
+fn mcp_http_paginates_and_dispatches_original_tool_name() {
+    use airlock::tools::McpClientDyn as _;
+    let (addr, server) = http_fixture(5, |step, request| {
+        if step > 0 { assert_eq!(request.headers["mcp-protocol-version"], "2025-11-25"); }
+        let id = &request.body["id"];
+        assert_eq!(request.path, "/mcp");
+        let result = match step {
+            0 => {
+                assert_eq!(request.body["method"], "initialize");
+                json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}})
+            }
+            1 => {
+                assert_eq!(request.body["method"], "notifications/initialized");
+                return (202, "application/json", String::new());
+            }
+            2 => {
+                assert_eq!(request.body["method"], "tools/list");
+                json!({"tools":[{"name":"get-item","inputSchema":{"type":"object"}}],"nextCursor":"next"})
+            }
+            3 => {
+                assert_eq!(request.body["params"]["cursor"], "next");
+                json!({"tools":[{"name":"next-tool","inputSchema":{"type":"object"}}]})
+            }
+            _ => {
+                assert_eq!(request.body["method"], "tools/call");
+                assert_eq!(request.body["params"]["name"], "get-item");
+                let selected = json!({"jsonrpc":"2.0","id":id,"result":{"structuredContent":{"item":"returned"}}});
+                return (200, "text/event-stream", format!("data: {{\"jsonrpc\":\"2.0\",\"id\":123,\"result\":{{}}}}\n\ndata: {selected}\n\n"));
+            }
+        };
+        (200, "application/json", json!({"jsonrpc":"2.0","id":id,"result":result}).to_string())
+    });
+    let client = airlock::mcp::HttpClient::new("fixture", &format!("http://{addr}/mcp"), None);
+    let definitions = client.list_tools().unwrap();
+    assert_eq!(definitions.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["get_item", "next_tool"]);
+    assert_eq!(client.call_tool("get_item", &json!({})).unwrap(), json!({"item":"returned"}));
+    server.join().unwrap();
+}
+
+#[test]
+fn profile_comparison_replays_both_profiles_in_separate_workspaces() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("task.txt"), "original").unwrap();
+    let store = airlock::kv::SessionStore::open(root.path(), "benchmark").unwrap();
+    store.append("user", json!({"text":"Update the file"})).unwrap();
+    let mut first_prefix = None;
+    let (addr, server) = http_fixture(4, move |step, request| {
+        let system = request.body["messages"][0]["content"].as_str().unwrap().to_owned();
+        if step == 0 { first_prefix = Some(system.clone()); }
+        if step == 2 { assert_ne!(first_prefix.as_ref().unwrap(), &system); }
+        let response = if step % 2 == 0 {
+            let args = json!({"code":"await tools.fs.edit({path:'task.txt',search:'original',replace:'changed'});"}).to_string();
+            json!({"choices":[{"message":{"tool_calls":[{"id":"call1","function":{"name":"exec","arguments":args}}]}}]})
+        } else {
+            assert!(request.body.to_string().contains("[DONE] fs.edit"));
+            json!({"choices":[{"message":{"content":"updated"}}]})
+        };
+        (200,"application/json",response.to_string())
+    });
+    let model = format!("openai:gpt-test:http://{addr}/v1");
+    let result = airlock_cli(root.path()).args(["bench","--session","benchmark","--compare-profiles","--model",&model,"--check","grep -q changed task.txt","--json"])
+        .env("OPENAI_API_KEY","fixture-token").output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let reports: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(reports.len(),2);
+    assert!(reports[0]["profile"].as_str().unwrap().contains("prompt=minimal"));
+    assert!(reports[1]["profile"].as_str().unwrap().contains("prompt=guided"));
+    assert!(reports.iter().all(|r| r["check"]["passed"] == true && r["totals"]["completed_tasks"] == 1));
+    assert_eq!(std::fs::read_to_string(root.path().join("task.txt")).unwrap(), "original");
+    server.join().unwrap();
+}
+
+#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn installer_requires_checksum_and_activates_verified_release() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use sha2::{Digest as _, Sha256};
+    let test = tempfile::tempdir().unwrap();
+    let root = test.path();
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let asset = format!("airlock-{os}-{arch}.tar.gz");
+    let staged = root.join("airlock");
+    std::fs::write(&staged, "#!/bin/sh\nprintf 'airlock 1.2.2\\n'\n").unwrap();
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let archive = root.join(&asset);
+    assert!(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(root).arg("airlock").status().unwrap().success());
+    let tools = root.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let curl = tools.join("curl");
+    std::fs::write(&curl, r#"#!/bin/sh
+while [ "$1" != "-o" ]; do shift; done
+cp "$AIRLOCK_FIXTURE/${3##*/}" "$2"
+"#).unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let install = || {
+        let mut cmd = Command::new("sh");
+        cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
+            .env("PATH",&paths).env("HOME",root).env("XDG_DATA_HOME",root.join("data"))
+            .env("AIRLOCK_INSTALL_DIR",root.join("bin")).env("AIRLOCK_FIXTURE",root)
+            .env("AIRLOCK_VERSION","v1.2.2").env_remove("AIRLOCK_UNINSTALL");
+        cmd
+    };
+    let sums = root.join("SHA256SUMS");
+    std::fs::write(&sums, format!("{}  {asset}\n", "0".repeat(64))).unwrap();
+    let result = install().output().unwrap();
+    assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("SHA-256 mismatch"));
+    assert!(!root.join("bin/airlock").exists());
+
+    let digest = format!("{:x}", Sha256::digest(std::fs::read(archive).unwrap()));
+    std::fs::write(sums, format!("{digest}  {asset}\n")).unwrap();
+    let result = install().output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let exe = root.join("bin/airlock");
+    assert_eq!(Command::new(&exe).arg("--version").output().unwrap().stdout, b"airlock 1.2.2\n");
+    assert!(install().env("AIRLOCK_UNINSTALL","1").output().unwrap().status.success());
+    assert!(!exe.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn confined_file_tools_skip_symlinks() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let external = temp.path().join("separate-dir");
+    std::fs::create_dir(&external).unwrap();
+    std::fs::write(external.join("external.txt"), "fixture text").unwrap();
+    symlink(&external, root.join("external-link")).unwrap();
+    symlink(external.join("external.txt"), root.join("external.txt")).unwrap();
+    let result = airlock_cli(&root).args(["exec", r#"
+        const files = await tools.fs.glob({pattern:"**"});
+        const matches = await tools.fs.grep({pattern:"fixture"});
+        const rejects = [];
+        for (const path of ["external.txt","external-link/external.txt"]) {
+            try { await tools.fs.read({path}); } catch (e) { rejects.push(e.code); }
+        }
+        text(JSON.stringify({files:files.matches,matches:matches.matches,rejects}));
+    "#]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let output: Value = serde_json::from_str(data["texts"][0].as_str().unwrap()).unwrap();
+    assert_eq!(output["files"], json!([]));
+    assert_eq!(output["matches"], json!([]));
+    assert_eq!(output["rejects"].as_array().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_refuses_cross_workspace_clients_and_preserves_socket_conflicts() {
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            self.0.wait().unwrap();
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("a");
+    let other = temp.path().join("b");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    std::fs::write(&socket, b"do not replace").unwrap();
+    let refuse = airlock_cli(&root).args(["__daemon","--socket"]).arg(&socket).output().unwrap();
+    assert!(!refuse.status.success(), "{refuse:?}");
+    assert_eq!(std::fs::read(&socket).unwrap(), b"do not replace");
+    std::fs::remove_file(&socket).unwrap();
+    let _daemon = Daemon(airlock_cli(&root).args(["__daemon","--socket"]).arg(&socket).spawn().unwrap());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !socket.exists() {
+        assert!(std::time::Instant::now() < end, "daemon failed to start");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let result = airlock_cli(&root).args(["exec", "text(37)", "--daemon"]).arg(&socket).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(data["texts"], json!(["37"]));
+    let refuse = airlock_cli(&other).args(["exec", "text(38)", "--daemon"]).arg(&socket).output().unwrap();
+    assert!(!refuse.status.success());
+    assert!(String::from_utf8_lossy(&refuse.stderr).contains("different workspace or policy"));
+    let failed = airlock_cli(&root).args(["exec", "throw new Error('fixture');", "--daemon"]).arg(&socket).output().unwrap();
+    assert_eq!(failed.status.code(), Some(2));
+}
+
+#[test]
+fn cli_exits_cleanly_when_output_pipe_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut process = airlock_cli(root.path()).arg("providers").stdout(Stdio::piped())
+        .stderr(Stdio::piped()).spawn().unwrap();
+    drop(process.stdout.take().unwrap());
+    let output = process.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
 }

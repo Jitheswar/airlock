@@ -1,0 +1,529 @@
+use super::{
+    bold, dim, ensure_provider_interactive, login, open_default_session, paint, print_notice,
+    print_providers, provider_configured, run_turns_observed, select_provider, session_steering,
+    subscription_for, Broker, RunConfig, Sandbox, SandboxLimits, SessionStore, TrustState, Vault,
+    MAX_TURNS, SUBSCRIPTIONS,
+};
+use airlock::provider;
+use airlock::session::git_rewind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn print_git(root: &Path, diff_stat: bool) {
+    let (args, empty) = if diff_stat {
+        (&["diff", "--stat"][..], "No unstaged changes.")
+    } else {
+        (
+            &[
+                "status",
+                "--short",
+                "--untracked-files=all",
+                "--",
+                ".",
+                ":(exclude).airlock",
+            ][..],
+            "Working tree clean.",
+        )
+    };
+    match airlock::tools::run_git(root, args) {
+        Ok(output) if output.trim().is_empty() => outln!("{empty}"),
+        Ok(output) => out!("{output}"),
+        Err(e) => eprintln!("{e}"),
+    }
+}
+
+fn status_label(
+    providers: &[String],
+    vault: &Vault,
+    profiles: &airlock::profiles::Profiles,
+) -> String {
+    if let Some(cli) = subscription_for(providers, vault) {
+        return format!("{cli} subscription");
+    }
+    let model = if providers.is_empty() {
+        provider::catalogue()
+            .iter()
+            .find(|p| provider_configured(vault, p.id))
+            .map(|p| p.default_model.to_string())
+            .unwrap_or_default()
+    } else {
+        let spec = &providers[0];
+        let pid = spec.split(':').next().unwrap_or("");
+        spec.split(':')
+            .nth(1)
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_string())
+            .unwrap_or_else(|| {
+                provider::provider_info(pid)
+                    .map(|i| i.default_model.to_string())
+                    .unwrap_or_else(|| pid.to_string())
+            })
+    };
+    if model.is_empty() {
+        return "airlock".into();
+    }
+    let effort = profiles.resolve(&model).default_effort.as_str();
+    format!("{model} • {effort}")
+}
+
+const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
+    ("help", "/help", "show all available commands"),
+    ("new", "/new", "start a fresh session"),
+    ("sessions", "/sessions", "list stored sessions"),
+    ("resume", "/resume <session-id>", "resume a stored session"),
+    (
+        "rewind",
+        "/rewind <turn>",
+        "undo workspace to a turn snapshot",
+    ),
+    ("status", "/status", "git status"),
+    ("diff", "/diff", "git diffstat"),
+    (
+        "providers",
+        "/providers",
+        "show providers and configured keys",
+    ),
+    (
+        "model",
+        "/model [provider[:model]]",
+        "switch provider (logs in inline if needed)",
+    ),
+    ("login", "/login <provider>", "save a provider API key"),
+    ("update", "/update", "update airlock to the latest version"),
+    ("exec", "/exec <code>", "run sandbox JS directly, no LLM"),
+    (
+        "steer",
+        "/steer <note>",
+        "queue a live steering note for the next turn",
+    ),
+    (
+        "trust",
+        "/trust [path]",
+        "trust a workspace so its AGENTS.md/.harness.toml load",
+    ),
+    ("clear", "/clear", "clear the terminal"),
+    ("quit", "/quit", "exit the session"),
+];
+
+fn print_slash_help() {
+    outln!("{}", bold("commands:"));
+    for (_, usage, desc) in SLASH_COMMANDS {
+        outln!("  {:<26} {}", usage, desc);
+    }
+    outln!(
+        "  {}",
+        dim("aliases: ? = /help · q, exit = /quit · press Tab after / for completion")
+    );
+}
+
+struct SlashHelper {
+    root: PathBuf,
+}
+
+fn completion_items(root: &Path, cmd: &str) -> Vec<String> {
+    match cmd {
+        "model" => {
+            let mut v: Vec<String> = provider::catalogue()
+                .iter()
+                .map(|p| p.id.to_string())
+                .collect();
+            v.extend(SUBSCRIPTIONS.iter().map(|(cli, _)| format!("sub:{cli}")));
+            v
+        }
+        "login" => provider::catalogue()
+            .iter()
+            .map(|p| p.id.to_string())
+            .collect(),
+        "resume" => airlock::kv::list_sessions(root).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            Vec::new()
+        }),
+        _ => Vec::new(),
+    }
+}
+
+impl rustyline::completion::Completer for SlashHelper {
+    type Candidate = rustyline::completion::Pair;
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
+        let upto = &line[..pos.min(line.len())];
+        Ok(slash_complete(&self.root, upto))
+    }
+}
+
+/// Pure completion logic (unit-testable without a rustyline Context):
+/// `/` + fragment completes command names; after a space, completes
+/// that command's argument (providers for /model|/login, sessions
+/// for /resume). Returns (replacement_start, candidates).
+fn slash_complete(root: &Path, upto: &str) -> (usize, Vec<rustyline::completion::Pair>) {
+    use rustyline::completion::Pair;
+    let Some(rest) = upto.strip_prefix('/') else {
+        return (upto.len(), Vec::new());
+    };
+    if !rest.contains(' ') {
+        let cands = SLASH_COMMANDS
+            .iter()
+            .filter(|(name, _, _)| name.starts_with(rest))
+            .map(|(name, usage, desc)| Pair {
+                display: format!("{:<26} {}", usage, desc),
+                replacement: name.to_string(),
+            })
+            .collect();
+        return (1, cands);
+    }
+    let (cmd, frag) = rest.split_once(' ').unwrap();
+    let start = upto.len() - frag.len();
+    let items: Vec<String> = completion_items(root, cmd);
+    let cands = items
+        .into_iter()
+        .filter(|i| i.starts_with(frag))
+        .map(|i| Pair {
+            display: i.clone(),
+            replacement: i,
+        })
+        .collect();
+    (start, cands)
+}
+
+impl rustyline::hint::Hinter for SlashHelper {
+    type Hint = String;
+}
+impl rustyline::Helper for SlashHelper {}
+impl rustyline::highlight::Highlighter for SlashHelper {}
+impl rustyline::validate::Validator for SlashHelper {}
+
+pub(super) fn run(
+    root: &Path,
+    cfg: &RunConfig,
+    providers_in: &[String],
+    vault: &Vault,
+    fresh: bool,
+) -> anyhow::Result<()> {
+    use rustyline::error::ReadlineError;
+    use std::io::IsTerminal as _;
+
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut store = open_default_session(root, fresh)?;
+    let mut providers = providers_in.to_vec();
+    let hist_path = Vault::default_dir().join("history");
+    let config = rustyline::Config::builder()
+        .completion_type(rustyline::CompletionType::List)
+        .build();
+    let mut editor = rustyline::Editor::<SlashHelper, _>::with_config(config)?;
+    editor.set_helper(Some(SlashHelper {
+        root: root.to_path_buf(),
+    }));
+    let mut history_enabled = interactive;
+    if interactive {
+        let load = std::fs::create_dir_all(Vault::default_dir())
+            .map_err(ReadlineError::Io)
+            .and_then(|()| editor.load_history(&hist_path));
+        if let Err(e) = load {
+            if !matches!(&e, ReadlineError::Io(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                eprintln!("Could not load history {}: {e}", hist_path.display());
+                history_enabled = false;
+            }
+        }
+        outln!(
+            "airlock · {} · {}\n/help for commands",
+            store.id,
+            root.display()
+        );
+    }
+    let mut last_cancel: Option<std::time::Instant> = None;
+    let mut input = String::new();
+    loop {
+        let prompt = if !interactive {
+            String::new()
+        } else if !input.is_empty() {
+            "… ".into()
+        } else {
+            format!("{} › ", status_label(&providers, vault, &cfg.profiles))
+        };
+        let line = match editor.readline(&prompt) {
+            Ok(line) => line,
+            Err(ReadlineError::Eof) => return Ok(()),
+            Err(ReadlineError::Interrupted) => {
+                if last_cancel.is_some_and(|t| t.elapsed().as_millis() < 1500) {
+                    return Ok(());
+                }
+                last_cancel = Some(std::time::Instant::now());
+                input.clear();
+                eprintln!("Cancelled. Press Ctrl-C again to exit.");
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        last_cancel = None;
+        if let Some(line) = line.strip_suffix('\\').filter(|s| !s.ends_with('\\')) {
+            input.push_str(line);
+            input.push('\n');
+            continue;
+        }
+        input.push_str(&line);
+        let input = std::mem::take(&mut input);
+        let input = input.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if history_enabled {
+            if let Err(e) = editor
+                .add_history_entry(input)
+                .and_then(|_| editor.append_history(&hist_path))
+            {
+                eprintln!("Could not save history {}: {e}", hist_path.display());
+                history_enabled = false;
+            }
+        }
+
+        if let Some(rest) = input.strip_prefix('/') {
+            let mut parts = rest.splitn(2, ' ');
+            let cmd = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("").trim();
+            match cmd {
+                "" | "help" | "?" => print_slash_help(),
+                "quit" | "exit" | "q" => return Ok(()),
+                "clear" => {
+                    if interactive {
+                        editor.clear_screen()?;
+                    }
+                }
+                "new" => {
+                    store = SessionStore::create(root)?;
+                    outln!("New session {}", store.id);
+                }
+                "sessions" => {
+                    let v = airlock::kv::list_sessions(root)?;
+                    if v.is_empty() {
+                        outln!("(none)");
+                    }
+                    for s in v {
+                        outln!("  {s}");
+                    }
+                }
+                "resume" => match SessionStore::resume(root, arg) {
+                    Ok(s) => {
+                        outln!("resumed {}", s.id);
+                        store = s;
+                    }
+                    Err(e) => outln!("resume failed: {e}"),
+                },
+                "providers" => print_providers(vault),
+                "model" => {
+                    if arg.is_empty() {
+                        outln!(
+                            "Current model {}",
+                            status_label(&providers, vault, &cfg.profiles)
+                        );
+                        print_providers(vault);
+                        outln!("Use /model <provider>[:<model>] to switch.");
+                    } else {
+                        select_provider(vault, &mut providers, arg);
+                    }
+                }
+                "status" => print_git(root, false),
+                "diff" => print_git(root, true),
+                "rewind" => match arg.parse::<u64>() {
+                    Ok(t) => match git_rewind(root, &store, t) {
+                        Ok(tree) => outln!("rewound to turn {t} (tree {tree})"),
+                        Err(e) => outln!("rewind failed: {e}"),
+                    },
+                    Err(_) => outln!(
+                        "usage: /rewind <turn>  (turns are snapshotted before each mutating step)"
+                    ),
+                },
+                "login" => {
+                    if arg.is_empty() {
+                        print_providers(vault);
+                        outln!("usage: /login <provider>   ·   /model <provider> switches and logs in together");
+                    } else if let Err(e) = login(vault, arg) {
+                        eprintln!("{e}");
+                    }
+                }
+                "steer" => {
+                    if arg.is_empty() {
+                        outln!("usage: /steer <note> — queued for the next turn boundary");
+                    } else {
+                        match session_steering(&store).submit_text(arg) {
+                            Ok(()) => outln!("Steering note queued."),
+                            Err(e) => eprintln!("{e}"),
+                        }
+                    }
+                }
+                "trust" => {
+                    let target = if arg.is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        PathBuf::from(arg)
+                    };
+                    match TrustState::trust(&target) {
+                        Ok(s) => outln!(
+                            "{} trusted {} — repo-local config will load next run\n{}",
+                            paint("32", "✓"),
+                            target.display(),
+                            s.render()
+                        ),
+                        Err(e) => outln!("trust failed: {e}"),
+                    }
+                }
+                "update" => match airlock::update::run_update(false) {
+                    Ok(m) => outln!("{m}"),
+                    Err(e) => eprintln!("update failed: {e}"),
+                },
+                "exec" => {
+                    let broker =
+                        Broker::new(root.to_path_buf(), airlock::approver_from_policy(&cfg.hitl))
+                            .with_boundary(cfg.boundary)
+                            .with_policy(cfg.policy.clone());
+                    if let Err(e) = broker.attach_read_ledger(store.dir().join("read-hashes.json"))
+                    {
+                        eprintln!("{e}");
+                        continue;
+                    }
+                    let deadline = airlock::session::TurnClock::new(cfg.deadline_ms).deadline();
+                    let out = Sandbox::new(
+                        broker.without_background().with_deadline(deadline),
+                        store.kv(),
+                        SandboxLimits::default(),
+                    )
+                    .run(arg);
+                    for line in &out.ledger {
+                        eprintln!("  {line}");
+                    }
+                    for t in &out.texts {
+                        outln!("{t}");
+                    }
+                    if let Some(e) = &out.error {
+                        eprintln!("  {}", paint("31", e));
+                    }
+                }
+                _ => outln!("unknown command /{cmd} — try /help"),
+            }
+            continue;
+        }
+
+        if !ensure_provider_interactive(vault, &mut providers) {
+            eprintln!("No provider selected. Use /model to choose one.");
+            continue;
+        }
+        let observer: airlock::session::TurnObserver = Arc::new(print_notice);
+        if interactive {
+            eprintln!("Working…");
+        }
+        match run_turns_observed(
+            root,
+            cfg,
+            store.clone(),
+            input,
+            &providers,
+            MAX_TURNS,
+            vault,
+            Some(observer),
+        ) {
+            Ok(out) if !out.trim().is_empty() => outln!("{out}"),
+            Ok(_) => {}
+            Err(e) => eprintln!("error: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn slash_completion_covers_commands_providers_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "airlock-slash-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".airlock/sessions/aaa-one")).unwrap();
+        std::fs::create_dir_all(dir.join(".airlock/sessions/bbb-two")).unwrap();
+        // bare "/" lists every command with descriptions
+        let (start, cands) = super::slash_complete(&dir, "/");
+        assert_eq!(start, 1);
+        assert_eq!(cands.len(), super::SLASH_COMMANDS.len());
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.display.contains("/resume <session-id>")),
+            "{:?}",
+            cands.iter().map(|c| c.display.clone()).collect::<Vec<_>>()
+        );
+        // prefix narrows
+        let (_, cands) = super::slash_complete(&dir, "/mo");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].replacement, "model");
+        // provider args
+        let (start, cands) = super::slash_complete(&dir, "/model an");
+        assert_eq!(start, 7);
+        assert!(cands.iter().any(|c| c.replacement == "anthropic"));
+        // session args
+        let (_, cands) = super::slash_complete(&dir, "/resume bbb");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].replacement, "bbb-two");
+        // non-slash lines complete nothing
+        let (_, cands) = super::slash_complete(&dir, "hello");
+        assert!(cands.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscription_spec_parsing_and_status() {
+        assert_eq!(
+            super::super::subscription_of_spec("sub:claude"),
+            Some("claude")
+        );
+        assert_eq!(super::super::subscription_of_spec("sub:codex"), None);
+        assert_eq!(super::super::subscription_of_spec("sub:opencode"), None);
+        assert_eq!(super::super::subscription_of_spec("sub:nope"), None);
+        assert_eq!(super::super::subscription_of_spec("anthropic"), None);
+        assert_eq!(
+            super::super::subscription_of_spec("anthropic:claude-sonnet-4-5"),
+            None
+        );
+        let dir = std::env::temp_dir().join("airlock-sub-status");
+        let vault = crate::provider::Vault::new(dir);
+        let profiles = airlock::profiles::Profiles::empty();
+        let label = super::status_label(&["sub:claude".into()], &vault, &profiles);
+        assert_eq!(label, "claude subscription");
+        // explicit sub spec resolves regardless of PATH; API spec does not
+        assert_eq!(
+            super::subscription_for(&["sub:claude".into()], &vault),
+            Some("claude")
+        );
+        assert_eq!(super::subscription_for(&["anthropic".into()], &vault), None);
+    }
+
+    #[test]
+    fn status_label_shows_model_and_profile_effort() {
+        let dir = std::env::temp_dir().join(format!(
+            "airlock-statuslbl-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault = crate::provider::Vault::new(dir);
+        let profiles = airlock::profiles::Profiles::empty();
+        assert_eq!(
+            super::status_label(&["anthropic:claude-sonnet-4-5".into()], &vault, &profiles),
+            "claude-sonnet-4-5 • medium"
+        );
+        assert_eq!(
+            super::status_label(&["anthropic:claude-haiku-4-5".into()], &vault, &profiles),
+            "claude-haiku-4-5 • low",
+            "small tier resolves to low effort"
+        );
+        assert_eq!(
+            super::status_label(&["openai".into()], &vault, &profiles),
+            "gpt-5 • medium",
+            "bare provider uses its default model"
+        );
+    }
+}
