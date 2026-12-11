@@ -28,18 +28,47 @@ curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/Jitheswar
 irm https://raw.githubusercontent.com/Jitheswar/airlock/main/install.ps1 | iex
 ```
 
-Both download the prebuilt binary for your platform from the latest
-[release](https://github.com/Jitheswar/airlock/releases), put it on your
-PATH, and fall back to building from source with cargo if no prebuilt
-binary matches. Prefer building yourself?
+Both installers follow the same careful recipe (inspired by Pi's):
+
+1. run preflight checks (platform, tar, download tool) and show them to you,
+2. if airlock is already installed, offer **install / reinstall / uninstall**
+   right in your terminal,
+3. download the prebuilt binary for your platform from the latest
+   [release](https://github.com/Jitheswar/airlock/releases), **verify its
+   SHA-256 checksum**, and smoke-test it with `--version` *before* it goes live,
+4. install it as a **managed release** — versioned binaries live under
+   `~/.local/share/airlock/install/releases/<version>/` (Windows:
+   `%LOCALAPPDATA%\Programs\airlock\releases\<version>\`), a tiny launcher
+   reads `current-version` to pick the active one, and `~/.local/bin/airlock`
+   symlinks to that launcher,
+5. put the launcher's directory on your PATH (it'll offer to add it to your
+   shell profile), and ask if you want to start airlock right away.
+
+No prebuilt binary for your platform? The installer falls back to building
+from source with cargo (and offers to install Rust via rustup if needed).
+Prefer building yourself?
 `git clone https://github.com/Jitheswar/airlock.git && cd airlock && cargo install --path . --locked`
 does the same thing.
 
-Update any time (also just reports with `--check`):
+Uninstall anytime: re-run the installer and choose uninstall
+(`AIRLOCK_UNINSTALL=1` on macOS/Linux; the `Uninstall-Airlock` function in
+the same PowerShell session on Windows). Your config and workspace sessions
+are left untouched.
+
+## 🔄 Updating
 
 ```sh
-airlock update
+airlock update           # download the newest release and switch to it
+airlock update --check   # just tell me if there's a newer version
 ```
+
+…or type `/update` inside the interactive session. Because installs are
+managed by version, updating downloads the new binary, smoke-tests it, and
+flips `current-version` — the previous release stays on disk, so a bad
+update is one file-flip away from rolled back. If you installed via
+`cargo install`, `airlock update` rebuilds from the latest source instead.
+(Windows note: the optional internal socket daemon is Unix-only, so on
+Windows airlock simply runs in-process — same CLI, same everything else.)
 
 Then log in once (stored in your OS keychain):
 
@@ -143,7 +172,7 @@ shows what's configured.
 ## 🧑‍💻 Develop
 
 ```sh
-cargo test             # 44 tests — sandbox, taint/HITL, masking, failover,
+cargo test             # 50+ tests — sandbox, taint/HITL, masking, failover,
                        # snapshots/rewind, MCP bridge, daemon, e2e, REPL parsing
 cargo clippy --all-targets
 cargo build --release  # → target/release/airlock (that's the whole install)
@@ -160,12 +189,15 @@ cargo build --release  # → target/release/airlock (that's the whole install)
 | `src/mcp.rs` | MCP clients (stdio + HTTP/SSE) and the one-tool MCP server |
 | `src/kv.rs` | Disk KV spill, session log, observation masking |
 | `src/session.rs` | Turn loop, git snapshots/rewind, subagents |
-| `src/daemon.rs` | Internal Unix-socket daemon (auto-started when needed) |
+| `src/daemon.rs` | Internal Unix-socket daemon (auto-started when needed; Unix only) |
+| `src/update.rs` | `airlock update`: release check, download, managed version flip |
+| `install.sh` / `install.ps1` | curl/irm installers (managed releases, checksums, PATH setup) |
+| `.github/workflows/release.yml` | Builds Linux/macOS/Windows binaries + SHA256SUMS on tag |
 
 Sessions live in `.airlock/sessions/<id>/` inside your project — delete
 that folder and airlock forgets everything.
 
-Status: v1.0.0, actively usable today.
+Status: v1.2.1, actively usable today.
 
 ## 📄 License
 
