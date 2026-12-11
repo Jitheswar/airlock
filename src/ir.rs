@@ -544,7 +544,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                     Some("text") => blocks.push(Block::Text { text: b.get("text").and_then(|t| t.as_str()).unwrap_or("").into() }),
                     Some("tool_use") => blocks.push(Block::ToolCall {
                         id: b.get("id").and_then(|t| t.as_str()).unwrap_or("call_0").into(),
-                        name: b.get("name").and_then(|t| t.as_str()).unwrap_or("exec").into(),
+                        name: b["name"].as_str()?.into(),
                         args: b.get("input").cloned().unwrap_or(json!({})),
                     }),
                     _ => {}
@@ -565,7 +565,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                     let args: Value = serde_json::from_str(f["arguments"].as_str()?).ok()?;
                     blocks.push(Block::ToolCall {
                         id: c.get("id").and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| format!("call_{i}")),
-                        name: f.get("name").and_then(|t| t.as_str()).unwrap_or("exec").into(),
+                        name: f["name"].as_str()?.into(),
                         args,
                     });
                 }
@@ -603,7 +603,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                 if let Some(fc) = p.get("functionCall") {
                     blocks.push(Block::ToolCall {
                         id: fc.get("id").and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| format!("call_{i}")),
-                        name: fc.get("name").and_then(|t| t.as_str()).unwrap_or("exec").into(),
+                        name: fc["name"].as_str()?.into(),
                         args: fc.get("args").cloned().unwrap_or(json!({})),
                     });
                 }
@@ -622,6 +622,9 @@ pub fn extract_exec_code(msg: &Msg) -> crate::TResult<Option<(String, String)>> 
     let invalid = |message| crate::ToolError::new("invalid_tool_call", message);
     if calls.next().is_some() { return Err(invalid("the provider returned more than one exec call in a turn")); }
     if name != "exec" { return Err(invalid("the provider requested a tool other than exec")); }
+    if !args.as_object().is_some_and(|fields| fields.len() == 1) {
+        return Err(invalid("exec requires exactly one code field"));
+    }
     let code = args["code"].as_str().ok_or_else(|| invalid("the exec call is missing its code string"))?;
     Ok(Some((id.clone(), code.to_owned())))
 }
@@ -683,6 +686,22 @@ mod tests {
         assert_eq!(g["generationConfig"]["thinkingConfig"]["thinkingBudget"], -1);
         let goff = compile(WireKind::Gemini, &msgs, &base(ThinkingMode::Off));
         assert_eq!(goff["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+    }
+
+    #[test]
+    fn malformed_calls_do_not_imply_exec() {
+        let args = json!({"code":"text(1)"});
+        for (kind, body) in [
+            (WireKind::Anthropic, json!({"content":[{"type":"tool_use","input":args}]})),
+            (WireKind::OpenAiCompat, json!({"choices":[{"message":{"tool_calls":[{"function":{"arguments":args.to_string()}}]}}]})),
+            (WireKind::Gemini, json!({"candidates":[{"content":{"parts":[{"functionCall":{"args":args}}]}}]})),
+            (WireKind::OpenAiResponses, json!({"output":[{"type":"function_call","call_id":"a","arguments":args.to_string()}]})),
+        ] {
+            assert!(parse_response(kind, &body).is_none(), "{kind:?}");
+        }
+        let extra = json!({"content":[{"type":"tool_use","name":"exec","input":{"code":"text(1)","extra":true}}]});
+        let msg = parse_response(WireKind::Anthropic, &extra).unwrap();
+        assert_eq!(extract_exec_code(&msg).unwrap_err().code, "invalid_tool_call");
     }
 
     #[test]
