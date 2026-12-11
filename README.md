@@ -134,7 +134,7 @@ default; add `--new` for a fresh one. You can also pick/failover providers mid-f
 | `/providers` · `/model <provider>` | see configured providers / switch **and log in inline** (no credential? it prompts for the key right there) |
 | `/login <provider>` | save an API key without leaving the session |
 | `/exec <js>` | run sandbox JS directly, no LLM involved |
-| `/clear` · `/quit` | clear screen · exit (or Ctrl-D) |
+| `/clear` · `/quit` | clear screen · exit (or press Ctrl-C twice) |
 
 Up-arrow recalls your prompt history. End a line with `\` to keep typing
 on the next line. Ctrl-C cancels the current prompt and keeps you in the

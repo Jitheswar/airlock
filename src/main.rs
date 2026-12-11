@@ -1130,10 +1130,8 @@ fn read_line_boxed(root: &Path, status: &str, history: &mut Vec<String>) -> Line
                 return LineOutcome::Cancelled;
             }
             Key::CtrlD => {
-                if chars.is_empty() {
-                    clear_menu_band(rows, prev_menu_h);
-                    return LineOutcome::Eof;
-                }
+                // Ctrl-D does not exit (double Ctrl-C does); on an empty
+                // line it is simply a no-op.
                 if cursor < chars.len() { chars.remove(cursor); }
             }
             Key::CtrlU => { chars.clear(); cursor = 0; sel = 0; }
@@ -1198,6 +1196,10 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
     }
 
     let prompt_str = if tty_mode { " ".to_string() } else { format!("{} ", paint("1;36", "❯")) };
+    // Exit gesture: Ctrl-C twice in quick succession (first cancels the
+    // line/prompt). Ctrl-D no longer exits TTY sessions.
+    let mut last_cancel: Option<std::time::Instant> = None;
+    const DOUBLE_CANCEL_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
     loop {
         if tty_mode {
             let (cols, rows) = term_size();
@@ -1212,7 +1214,11 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
                     LineOutcome::Line(l) => Some(l),
                     LineOutcome::Cancelled => {
                         enter_transcript(term_size().1);
-                        println!("{}", dim("cancelled — Ctrl-D or /quit to exit"));
+                        if last_cancel.map(|t| t.elapsed() < DOUBLE_CANCEL_WINDOW).unwrap_or(false) {
+                            println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(());
+                        }
+                        last_cancel = Some(std::time::Instant::now());
+                        println!("{}", dim("cancelled — press Ctrl-C again to exit"));
                         input.clear();
                         None
                     }
@@ -1232,18 +1238,30 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
                     Ok(l) => Some(l),
                     Err(rustyline::error::ReadlineError::Interrupted) => {
                         if tty_mode { enter_transcript(term_size().1); }
-                        println!("{}", dim("cancelled — Ctrl-D or /quit to exit"));
+                        if last_cancel.map(|t| t.elapsed() < DOUBLE_CANCEL_WINDOW).unwrap_or(false) {
+                            println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(());
+                        }
+                        last_cancel = Some(std::time::Instant::now());
+                        println!("{}", dim("cancelled — press Ctrl-C again to exit"));
                         input.clear();
                         None
                     }
                     Err(rustyline::error::ReadlineError::Eof) => {
-                        if tty_mode { enter_transcript(term_size().1); }
-                        println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(());
+                        if tty_mode {
+                            // Ctrl-D on a TTY no longer exits (double Ctrl-C
+                            // does); treat it as a no-op redraw. Piped stdin
+                            // EOF (non-TTY) still exits below.
+                            enter_transcript(term_size().1);
+                            None
+                        } else {
+                            println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(());
+                        }
                     }
                     Err(e) => { eprintln!("input error: {e}"); let _ = rl.save_history(&hist_path); return Ok(()); }
                 }
             };
             let Some(line) = line_opt else { break };
+            last_cancel = None;
             let cont = line.ends_with('\\') && !line.ends_with("\\\\");
             if !input.is_empty() { input.push('\n'); }
             input.push_str(if cont { &line[..line.len() - 1] } else { &line });
