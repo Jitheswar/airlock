@@ -137,8 +137,8 @@ default; add `--new` for a fresh one. You can also pick/failover providers mid-f
 | `/clear` · `/quit` | clear screen · exit (or press Ctrl-C twice) |
 
 Up-arrow recalls your prompt history. End a line with `\` to keep typing
-on the next line. Ctrl-C cancels the current prompt and keeps you in the
-session. And if you just start typing requests with no provider logged in
+on the next line. Ctrl-C cancels the current line or prompt (including login and
+approval prompts) and keeps you in the session; press it twice to exit. And if you just start typing requests with no provider logged in
 yet, airlock doesn't error out — it walks you through picking a provider
 and pasting its key right there, then sends your request.
 

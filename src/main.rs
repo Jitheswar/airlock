@@ -173,13 +173,57 @@ fn specs_configured(vault: &Vault, specs: &[String]) -> bool {
     }
 }
 
-fn read_line_stdin(prompt: &str) -> String {
+/// Abortable single-line prompt for sub-dialogs (API-key entry, provider
+/// choice, /login): on a TTY it reads raw bytes itself so Ctrl-C cancels
+/// the prompt instead of echoing as ^C into a cooked-mode line (or
+/// killing the process via SIGINT). Returns None when the user aborts
+/// (Ctrl-C, or Ctrl-D on an empty line); Some(trimmed) on Enter.
+/// Non-TTY falls back to a plain cooked read.
+fn prompt_line(prompt: &str) -> Option<String> {
+    use std::io::IsTerminal as _;
+    let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    #[cfg(unix)]
+    if tty {
+        if let Some(result) = prompt_line_raw(prompt) { return result; }
+    }
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     match std::io::stdin().read_line(&mut line) {
-        Ok(_) => line.trim().to_string(),
-        Err(_) => String::new(),
+        Ok(_) => Some(line.trim().to_string()),
+        Err(_) => Some(String::new()),
+    }
+}
+
+#[cfg(unix)]
+fn prompt_line_raw(prompt: &str) -> Option<Option<String>> {
+    let _raw = RawTerm::enter()?;
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+    let mut reader = KeyReader { tty, buf: std::collections::VecDeque::new() };
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut buf: Vec<char> = Vec::new();
+    loop {
+        match reader.next_key() {
+            Key::Char(c) => { buf.push(c); eprint!("{c}"); let _ = std::io::stderr().flush(); }
+            Key::Backspace => {
+                if buf.pop().is_some() { eprint!("\u{8} \u{8}"); let _ = std::io::stderr().flush(); }
+            }
+            Key::Enter => {
+                eprint!("\r\n");
+                return Some(Some(buf.iter().collect::<String>().trim().to_string()));
+            }
+            Key::CtrlC => { eprint!("\r\n"); return Some(None); }
+            Key::CtrlD => {
+                if buf.is_empty() { eprint!("\r\n"); return Some(None); }
+            }
+            Key::CtrlU => {
+                buf.clear();
+                eprint!("\r\u{1b}[K{prompt}");
+                let _ = std::io::stderr().flush();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -196,8 +240,14 @@ fn login_for_provider(vault: &Vault, pid: &str) -> bool {
         return true;
     }
     println!("  {} to use {pid}, first save its credential (stored in your OS keychain/vault, never shown to the model).", dim("log in:"));
-    println!("  {}", dim(&format!("get a key at the provider, then paste it below — or press Enter to skip and set {} yourself.", info.env_var)));
-    let key = read_line_stdin(&format!("  {} API key: ", pid));
+    println!("  {}", dim(&format!("get a key at the provider, then paste it below — or press Enter to skip (Ctrl-C cancels) and set {} yourself.", info.env_var)));
+    let key = match prompt_line(&format!("  {} API key: ", pid)) {
+        Some(k) => k,
+        None => {
+            println!("  {} cancelled — nothing saved. Retry anytime with /login {pid} or /model {pid}.", paint("33", "…"));
+            return false;
+        }
+    };
     if key.is_empty() {
         println!("  {} skipped — set {}=… or run /login {pid} later. Nothing is locked; you can switch any time with /model.", paint("33", "…"), info.env_var);
         return false;
@@ -216,13 +266,16 @@ fn ensure_provider_interactive(vault: &Vault, providers: &mut Vec<String>) -> bo
     if specs_configured(vault, providers) { return true; }
     println!();
     println!("  {}", paint("33", "no provider configured yet — let's fix that now (30 seconds)."));
-    println!("  {}", dim("pick a provider; you'll paste its API key next. Esc/empty at the key prompt skips login."));
+    println!("  {}", dim("pick a provider; you'll paste its API key next. Ctrl-C at any prompt backs out cleanly."));
     let cat = provider::catalogue();
     for (i, p) in cat.iter().enumerate() {
         let have = if provider_configured(vault, p.id) { paint("32", "key ✓") } else { dim("key —") };
         println!("  {}. {:12} model={:26} {} env={}", i + 1, p.id, p.default_model, have, p.env_var);
     }
-    let choice = read_line_stdin("  choose provider [anthropic]: ");
+    let choice = match prompt_line("  choose provider [anthropic]: ") {
+        Some(c) => c,
+        None => { println!("  {} cancelled — pick a provider anytime with /model.", dim("…")); return false; }
+    };
     let spec = if choice.is_empty() {
         "anthropic".to_string()
     } else if let Ok(n) = choice.parse::<usize>() {
@@ -1345,11 +1398,10 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
                         println!("usage: /login <provider>   ·   /model <provider> switches and logs in together");
                     }
                     else {
-                        eprint!("API key: ");
-                        let _ = std::io::stderr().flush();
-                        let mut k = String::new();
-                        let _ = std::io::stdin().read_line(&mut k);
-                        let _ = login(vault, arg, Some(k.trim().to_string()));
+                        match prompt_line("API key: ") {
+                            Some(k) => { let _ = login(vault, arg, Some(k)); }
+                            None => println!("  {}", dim("cancelled — nothing saved")),
+                        }
                     }
                 }
                 "update" => match airlock::update::run_update(false) { Ok(m) => println!("{m}"), Err(e) => eprintln!("update failed: {e}") },
