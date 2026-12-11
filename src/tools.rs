@@ -515,10 +515,18 @@ impl Broker {
         Ok(())
     }
 
+    fn resolve_file(&self, path: &str, create: bool) -> TResult<(Workspace, PathBuf)> {
+        if self.boundary == Boundary::FullAccess {
+            return Workspace::ambient_file(&self.inner.root, path, create);
+        }
+        let root = Workspace::open(&self.inner.root)?;
+        let rel = root.relative(path)?;
+        Ok((root, rel))
+    }
+
     fn fs_read(&self, args: &Value) -> TResult<Value> {
         let path = req_str(args, "path")?;
-        let root = Workspace::open(&self.inner.root)?;
-        let rel = root.relative(&path)?;
+        let (root, rel) = self.resolve_file(&path, false)?;
         let (bytes, _) = root.file(&rel, false)?.read_existing()?;
         let content = std::str::from_utf8(&bytes).map_err(|_| ToolError::new("binary", format!("{path} is not UTF-8 text")))?;
         let hash = crate::kv::content_hash(&bytes);
@@ -532,8 +540,7 @@ impl Broker {
     fn fs_write(&self, args: &Value) -> TResult<Value> {
         let path = req_str(args, "path")?;
         let content = req_str(args, "content")?;
-        let root = Workspace::open(&self.inner.root)?;
-        let rel = root.relative(&path)?;
+        let (root, rel) = self.resolve_file(&path, true)?;
         let key = root.root().join(&rel);
         let _write = self.inner.file_writes.lock().unwrap();
         let file = root.file(&rel, true)?;
@@ -556,8 +563,7 @@ impl Broker {
         let search = req_str(args, "search")?;
         let replace = req_str(args, "replace")?;
         if search.is_empty() { return Err(ToolError::new("validation", "fs.edit: search must be non-empty")); }
-        let root = Workspace::open(&self.inner.root)?;
-        let rel = root.relative(&path)?;
+        let (root, rel) = self.resolve_file(&path, false)?;
         let key = root.root().join(&rel);
         let _write = self.inner.file_writes.lock().unwrap();
         let file = root.file(&rel, false)?;
@@ -603,8 +609,12 @@ impl Broker {
     fn fs_grep(&self, args: &Value) -> TResult<Value> {
         let pattern = req_str(args, "pattern")?;
         let regex = regex::Regex::new(&pattern).map_err(|e| ToolError::new("validation", format!("bad regex: {e}")))?;
-        let root = Workspace::open(&self.inner.root)?;
-        let base = root.relative(args["path"].as_str().unwrap_or("."))?;
+        let path = args["path"].as_str().unwrap_or(".");
+        let (root, base) = if self.boundary == Boundary::FullAccess && self.inner.root.join(path).is_dir() {
+            (Workspace::open(&self.inner.root.join(path))?, PathBuf::new())
+        } else {
+            self.resolve_file(path, false)?
+        };
         let mut matches = Vec::new();
         root.files(&base, |relative| {
             let file = root.file(relative, false)?;
@@ -752,14 +762,14 @@ pub fn format_describe(t: &ToolDef) -> String {
 
 pub fn builtin_tools() -> Vec<ToolDef> {
     vec![
-        ToolDef::new("fs", "read", "Read a UTF-8 file (workspace-confined; secrets blocked).",
+        ToolDef::new("fs", "read", "Read a UTF-8 file (host mode confines paths and blocks secrets).",
             json!({"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}))
-            .contract("Reads a UTF-8 text file inside the workspace and returns its content plus a SHA-256 `content_hash`. The broker records that hash in this session's read ledger, which is what makes stale-edit detection possible later. Use it before editing any file you have not seen in this session, and again after a STALE_FILE error or an external change. Caveats: paths are confined to the workspace, secret material (.env, keys, vault paths) is blocked, non-UTF-8 files fail with code \"binary\", and `max_bytes` (default 512KiB) truncates with `truncated:true` while `bytes` still reports the full size. Skip it for searching many files (use fs.grep) or listing names (use fs.glob).")
+            .contract("Reads a UTF-8 text file inside the workspace and returns its content plus a SHA-256 `content_hash`. The broker records that hash in this session's read ledger, which is what makes stale-edit detection possible later. Use it before editing any file you have not seen in this session, and again after a STALE_FILE error or an external change. Caveats: in host mode paths are confined to the workspace, secret material (.env, keys, vault paths) is blocked, non-UTF-8 files fail with code \"binary\", and `max_bytes` (default 512KiB) truncates with `truncated:true` while `bytes` still reports the full size. Skip it for searching many files (use fs.grep) or listing names (use fs.glob).")
             .with_output(json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"bytes":{"type":"integer"},"truncated":{"type":"boolean"},"content_hash":{"type":"string"}},"required":["path","content"] })),
         ToolDef::new("fs", "edit", "Replace the unique occurrence of `search` with `replace` in a file.",
             json!({"type":"object","properties":{"path":{"type":"string"},"search":{"type":"string"},"replace":{"type":"string"}},"required":["path","search","replace"],"additionalProperties":false})).mutating()
             .contract("Replaces the single unique occurrence of the exact string `search` with `replace` and returns the new content hash. Before writing, it verifies the file still matches the hash recorded when this session last read it: if the file changed underneath you (shell command, formatter, user edit), the call rejects with retryable code STALE_FILE and nothing is written \u{2014} catch it, re-read the file, and patch again in the same script. If `search` occurs zero or multiple times the call fails with `edit_no_unique_match` and details listing occurrence lines (or nearest lines when absent), so widen the search with surrounding context instead of guessing. Use it for surgical changes; skip it for whole-file rewrites (fs.write) and never pass a search string you have not confirmed by reading the file first in this session."),
-        ToolDef::new("fs", "write", "Write a whole file (workspace-confined).",
+        ToolDef::new("fs", "write", "Write a whole file (workspace-confined in host mode).",
             json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false})).mutating()
             .contract("Writes the complete file content, creating parent directories as needed, and records the new content hash in the session read ledger. When this session previously read the file, the same STALE_FILE check as fs.edit applies: a file that changed externally since your last read is rejected (retryable) so a blind overwrite cannot silently discard someone else's edit. Use it for new files and full rewrites; skip it for small patches where fs.edit's unique-match guard gives you a safety check. Caveat: this replaces content wholesale with no merge \u{2014} there is no partial-write mode."),
         ToolDef::new("fs", "glob", "List files matching a glob pattern (** supported).",
@@ -768,7 +778,7 @@ pub fn builtin_tools() -> Vec<ToolDef> {
         ToolDef::new("fs", "grep", "Regex search over workspace files (line results, capped).",
             json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"}},"required":["pattern"],"additionalProperties":false}))
             .contract("Runs a Rust-regex search over workspace text files and returns up to 200 line matches with 1-based line numbers and 300-character line previews. It scans a single file when `path` names one, otherwise walks the tree (skipping `.git`, `target`, `node_modules`, `.airlock`, and binary-looking files). Use it to locate definitions and call sites before reading the surrounding code. Caveats: an invalid regex is a validation error, results silently stop at the 200-match cap, and it searches content \u{2014} use fs.glob when you only need filenames. Skip it for a single known file; fs.read is exact and cheaper."),
-        ToolDef::new("sh", "run", "Run a shell command: sh.run(cmd, {timeoutMs, async}) or sh.run({cmd,...}). Network-jailed by default unless network:true.",
+        ToolDef::new("sh", "run", "Run a shell command: sh.run(cmd, {timeoutMs, async}) or sh.run({cmd,...}). Host mode isolates the network unless network:true.",
             json!({"anyOf":[
                 {"type":"object","properties":{"cmd":{"type":"string"},"network":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1},"timeoutMs":{"type":"integer","minimum":1},"async":{"type":"boolean"}},"required":["cmd"],"additionalProperties":false},
                 {"type":"array","prefixItems":[{"type":"string"},{"type":"object","properties":{"network":{"type":"boolean"},"timeoutMs":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1},"async":{"type":"boolean"}},"additionalProperties":false}],"minItems":1,"maxItems":2}

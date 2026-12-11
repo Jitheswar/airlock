@@ -34,7 +34,7 @@ const MAX_TURNS: usize = 25;
 
 /// airlock — just run it: `airlock "fix the tests"`, or `airlock` for interactive mode.
 #[derive(Parser)]
-#[command(name = "airlock", version, about = "airlock: one exec tool, zero ambient authority. Usage: airlock \"<prompt>\" — or no args for interactive mode.")]
+#[command(name = "airlock", version, about = "airlock: one exec tool for coding tasks. Usage: airlock \"<prompt>\" — or no args for interactive mode.")]
 struct Cli {
     /// Workspace root
     #[arg(long, global = true, env = "AIRLOCK_ROOT", default_value = ".")]
@@ -55,6 +55,9 @@ struct Cli {
     /// Security boundary: host (isolated, HITL) or external (container, relaxed)
     #[arg(long, global = true, env = "AIRLOCK_BOUNDARY", default_value = "host", value_parser = parse_boundary)]
     boundary: Boundary,
+    /// Run with your OS permissions, unrestricted files and network, and no approval prompts
+    #[arg(long, global = true, conflicts_with = "boundary")]
+    full_access: bool,
     /// Routing tier: heavy | workhorse | bulk (default: from model profile)
     #[arg(long, global = true, env = "AIRLOCK_TIER", value_parser = parse_tier)]
     tier: Option<Tier>,
@@ -350,6 +353,23 @@ struct RunConfig {
     profiles: airlock::profiles::Profiles,
 }
 
+const FULL_ACCESS_NOTICE: &str = "FULL ACCESS · commands run as you, with unrestricted files and network, without approvals";
+
+impl RunConfig {
+    fn access(&mut self, mode: &str) -> anyhow::Result<&'static str> {
+        self.boundary = match mode {
+            "host" => Boundary::Host,
+            "full" => Boundary::FullAccess,
+            _ => anyhow::bail!("Use /access host or /access full"),
+        };
+        Ok(if self.boundary == Boundary::FullAccess {
+            FULL_ACCESS_NOTICE
+        } else {
+            "Host · workspace file tools and host approval policy restored"
+        })
+    }
+}
+
 fn build_run_config(root: &Path, cli: &Cli) -> anyhow::Result<RunConfig> {
     let trust = TrustState::load()?;
     let trusted = trust.is_trusted(root);
@@ -373,7 +393,11 @@ fn build_run_config(root: &Path, cli: &Cli) -> anyhow::Result<RunConfig> {
 
 #[allow(unreachable_code)] // cfg-gated daemon arms diverge on some platforms
 fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if cli.full_access {
+        cli.boundary = Boundary::FullAccess;
+        eprintln!("{FULL_ACCESS_NOTICE}");
+    }
     let root = root_path(&cli)?;
     let vault = Vault::new(Vault::default_dir());
     match &cli.cmd {
@@ -835,7 +859,7 @@ fn ensure_daemon(root: &Path, hitl: &str, boundary: Boundary, socket: &Path) -> 
     let mut stderr = tempfile::tempfile()?;
     let mut child = std::process::Command::new(std::env::current_exe()?)
         .arg("__daemon").arg("--socket").arg(socket).arg("--root").arg(root)
-        .args(["--hitl", hitl, "--boundary", boundary.as_str()])
+        .args(["--hitl", hitl]).args(boundary.child_args())
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
         .stderr(stderr.try_clone()?)
         .spawn()?;

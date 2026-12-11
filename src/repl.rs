@@ -76,6 +76,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/rewind <turn>",
         "undo workspace to a turn snapshot",
     ),
+    ("access", "/access [host|full]", "show or switch access for this process"),
     ("status", "/status", "git status"),
     ("diff", "/diff", "git diffstat"),
     (
@@ -123,6 +124,7 @@ struct SlashHelper {
 fn completion_items(root: &Path, cmd: &str) -> Vec<String> {
     match cmd {
         "model" | "login" => provider_choices(),
+        "access" => vec!["host".into(), "full".into()],
         "resume" => airlock::kv::list_sessions(root).unwrap_or_else(|e| {
             eprintln!("{e}");
             Vec::new()
@@ -195,6 +197,7 @@ pub(super) fn run(
     use rustyline::error::ReadlineError;
     use std::io::IsTerminal as _;
 
+    let mut cfg = cfg.clone();
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut store = open_default_session(root, fresh)?;
     let mut providers = providers_in.to_vec();
@@ -231,7 +234,8 @@ pub(super) fn run(
         } else if !input.is_empty() {
             "… ".into()
         } else {
-            format!("{} › ", status_label(&providers, vault, &cfg.profiles))
+            let badge = if cfg.boundary == super::Boundary::FullAccess { "FULL ACCESS · " } else { "" };
+            format!("{badge}{} › ", status_label(&providers, vault, &cfg.profiles))
         };
         let line = match editor.readline(&prompt) {
             Ok(line) => line,
@@ -300,6 +304,11 @@ pub(super) fn run(
                         store = s;
                     }
                     Err(e) => outln!("resume failed: {e}"),
+                },
+                "access" if arg.is_empty() => outln!("Access {} · /access host or /access full", cfg.boundary.as_str()),
+                "access" => match cfg.access(arg) {
+                    Ok(message) => outln!("{message}"),
+                    Err(error) => eprintln!("{error}"),
                 },
                 "providers" => print_providers(vault),
                 "model" => {
@@ -407,7 +416,7 @@ pub(super) fn run(
         }
         match run_turns_observed(
             root,
-            cfg,
+            &cfg,
             store.clone(),
             input,
             &providers,

@@ -30,6 +30,23 @@ impl Workspace {
         })
     }
 
+    /// Resolve an explicit file using the operator's OS permissions. Reuse
+    /// the same atomic writer and stale-read ledger in both modes.
+    pub fn ambient_file(root: &Path, path: &str, create: bool) -> TResult<(Self, PathBuf)> {
+        let requested = root.join(path);
+        let target = match requested.canonicalize() {
+            Ok(path) => path,
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => requested,
+            Err(e) => return Err(io_error(&requested, e)),
+        };
+        let parent = target.parent().ok_or_else(|| blocked(&target))?;
+        let name = target.file_name().ok_or_else(|| blocked(&target))?;
+        if create {
+            std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+        }
+        Ok((Self::open(parent)?, name.into()))
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

@@ -67,11 +67,11 @@ pub fn turn(
     let exe = std::env::current_exe().map_err(error)?;
     let temporary = tempfile::tempdir().map_err(error)?;
     let config = temporary.path().join("mcp.json");
-    let cfg = json!({"mcpServers": {"airlock": {
-        "command": exe,
-        "args": ["__mcp-serve", "--root", &workspace.to_string_lossy(), "--session", &session.id,
-                 "--hitl", if hitl == "prompt" { "deny" } else { hitl }, "--boundary", boundary.as_str()],
-    }}});
+    let workspace_path = workspace.to_string_lossy();
+    let mut args = vec!["__mcp-serve", "--root", &workspace_path, "--session", &session.id,
+        "--hitl", if hitl == "prompt" { "deny" } else { hitl }];
+    args.extend_from_slice(boundary.child_args());
+    let cfg = json!({"mcpServers": {"airlock": {"command": exe, "args": args}}});
     std::fs::write(&config, cfg.to_string()).map_err(error)?;
 
     let turn = history

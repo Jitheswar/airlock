@@ -27,6 +27,7 @@ enum Entry {
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Choose provider or model"),
+    ("/access", "Change access for this process"),
     ("/tier", "Choose routing tier"),
     ("/effort", "Choose reasoning effort"),
     ("/resume", "Open a saved session"),
@@ -57,6 +58,7 @@ struct Screen {
     editing_approval: bool,
     scroll: Option<u16>,
     expanded: bool,
+    full_access: bool,
     selected: usize,
     picker: Option<Picker>,
     login: Option<String>,
@@ -199,7 +201,13 @@ impl Screen {
                             .is_some_and(|cli| cli.starts_with(filter))
                 })
                 .map(|option| {
-                    let description = if matches!(picker.command.as_str(), "/login" | "/model") {
+                    let description = if picker.command == "/access" {
+                        if option == "full" {
+                            "No approvals · unrestricted files and network"
+                        } else {
+                            "Workspace file tools · host policy"
+                        }
+                    } else if matches!(picker.command.as_str(), "/login" | "/model") {
                         match subscription_of_spec(option) {
                             Some(_) => "Claude Code subscription",
                             None => "API key",
@@ -396,6 +404,14 @@ impl Screen {
         );
         frame.render_widget(
             Paragraph::new(Line::from(vec![
+                Span::styled(
+                    if self.full_access {
+                        "FULL ACCESS · "
+                    } else {
+                        ""
+                    },
+                    bold,
+                ),
                 Span::styled(safe(model), bold),
                 Span::raw(format!("  ·  {activity}  ·  {numbers}  ·  Ctrl+P")),
             ])),
@@ -499,6 +515,7 @@ fn event_loop(
     vault: &Vault,
 ) -> anyhow::Result<()> {
     let mut screen = Screen {
+        full_access: cfg.boundary == Boundary::FullAccess,
         entries: transcript(&store)?,
         ..Screen::default()
     };
@@ -738,6 +755,7 @@ impl Workspace<'_> {
         if arg.is_empty() {
             let options = match cmd {
                 "/model" | "/login" => provider_choices(),
+                "/access" => ["host", "full"].map(String::from).to_vec(),
                 "/tier" => ["auto", "heavy", "workhorse", "bulk"]
                     .map(String::from)
                     .to_vec(),
@@ -786,6 +804,12 @@ impl Workspace<'_> {
                 }
                 *self.providers = vec![arg.to_owned()];
                 screen.message("Model", arg);
+            }
+            "/access" => {
+                let message = self.cfg.access(arg)?;
+                screen.full_access = self.cfg.boundary == Boundary::FullAccess;
+                screen.allowed.clear();
+                screen.message("Access", message);
             }
             "/tier" => {
                 self.cfg.tier = if arg == "auto" {
@@ -848,8 +872,9 @@ impl Workspace<'_> {
                 screen.message(
                     "Session",
                     format!(
-                        "{}\n{}\n{}",
+                        "{}\nAccess {}\n{}\n{}",
                         self.store.id,
+                        self.cfg.boundary.as_str(),
                         self.root.display(),
                         state.trim()
                     ),

@@ -244,7 +244,10 @@ impl Runner {
         broker.set_context_manager(cm.clone());
         self.store.append("user", json!({"text": prompt}))?;
         let mut history = events_to_history(&self.store.read_all()?);
-        let signatures = self.signatures_for_prompt();
+        let mut signatures = self.signatures_for_prompt();
+        if self.boundary == Boundary::FullAccess {
+            signatures.push("Full access: shell runs as the user with network and no approval. Explicit file paths may leave the workspace. Rewind covers only eligible workspace files.".into());
+        }
         let mut clock = TurnClock::new(self.deadline_ms);
         let start_turn = events.iter().filter_map(|e| {
             matches!(e.kind.as_str(), "snapshot" | "tool").then(|| e.data["turn"].as_u64()).flatten()

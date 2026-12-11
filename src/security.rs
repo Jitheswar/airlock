@@ -1,4 +1,4 @@
-//! Dual security boundary mode.
+//! Execution boundaries. Full access is an explicit operator choice.
 //!
 //! `host` (default): full QuickJS isolation, CaMeL provenance tainting,
 //! `unshare --net`, and HITL gates — for running on the user's own OS.
@@ -14,6 +14,7 @@ pub enum Boundary {
     #[default]
     Host,
     External,
+    FullAccess,
 }
 
 impl Boundary {
@@ -24,7 +25,14 @@ impl Boundary {
             _ => None,
         }
     }
-    pub fn as_str(&self) -> &'static str { match self { Self::Host => "host", Self::External => "external" } }
+    pub fn as_str(&self) -> &'static str { match self { Self::Host => "host", Self::External => "external", Self::FullAccess => "full" } }
+    pub fn child_args(self) -> &'static [&'static str] {
+        match self {
+            Self::FullAccess => &["--full-access"],
+            Self::Host => &["--boundary", "host"],
+            Self::External => &["--boundary", "external"],
+        }
+    }
     pub fn hitl_enabled(&self) -> bool { *self == Self::Host }
     pub fn network_jail(&self) -> bool { *self == Self::Host }
     /// Host mode escalates obviously destructive shell commands to HITL even

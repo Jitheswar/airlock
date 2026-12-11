@@ -81,6 +81,7 @@ Press `/` or Ctrl+P for commands. Type to filter, use the arrow keys to select, 
 
 | Command | Action |
 | --- | --- |
+| `/access` | Choose host or full access for this process |
 | `/model`, `/tier`, `/effort` | Choose the model and routing settings |
 | `/new`, `/resume` | Start a conversation or pick a saved session |
 | `/rewind` | Pick a snapshot and confirm the workspace restore |
@@ -93,9 +94,17 @@ Use `airlock repl` for a line-oriented session or to feed slash commands through
 
 From a second terminal in the same workspace, use `airlock steer "Focus on the parser tests"` to queue a note for the latest session. API sessions pick up the note at the next model turn. Use `airlock sessions` to find an ID and `airlock steer --session SESSION_ID "…"` to target a specific conversation. Set `--deadline-secs` to bound a prompt run.
 
+## Full access
+
+Use `airlock --full-access` to start a session, or `airlock --full-access "your prompt"` for a single request. In a session, choose `/access` or type `/access full`. Switch back with `/access host`. The choice lasts for this process. Starting Airlock again uses your normal defaults.
+
+**Full access lets the model run commands as your OS user without approval or network isolation.** File reads, writes and edits accept paths outside the workspace, including protected files. Use this mode only with trusted inputs. Switching back affects future calls. It cannot undo changes or stop previously launched processes. Rewind covers eligible workspace files only.
+
+QuickJS still evaluates the JavaScript tool calls. Shell commands run directly on the host. Timeouts, output limits, atomic file writes and stale-edit checks still apply.
+
 ## Workspace boundaries
 
-- **JavaScript and file tools.** QuickJS has no direct filesystem, network, or environment access. File tools stay within the workspace, skip symlinks in searches, and block protected paths such as `.env`, `.git`, and key files. Writes are atomic and detect changes since the session last read a file.
+- **JavaScript and file tools.** QuickJS has no direct filesystem, network, or environment access. In host and external modes, file tools stay within the workspace, skip symlinks in searches, and block protected paths such as `.env`, `.git`, and key files. Writes are atomic and detect changes since the session last read a file.
 - **Shell commands.** The default host policy requires a Linux network namespace for offline commands and routes network-enabled calls through approval unless trusted policy pre-authorizes them. Shell commands still run with your OS user's filesystem permissions. When a container or VM provides the isolation, use `--boundary external` to delegate containment and approval to that environment.
 - **Git snapshots.** Model tool turns snapshot eligible workspace files in Git. Rewind restores those files while preserving your Git index and session data. It can remove files created since the snapshot. Protected paths and ignored untracked files are excluded.
 - **Workspace policy.** Run `airlock trust` to enable workspace profiles and policy. Airlock reads policy buckets from `.harness.toml` and corresponding headings in `AGENTS.md`. Trust also covers child directories.
