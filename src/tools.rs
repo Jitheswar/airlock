@@ -649,17 +649,17 @@ fn seg_match(pat: &str, s: &str) -> bool {
     let t: Vec<char> = s.chars().collect();
     seg_rec(&p, 0, &t, 0)
 }
-fn seg_rec(p: &[char], mut pi: usize, t: &[char], mut ti: usize) -> bool {
-    while pi < p.len() {
-        match p[pi] {
+fn seg_rec(p: &[char], mut pidx: usize, t: &[char], mut ti: usize) -> bool {
+    while pidx < p.len() {
+        match p[pidx] {
             '*' => {
-                while pi < p.len() && p[pi] == '*' { pi += 1; }
-                if pi == p.len() { return true; }
-                for k in ti..=t.len() { if seg_rec(p, pi, t, k) { return true; } }
+                while pidx < p.len() && p[pidx] == '*' { pidx += 1; }
+                if pidx == p.len() { return true; }
+                for k in ti..=t.len() { if seg_rec(p, pidx, t, k) { return true; } }
                 return false;
             }
-            '?' => { if ti >= t.len() { return false; } pi += 1; ti += 1; }
-            c => { if ti >= t.len() || t[ti] != c { return false; } pi += 1; ti += 1; }
+            '?' => { if ti >= t.len() { return false; } pidx += 1; ti += 1; }
+            c => { if ti >= t.len() || t[ti] != c { return false; } pidx += 1; ti += 1; }
         }
     }
     ti == t.len()

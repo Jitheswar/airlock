@@ -113,7 +113,7 @@ download_raw() { # download_raw <url> <dest>
 }
 
 # ---------------------------------------------------------------------------
-# Spinner (download / build progress, like Pi's installer)
+# Spinner (download / build progress)
 # ---------------------------------------------------------------------------
 SPIN_PID=""
 finish_spinner() {
@@ -358,7 +358,7 @@ uninstall_managed() {
 }
 
 # ---------------------------------------------------------------------------
-# PATH helpers (offer to add BIN_DIR to your shell profile, Pi-style)
+# PATH helpers (offer to add BIN_DIR to your shell profile)
 # ---------------------------------------------------------------------------
 shell_config_file() {
   case "$(basename "${SHELL:-sh}")" in

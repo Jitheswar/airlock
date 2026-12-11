@@ -1,6 +1,6 @@
 # 🔒 airlock
 
-**An AI coding agent that lives in your terminal — like Claude Code, Codex, or Pi, in one small binary.**
+**An AI coding agent that lives in your terminal — like Claude Code or Codex, in one small binary.**
 
 You run it inside your project, ask for what you want, and watch it read
 files, make edits, and run commands — with you approving anything risky,
@@ -28,11 +28,11 @@ curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/Jitheswar
 irm https://raw.githubusercontent.com/Jitheswar/airlock/main/install.ps1 | iex
 ```
 
-Both installers follow the same careful recipe (inspired by Pi's):
+Both installers follow the same careful recipe:
 
 1. run preflight checks (platform, tar, download tool) and show them to you,
 2. if airlock is already installed, offer **install / reinstall / uninstall**
-   right in your terminal,
+   right in your terminal (single keypress — no Enter needed),
 3. download the prebuilt binary for your platform from the latest
    [release](https://github.com/Jitheswar/airlock/releases), **verify its
    SHA-256 checksum**, and smoke-test it with `--version` *before* it goes live,
@@ -50,10 +50,11 @@ Prefer building yourself?
 `git clone https://github.com/Jitheswar/airlock.git && cd airlock && cargo install --path . --locked`
 does the same thing.
 
-Uninstall anytime: re-run the installer and choose uninstall
-(`AIRLOCK_UNINSTALL=1` on macOS/Linux; the `Uninstall-Airlock` function in
-the same PowerShell session on Windows). Your config and workspace sessions
-are left untouched.
+Uninstall anytime: re-run the installer and press `u` — one keypress, no
+Enter — and each removal step animates with a spinner and a ✓, just like
+install. (`AIRLOCK_UNINSTALL=1` on macOS/Linux; the `Uninstall-Airlock`
+function in the same PowerShell session on Windows.) Your config and
+workspace sessions are left untouched.
 
 ## 🔄 Updating
 
