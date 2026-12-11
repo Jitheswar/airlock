@@ -185,6 +185,15 @@ impl Screen {
         }
     }
 
+    fn paste(&mut self, text: &str) {
+        if self.rewind.is_some() || (!self.approvals.is_empty() && !self.editing_approval) {
+            return;
+        }
+        self.selected = 0;
+        let cleaned = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.input.push_str(&safe(&cleaned));
+    }
+
     fn choices(&self) -> Vec<(&str, &str)> {
         if self.login.is_some() || self.rewind.is_some() {
             return Vec::new();
@@ -480,6 +489,25 @@ fn start_turn(
     })
 }
 
+fn enter_terminal() -> std::io::Result<()> {
+    crossterm::terminal::enable_raw_mode()?;
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::EnterAlternateScreen,
+        event::EnableBracketedPaste
+    )
+}
+
+fn leave_terminal() -> std::io::Result<()> {
+    let paste = crossterm::execute!(
+        std::io::stdout(),
+        event::DisableBracketedPaste,
+        crossterm::cursor::Show
+    );
+    ratatui::try_restore()?;
+    paste
+}
+
 pub(super) fn run(
     root: &Path,
     cfg: &RunConfig,
@@ -489,19 +517,28 @@ pub(super) fn run(
 ) -> anyhow::Result<()> {
     let store = open_default_session(root, fresh)?;
     let model = repl::status_label(providers, vault, &cfg.profiles);
-    let mut terminal = ratatui::try_init()?;
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = leave_terminal();
+        previous(info);
+    }));
     let mut cfg = cfg.clone();
     cfg.stream = true;
-    let result = event_loop(
-        &mut terminal,
-        root,
-        cfg,
-        providers.to_vec(),
-        store,
-        model,
-        vault,
-    );
-    ratatui::try_restore()?;
+    let result = (|| {
+        enter_terminal()?;
+        let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        event_loop(
+            &mut terminal,
+            root,
+            cfg,
+            providers.to_vec(),
+            store,
+            model,
+            vault,
+        )
+    })();
+    leave_terminal()?;
     result
 }
 
@@ -553,7 +590,7 @@ fn event_loop(
         dirty = true;
         let key = match event::read()? {
             Event::Paste(text) => {
-                screen.input.push_str(&safe(&text));
+                screen.paste(&text);
                 continue;
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
@@ -680,9 +717,10 @@ fn event_loop(
                         if let Some(("/login", arg)) = text.split_once(char::is_whitespace) {
                             let spec = arg.trim();
                             if subscription_of_spec(spec).is_some() && screen.started.is_none() {
-                                ratatui::try_restore()?;
+                                leave_terminal()?;
                                 let result = subscription_login(spec);
-                                *terminal = ratatui::try_init()?;
+                                enter_terminal()?;
+                                terminal.clear()?;
                                 if let Err(e) = result {
                                     screen.message("Login", e.to_string());
                                     continue;
@@ -924,6 +962,30 @@ fn transcript(store: &SessionStore) -> anyhow::Result<Vec<Entry>> {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn paste_is_text_and_cannot_answer_approvals_or_rewinds() {
+        let mut screen = Screen::default();
+        screen.paste("review\r\n/access full\r/quit");
+        assert_eq!(screen.take_input(), "review\n/access full\n/quit");
+        screen.rewind = Some(0);
+        screen.paste("y");
+        assert!(screen.input.is_empty());
+        screen.rewind = None;
+        let (reply, answer) = mpsc::channel();
+        screen.update(Update::Approval(
+            HitlRequest {
+                tool: "fs.write".into(),
+                args_summary: "{}".into(),
+                reason: "edit".into(),
+                tainted: true,
+            },
+            reply,
+        ));
+        screen.paste("a\ny");
+        assert!(screen.input.is_empty());
+        assert!(answer.try_recv().is_err());
+    }
 
     #[test]
     fn both_pickers_surface_subscription_and_accept_cli_name() {
