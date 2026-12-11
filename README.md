@@ -58,6 +58,8 @@ git diff | airlock --provider openai:gpt-5
 
 Run `airlock providers` to see available providers and credential status. Set the corresponding environment variable, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, to override a stored credential. Airlock uses Linux Secret Service when available and an encrypted file otherwise. Repeat `--provider` to set failover order. A compatible endpoint can use the `provider:model:base-url` form.
 
+Run `airlock login` to see subscriptions and API providers. Choose `sub:claude` in `/login` to sign in through Claude Code and switch this session to your subscription. From the shell use `airlock login sub:claude`. Claude Code manages the login. Airlock does not store a subscription token.
+
 If you already use Claude Code, `airlock --provider sub:claude` starts an interactive bridge session. For one prompt, use `airlock bridge claude "Summarize this project"`. Claude Code uses its own login and Airlock serves the workspace tool over MCP. The stdio bridge denies requests that need an interactive Airlock approval.
 
 ## Sessions and controls
@@ -71,7 +73,7 @@ Press `/` or Ctrl+P for commands. Type to filter, use the arrow keys to select, 
 | `/model`, `/tier`, `/effort` | Choose the model and routing settings |
 | `/new`, `/resume` | Start a conversation or pick a saved session |
 | `/rewind` | Pick a snapshot and confirm the workspace restore |
-| `/login`, `/trust` | Save a provider key or load trusted workspace settings |
+| `/login`, `/trust` | Sign in, save a provider key, or load trusted workspace settings |
 | `/status`, `/clear`, `/quit` | Inspect the workspace, clear the view, or exit |
 
 Page Up pauses following, End returns to the latest output, and F2 toggles tool details. During a turn, enter a note to steer the next step. At an approval, press Y to approve, N to deny, A to allow the same action for the session, or E to send a replacement instruction.

@@ -83,8 +83,8 @@ enum Cmd {
         #[arg(long)]
         daemon: Option<PathBuf>,
     },
-    /// Save a provider API key (OS keychain): airlock login anthropic
-    Login { provider: String },
+    /// Sign in with a subscription (sub:claude) or save an API key (anthropic)
+    Login { provider: Option<String> },
     /// Show providers and which ones are configured
     Providers,
     /// Update airlock to the latest version (--check only reports)
@@ -308,7 +308,18 @@ fn ensure_provider_interactive(vault: &Vault, providers: &mut Vec<String>) -> bo
     }
 }
 
+fn provider_choices() -> Vec<String> {
+    SUBSCRIPTIONS.iter().map(|(cli, _)| format!("sub:{cli}"))
+        .chain(provider::catalogue().iter().map(|p| p.id.to_owned())).collect()
+}
+
 fn print_providers(vault: &Vault) {
+    outln!("Subscriptions");
+    for (cli, label) in SUBSCRIPTIONS {
+        let state = if cli_installed(cli) { "installed" } else { "not installed" };
+        outln!("{:<12} {:<13} {}", format!("sub:{cli}"), state, label);
+    }
+    outln!("\nAPI keys");
     outln!("{:<12} {:<13} Default model", "Provider", "Credential");
     for p in provider::catalogue() {
         let state = if std::env::var(p.env_var).is_ok_and(|key| !key.trim().is_empty()) {
@@ -322,7 +333,7 @@ fn print_providers(vault: &Vault) {
         };
         outln!("{:<12} {:<13} {}", p.id, state, p.default_model);
     }
-    outln!("{:<12} {}", "sub:claude", if cli_installed(airlock::bridge::CLI) { "Claude Code available" } else { "Claude Code unavailable" });
+
 }
 
 /// Resolved run-wide configuration shared by one-shot, resume, and REPL turns.
@@ -376,7 +387,18 @@ fn run() -> anyhow::Result<()> {
             for s in airlock::kv::list_sessions(&root)? { outln!("{s}"); }
             Ok(())
         }
-        Some(Cmd::Login { provider: pid }) => login(&vault, pid),
+        Some(Cmd::Login { provider }) => {
+            if let Some(pid) = provider { return login(&vault, pid); }
+            print_providers(&vault);
+            if std::io::stdin().is_terminal() {
+                let choice = airlock::prompt_reply("Subscription or API provider: ", false)?
+                    .ok_or_else(|| anyhow::anyhow!("Login cancelled"))?;
+                login(&vault, choice.trim())?;
+            } else {
+                outln!("Run airlock login <provider>, e.g. airlock login sub:claude");
+            }
+            Ok(())
+        }
         Some(Cmd::Logout { provider: pid }) => {
             vault.delete(pid).map_err(|e| anyhow::anyhow!(e))?;
             outln!("removed {pid} credential");
@@ -541,7 +563,22 @@ fn run() -> anyhow::Result<()> {
     }
 }
 
+fn subscription_login(spec: &str) -> anyhow::Result<()> {
+    let cli = subscription_of_spec(spec).ok_or_else(|| anyhow::anyhow!("Unknown subscription {spec}"))?;
+    anyhow::ensure!(cli_installed(cli), "Install Claude Code, then run airlock login {spec}");
+    let dir = tempfile::tempdir()?;
+    let status = airlock::bridge::command().current_dir(dir.path())
+        .args(["auth", "login", "--claudeai"]).status()?;
+    anyhow::ensure!(status.success(), "{cli} sign-in failed ({status})");
+    Ok(())
+}
+
 fn login(vault: &Vault, pid: &str) -> anyhow::Result<()> {
+    if pid.starts_with("sub:") {
+        subscription_login(pid)?;
+        outln!("Signed in. Use airlock --provider {pid}");
+        return Ok(());
+    }
     let info = provider::provider_info(pid).ok_or_else(|| anyhow::anyhow!("unknown provider {pid} — try `airlock providers`"))?;
     let key = if let Ok(key) = std::env::var(info.env_var) {
         key

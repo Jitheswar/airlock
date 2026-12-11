@@ -10,6 +10,22 @@ use std::time::Duration;
 
 pub const CLI: &str = "claude";
 
+/// Subscription turns must not silently bill an inherited API credential.
+pub fn command() -> Command {
+    let mut cmd = Command::new(CLI);
+    for name in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 pub fn turn(
     workspace: &Path,
     session: &SessionStore,
@@ -65,7 +81,7 @@ pub fn turn(
         .map_or(0, |n| n.saturating_add(1));
     crate::session::git_snapshot(workspace, session, turn)?;
     session.append("user", json!({"text": prompt}))?;
-    let mut command = Command::new(CLI);
+    let mut command = command();
     command.current_dir(temporary.path()).stdin(input)
         .args(["--print", "--no-session-persistence", "--no-chrome", "--disable-slash-commands",
                "--setting-sources", "", "--settings", r#"{"disableAllHooks":true}"#,

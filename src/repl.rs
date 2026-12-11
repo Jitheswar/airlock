@@ -2,7 +2,7 @@ use super::{
     bold, dim, ensure_provider_interactive, login, open_default_session, paint, print_notice,
     print_providers, provider_configured, run_turns_observed, select_provider, session_steering,
     subscription_for, Broker, RunConfig, Sandbox, SandboxLimits, SessionStore, TrustState, Vault,
-    MAX_TURNS, SUBSCRIPTIONS,
+    MAX_TURNS, provider_choices, subscription_of_spec,
 };
 use airlock::provider;
 use airlock::session::git_rewind;
@@ -88,7 +88,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/model [provider[:model]]",
         "switch provider (logs in inline if needed)",
     ),
-    ("login", "/login <provider>", "save a provider API key"),
+    ("login", "/login <provider>", "sign in with a subscription or save an API key"),
     ("update", "/update", "update airlock to the latest version"),
     ("exec", "/exec <code>", "run sandbox JS directly, no LLM"),
     (
@@ -122,18 +122,7 @@ struct SlashHelper {
 
 fn completion_items(root: &Path, cmd: &str) -> Vec<String> {
     match cmd {
-        "model" => {
-            let mut v: Vec<String> = provider::catalogue()
-                .iter()
-                .map(|p| p.id.to_string())
-                .collect();
-            v.extend(SUBSCRIPTIONS.iter().map(|(cli, _)| format!("sub:{cli}")));
-            v
-        }
-        "login" => provider::catalogue()
-            .iter()
-            .map(|p| p.id.to_string())
-            .collect(),
+        "model" | "login" => provider_choices(),
         "resume" => airlock::kv::list_sessions(root).unwrap_or_else(|e| {
             eprintln!("{e}");
             Vec::new()
@@ -339,9 +328,11 @@ pub(super) fn run(
                 "login" => {
                     if arg.is_empty() {
                         print_providers(vault);
-                        outln!("usage: /login <provider>   ·   /model <provider> switches and logs in together");
+                        outln!("usage: /login sub:claude or /login <API provider>");
                     } else if let Err(e) = login(vault, arg) {
                         eprintln!("{e}");
+                    } else if subscription_of_spec(arg).is_some() {
+                        providers = vec![arg.to_owned()];
                     }
                 }
                 "steer" => {

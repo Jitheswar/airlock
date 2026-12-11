@@ -34,7 +34,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/rewind", "Restore a workspace snapshot"),
     ("/status", "Show session and workspace status"),
     ("/trust", "Trust workspace configuration"),
-    ("/login", "Save a provider API key"),
+    ("/login", "Sign in with subscription or API key"),
     ("/clear", "Clear the transcript view"),
     ("/quit", "Exit Airlock"),
 ];
@@ -192,8 +192,23 @@ impl Screen {
             return picker
                 .options
                 .iter()
-                .filter(|option| option.starts_with(filter))
-                .map(|option| (option.as_str(), ""))
+                .filter(|option| {
+                    option.starts_with(filter)
+                        || option
+                            .strip_prefix("sub:")
+                            .is_some_and(|cli| cli.starts_with(filter))
+                })
+                .map(|option| {
+                    let description = if matches!(picker.command.as_str(), "/login" | "/model") {
+                        match subscription_of_spec(option) {
+                            Some(_) => "Claude Code subscription",
+                            None => "API key",
+                        }
+                    } else {
+                        ""
+                    };
+                    (option.as_str(), description)
+                })
                 .collect();
         }
         if filter.starts_with('/') && !filter.contains(char::is_whitespace) {
@@ -643,6 +658,22 @@ fn event_loop(
                     }
                     "/" | "/help" => screen.input = "/".into(),
                     text if text.starts_with('/') => {
+                        // Hand the real terminal to the vendor for browser sign-in.
+                        let mut selection = None;
+                        if let Some(("/login", arg)) = text.split_once(char::is_whitespace) {
+                            let spec = arg.trim();
+                            if subscription_of_spec(spec).is_some() && screen.started.is_none() {
+                                ratatui::try_restore()?;
+                                let result = subscription_login(spec);
+                                *terminal = ratatui::try_init()?;
+                                if let Err(e) = result {
+                                    screen.message("Login", e.to_string());
+                                    continue;
+                                }
+                                selection = Some(format!("/model {spec}"));
+                            }
+                        }
+                        let text = selection.as_deref().unwrap_or(text);
                         let mut workspace = Workspace {
                             root,
                             cfg: &mut cfg,
@@ -706,16 +737,7 @@ impl Workspace<'_> {
         }
         if arg.is_empty() {
             let options = match cmd {
-                "/model" | "/login" => {
-                    let mut names: Vec<_> = provider::catalogue()
-                        .iter()
-                        .map(|p| p.id.to_owned())
-                        .collect();
-                    if cmd == "/model" {
-                        names.push("sub:claude".to_owned());
-                    }
-                    names
-                }
+                "/model" | "/login" => provider_choices(),
                 "/tier" => ["auto", "heavy", "workhorse", "bulk"]
                     .map(String::from)
                     .to_vec(),
@@ -747,10 +769,10 @@ impl Workspace<'_> {
         }
         match cmd {
             "/model" => {
-                if arg == "sub:claude" {
+                if let Some(cli) = subscription_of_spec(arg) {
                     anyhow::ensure!(
-                        cli_installed(airlock::bridge::CLI),
-                        "Claude Code is unavailable"
+                        cli_installed(cli),
+                        "Install Claude Code, then use /login {arg}"
                     );
                 } else {
                     let id = arg.split(':').next().unwrap_or("");
@@ -877,6 +899,25 @@ fn transcript(store: &SessionStore) -> anyhow::Result<Vec<Entry>> {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn both_pickers_surface_subscription_and_accept_cli_name() {
+        for command in ["/login", "/model"] {
+            let mut screen = Screen {
+                picker: Some(Picker {
+                    command: command.into(),
+                    options: provider_choices(),
+                }),
+                ..Screen::default()
+            };
+            assert_eq!(
+                screen.choices()[0],
+                ("sub:claude", "Claude Code subscription")
+            );
+            screen.input = "cla".into();
+            assert_eq!(screen.take_input(), format!("{command} sub:claude"));
+        }
+    }
 
     #[test]
     fn palette_filters_and_keeps_custom_model_specs() {
