@@ -454,10 +454,18 @@ pub fn bridge_command(cli: &str, mcp_config: &Path, prompt: &str, server_bin: &s
 }
 
 pub fn write_bridge_mcp_config(dir: &Path, server_bin: &str, root: &Path) -> TResult<PathBuf> {
+    write_bridge_mcp_config_with_hitl(dir, server_bin, root, "deny")
+}
+
+/// Bridge MCP config carrying the caller's HITL policy so the spawned
+/// `__mcp-serve` enforces the same approval stance as the parent session
+/// (its stdin is protocol, so interactive prompting is impossible there;
+/// "deny" fails closed on tainted mutations).
+pub fn write_bridge_mcp_config_with_hitl(dir: &Path, server_bin: &str, root: &Path, hitl: &str) -> TResult<PathBuf> {
     std::fs::create_dir_all(dir).map_err(|e| ToolError::new("io", e.to_string()))?;
     let cfg = json!({"mcpServers": {"airlock": {
         "command": server_bin,
-        "args": ["__mcp-serve", "--root", root.to_string_lossy()],
+        "args": ["__mcp-serve", "--root", root.to_string_lossy(), "--hitl", hitl],
     }}});
     let p = dir.join("bridge-mcp.json");
     std::fs::write(&p, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| ToolError::new("io", e.to_string()))?;

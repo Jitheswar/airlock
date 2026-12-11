@@ -116,9 +116,9 @@ enum Cmd {
     Sessions,
     #[command(hide = true)]
     Logout { provider: String },
-    #[command(hide = true)]
+    /// Sign in to Muse subscription via OAuth device flow
     CopilotLogin,
-    #[command(hide = true)]
+    /// Run one prompt through a subscription CLI (claude|codex|opencode) via the one-tool MCP bridge — uses that CLI's own login, no API key
     Bridge { cli: String, prompt: String, #[arg(long)] session: Option<String> },
     /// Internal: one-tool MCP server over stdio (used by the subscription CLI bridge)
     #[command(name = "__mcp-serve", hide = true)]
@@ -162,14 +162,72 @@ fn provider_configured(vault: &Vault, pid: &str) -> bool {
         .map(|i| std::env::var(i.env_var).is_ok()).unwrap_or(false)
 }
 
+/// Subscription CLIs reachable through the bridge (Lane 3): the CLI's
+/// own login is the credential — no API key. (id, display label)
+const SUBSCRIPTIONS: &[(&str, &str)] = &[
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("opencode", "OpenCode"),
+];
+
+/// Parse a `sub:<cli>` provider spec into its bridge CLI id.
+fn subscription_of_spec(spec: &str) -> Option<&'static str> {
+    let cli = spec.strip_prefix("sub:")?;
+    SUBSCRIPTIONS.iter().find(|(id, _)| *id == cli).map(|(id, _)| *id)
+}
+
+fn cli_installed(name: &str) -> bool {
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|dir| {
+        exts.iter().any(|ext| dir.join(format!("{name}{ext}")).is_file())
+    })
+}
+
+fn any_api_configured(vault: &Vault) -> bool {
+    provider::catalogue().iter().any(|p| provider_configured(vault, p.id))
+}
+
+fn any_subscription_installed() -> bool {
+    SUBSCRIPTIONS.iter().any(|(cli, _)| cli_installed(cli))
+}
+
+/// Resolve the subscription CLI for a turn: an explicit `sub:<cli>` spec
+/// always wins; with no explicit provider and no API key configured, the
+/// first installed subscription CLI is the fallback (so a machine with
+/// Claude Code signed in works with zero airlock login).
+fn subscription_for(providers: &[String], vault: &Vault) -> Option<&'static str> {
+    if let Some(first) = providers.first() {
+        return subscription_of_spec(first);
+    }
+    if any_api_configured(vault) { return None; }
+    SUBSCRIPTIONS.iter().find(|(cli, _)| cli_installed(cli)).map(|(cli, _)| *cli)
+}
+
 fn specs_configured(vault: &Vault, specs: &[String]) -> bool {
     if specs.is_empty() {
-        provider::catalogue().iter().any(|p| provider_configured(vault, p.id))
+        any_api_configured(vault) || any_subscription_installed()
     } else {
         specs.iter().any(|sp| {
-            let pid = sp.split(':').next().unwrap_or("").trim();
-            provider_configured(vault, pid)
+            if let Some(cli) = subscription_of_spec(sp) {
+                cli_installed(cli)
+            } else {
+                let pid = sp.split(':').next().unwrap_or("").trim();
+                provider_configured(vault, pid)
+            }
         })
+    }
+}
+
+/// Subscription "login": there is no key to store — the CLI carries its
+/// own session. Verify the CLI is present and point at its sign-in.
+fn login_for_subscription(cli: &str) -> bool {
+    if cli_installed(cli) {
+        println!("  {} {cli} found on PATH — uses your existing {cli} login, no API key needed (run `{cli}` once if it asks you to sign in).", paint("32", "✓"));
+        true
+    } else {
+        println!("  {} {cli} is not on PATH — install it and sign in there first, then /model sub:{cli} again.", paint("33", "!"));
+        false
     }
 }
 
@@ -181,6 +239,7 @@ fn specs_configured(vault: &Vault, specs: &[String]) -> bool {
 /// Non-TTY falls back to a plain cooked read.
 fn prompt_line(prompt: &str) -> Option<String> {
     use std::io::IsTerminal as _;
+    #[allow(unused_variables)] // only consumed by the cfg(unix) branch below
     let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     #[cfg(unix)]
     if tty {
@@ -240,6 +299,9 @@ fn login_for_provider(vault: &Vault, pid: &str) -> bool {
         return true;
     }
     println!("  {} to use {pid}, first save its credential (stored in your OS keychain/vault, never shown to the model).", dim("log in:"));
+    if pid == "copilot" {
+        println!("  {}", dim("tip: `airlock copilot-login` runs the OAuth device flow instead of pasting a token."));
+    }
     println!("  {}", dim(&format!("get a key at the provider, then paste it below — or press Enter to skip (Ctrl-C cancels) and set {} yourself.", info.env_var)));
     let key = match prompt_line(&format!("  {} API key: ", pid)) {
         Some(k) => k,
@@ -272,22 +334,35 @@ fn ensure_provider_interactive(vault: &Vault, providers: &mut Vec<String>) -> bo
         let have = if provider_configured(vault, p.id) { paint("32", "key ✓") } else { dim("key —") };
         println!("  {}. {:12} model={:26} {} env={}", i + 1, p.id, p.default_model, have, p.env_var);
     }
+    println!("  {}", dim("subscriptions — no API key, uses the CLI's own login:"));
+    for (j, (cli, label)) in SUBSCRIPTIONS.iter().enumerate() {
+        let have = if cli_installed(cli) { paint("32", "found ✓") } else { dim("not found —") };
+        println!("  {}. {:12} {:26} {} (sub:{})", cat.len() + j + 1, cli, label, have, cli);
+    }
     let choice = match prompt_line("  choose provider [anthropic]: ") {
         Some(c) => c,
         None => { println!("  {} cancelled — pick a provider anytime with /model.", dim("…")); return false; }
     };
+    let total = cat.len() + SUBSCRIPTIONS.len();
     let spec = if choice.is_empty() {
         "anthropic".to_string()
     } else if let Ok(n) = choice.parse::<usize>() {
         if (1..=cat.len()).contains(&n) { cat[n - 1].id.to_string() }
+        else if n > cat.len() && n <= total { format!("sub:{}", SUBSCRIPTIONS[n - cat.len() - 1].0) }
         else { println!("  {} number out of range — using anthropic", paint("33", "!")); "anthropic".to_string() }
     } else {
-        choice.split_whitespace().next().unwrap_or("anthropic").to_string()
+        let tok = choice.split_whitespace().next().unwrap_or("anthropic").to_string();
+        if SUBSCRIPTIONS.iter().any(|(cli, _)| *cli == tok) && !tok.starts_with("sub:") { format!("sub:{tok}") }
+        else { tok }
     };
-    let pid = spec.split(':').next().unwrap_or("anthropic").to_string();
     *providers = vec![spec.clone()];
     println!("  provider → {spec}");
-    login_for_provider(vault, &pid)
+    if let Some(cli) = subscription_of_spec(&spec) {
+        login_for_subscription(cli)
+    } else {
+        let pid = spec.split(':').next().unwrap_or("anthropic").to_string();
+        login_for_provider(vault, &pid)
+    }
 }
 
 fn print_providers(vault: &Vault) {
@@ -296,6 +371,11 @@ fn print_providers(vault: &Vault) {
         println!("{:12} {:16} model={:26} fast={:24} key={} env={}",
             p.id, format!("{:?}", p.kind), p.default_model, p.fast_model,
             if have { "yes" } else { "no" }, p.env_var);
+    }
+    println!("subscriptions (no API key — the CLI's own login via the bridge; select with /model sub:<cli>):");
+    for (cli, label) in SUBSCRIPTIONS {
+        println!("{:12} {:16} {:26} installed={}",
+            cli, label, "subscription", if cli_installed(cli) { "yes" } else { "no" });
     }
 }
 
@@ -381,7 +461,7 @@ fn run() -> anyhow::Result<()> {
         Some(Cmd::Bridge { cli: which, prompt, .. }) => {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("airlock"));
             let dir = root.join(".airlock");
-            let cfg = provider::write_bridge_mcp_config(&dir, &exe.to_string_lossy(), &root)
+            let cfg = provider::write_bridge_mcp_config_with_hitl(&dir, &exe.to_string_lossy(), &root, &cli.hitl)
                 .map_err(|e| anyhow::anyhow!(e))?;
             let (prog, args) = provider::bridge_command(which, &cfg, prompt, &exe.to_string_lossy(), &root)
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -632,6 +712,12 @@ fn splash_start_row(region_bottom: u16, art_len: usize) -> u16 {
 
 /// Bottom-right status label, Claude-style: `model • effort`.
 fn status_label(providers: &[String], vault: &Vault, profiles: &airlock::profiles::Profiles) -> String {
+    if let Some(first) = providers.first() {
+        if let Some(cli) = subscription_of_spec(first) {
+            let effort = profiles.resolve(cli).default_effort.as_str();
+            return format!("{cli} subscription • {effort}");
+        }
+    }
     let model = if providers.is_empty() {
         provider::catalogue().iter()
             .find(|p| provider_configured(vault, p.id))
@@ -762,7 +848,12 @@ impl SlashHelper {
 /// Argument completion sources shared by Tab-completion and the popup menu.
 fn completion_items(root: &Path, cmd: &str) -> Vec<String> {
     match cmd {
-        "model" | "login" => provider::catalogue().iter().map(|p| p.id.to_string()).collect(),
+        "model" => {
+            let mut v: Vec<String> = provider::catalogue().iter().map(|p| p.id.to_string()).collect();
+            v.extend(SUBSCRIPTIONS.iter().map(|(cli, _)| format!("sub:{cli}")));
+            v
+        }
+        "login" => provider::catalogue().iter().map(|p| p.id.to_string()).collect(),
         "resume" => airlock::kv::list_sessions(root),
         _ => Vec::new(),
     }
@@ -796,11 +887,7 @@ fn slash_complete(root: &Path, upto: &str) -> (usize, Vec<rustyline::completion:
     }
     let (cmd, frag) = rest.split_once(' ').unwrap();
     let start = upto.len() - frag.len();
-    let items: Vec<String> = match cmd {
-        "model" | "login" => provider::catalogue().iter().map(|p| p.id.to_string()).collect(),
-        "resume" => airlock::kv::list_sessions(root),
-        _ => Vec::new(),
-    };
+    let items: Vec<String> = completion_items(root, cmd);
     let cands = items.into_iter()
         .filter(|i| i.starts_with(frag))
         .map(|i| Pair { display: i.clone(), replacement: i })
@@ -1240,7 +1327,7 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
         println!("  {}", dim(&format!("session {} · workspace {}", store.id, root.display())));
         println!("  {}", dim("ask for anything — edits are snapshotted, /rewind undoes them. /help lists commands."));
         if providers.is_empty() {
-            let any = provider::catalogue().iter().any(|p| vault.has(p.id) || std::env::var(p.env_var).is_ok());
+            let any = specs_configured(vault, &providers);
             if !any {
                 println!("  {}", paint("33", "no provider configured yet — just ask anything and I'll walk you through picking one, or run /model anthropic now (or /login anthropic)."));
             }
@@ -1363,17 +1450,26 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
                             let auto = provider::catalogue().iter()
                                 .find(|p| provider_configured(vault, p.id))
                                 .map(|p| format!("{} (auto-detected, configured ✓)", p.id))
+                                .or_else(|| SUBSCRIPTIONS.iter().find(|(cli, _)| cli_installed(cli))
+                                    .map(|(cli, _)| format!("sub:{cli} (subscription CLI found ✓)")))
                                 .unwrap_or_else(|| "none configured yet".to_string());
                             println!("provider: {auto}");
                         } else { println!("provider: {}", providers.join(", ")); }
                         print_providers(vault);
-                        println!("  {}", dim("switch + log in: /model <provider>[:<model>]   ·   add a key without switching: /login <provider>"));
+                        println!("  {}", dim("switch + log in: /model <provider>[:<model>] or /model sub:claude|codex|opencode (subscription, no API key)   ·   add a key without switching: /login <provider>"));
                     } else {
                         let spec = arg.split_whitespace().next().unwrap_or(arg).to_string();
-                        let pid = spec.split(':').next().unwrap_or("").to_string();
-                        if provider::provider_info(&pid).is_none() {
+                        if let Some(cli) = subscription_of_spec(&spec) {
+                            providers = vec![spec.clone()];
+                            println!("provider → {spec}");
+                            login_for_subscription(cli);
+                        } else if spec.starts_with("sub:") {
+                            println!("{} unknown subscription {spec:?} — try sub:claude, sub:codex, or sub:opencode", paint("31", "error:"));
+                        } else if provider::provider_info(spec.split(':').next().unwrap_or("")).is_none() {
+                            let pid = spec.split(':').next().unwrap_or("").to_string();
                             println!("{} unknown provider {pid:?} — see /providers", paint("31", "error:"));
                         } else {
+                            let pid = spec.split(':').next().unwrap_or("").to_string();
                             providers = vec![spec.clone()];
                             println!("provider → {spec}");
                             // picking a provider walks through login when it has no credential —
@@ -1444,8 +1540,55 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
     }
 }
 
+/// Bridge prompt for a subscription turn: standing instructions (one
+/// tool only, via the airlock MCP exec) + recent conversation tail +
+/// the new request. The external CLI runs its own loop against our
+/// `__mcp-serve`; this keeps REPL continuity across turns.
+fn bridge_context_prompt(store: &SessionStore, input: &str) -> String {
+    let evs = store.read_all().unwrap_or_default();
+    let mut hist = String::new();
+    for m in airlock::session::events_to_history(&evs) {
+        let who = match m.role {
+            airlock::ir::Role::User => "User",
+            airlock::ir::Role::Assistant => "Assistant",
+            _ => "Tool",
+        };
+        let text = m.text_only();
+        if !text.trim().is_empty() {
+            hist.push_str(&format!("{who}: {}\n", airlock::tools::truncate(&text, 2000)));
+        }
+    }
+    let tail: String = if hist.chars().count() > 12_000 {
+        hist.chars().skip(hist.chars().count() - 12_000).collect()
+    } else { hist };
+    format!("You are operating inside airlock, a sandbox harness. Your ONLY tool is the airlock exec tool (MCP server \"airlock\"): await tools.<ns>.<fn>(args) runs ES2023 JS in a locked-down sandbox (tools.fs.*, tools.sh.*, tools.git.*, tools.agent.*) — use it for all file, shell, and git work. Your built-in tools are disabled; do not try to use them. Emit findings as your normal reply text.\n\nConversation so far:\n{}\nUser request:\n{}", if tail.trim().is_empty() { "(none yet)" } else { tail.trim() }, input)
+}
+
+/// One subscription turn: spawn the subscription CLI pointed at our
+/// one-tool MCP server and return its reply. Recorded into the session
+/// like an API turn so later context (and bench) can see it.
+fn run_subscription_turn(root: &Path, hitl: &str, store: &SessionStore, prompt: &str, cli: &str) -> anyhow::Result<String> {
+    let bprompt = bridge_context_prompt(store, prompt);
+    store.append("user", serde_json::json!({"text": prompt}))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("airlock"));
+    let dir = root.join(".airlock");
+    let cfg = provider::write_bridge_mcp_config_with_hitl(&dir, &exe.to_string_lossy(), root, hitl)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let (prog, args) = provider::bridge_command(cli, &cfg, &bprompt, &exe.to_string_lossy(), root)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let out = provider::run_bridge(&prog, &args).map_err(|e| anyhow::anyhow!(e))?;
+    let recorded = airlock::tools::truncate(&out, 8000);
+    let _ = store.append("assistant", serde_json::json!({
+        "msg": airlock::ir::Msg::assistant_text(&recorded).to_value()}));
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_turns_observed(root: &Path, hitl: &str, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, deadline_ms: u64, observer: Option<airlock::session::TurnObserver>) -> anyhow::Result<String> {
+    if let Some(cli) = subscription_for(providers, vault) {
+        return run_subscription_turn(root, hitl, &store, prompt, cli);
+    }
     let profiles = airlock::profiles::load_profiles_or_default(root);
     let chain = chain_for(providers, vault, &profiles).map_err(|e| anyhow::anyhow!(e))?;
     let broker = Broker::new(root.to_path_buf(), airlock::approver_from_policy(hitl));
@@ -1693,6 +1836,24 @@ mod tests {
         // plain text opens no menu
         assert!(super::menu_items(&dir, "hello").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscription_spec_parsing_and_status() {
+        assert_eq!(super::subscription_of_spec("sub:claude"), Some("claude"));
+        assert_eq!(super::subscription_of_spec("sub:codex"), Some("codex"));
+        assert_eq!(super::subscription_of_spec("sub:opencode"), Some("opencode"));
+        assert_eq!(super::subscription_of_spec("sub:nope"), None);
+        assert_eq!(super::subscription_of_spec("anthropic"), None);
+        assert_eq!(super::subscription_of_spec("anthropic:claude-sonnet-4-5"), None);
+        let dir = std::env::temp_dir().join("airlock-sub-status");
+        let vault = crate::provider::Vault::new(dir);
+        let profiles = airlock::profiles::Profiles::empty();
+        let label = super::status_label(&["sub:claude".into()], &vault, &profiles);
+        assert!(label.starts_with("claude subscription • "), "{label}");
+        // explicit sub spec resolves regardless of PATH; API spec does not
+        assert_eq!(super::subscription_for(&["sub:codex".into()], &vault), Some("codex"));
+        assert_eq!(super::subscription_for(&["anthropic".into()], &vault), None);
     }
 
     #[test]

@@ -228,12 +228,19 @@ a scaffold after measuring that the model recovers natively without it.
 
 ## 🔌 Providers & other ways in
 
-API keys (above), GitHub Copilot via `airlock copilot-login` (OAuth device
-flow), or your existing subscription: `airlock bridge claude "…"` spawns
-`claude` / `codex` / `opencode` pointed at airlock's single
-`exec` MCP tool with their own built-in tools disabled — your
-subscription runs entirely through this sandbox. `airlock providers`
-shows what's configured.
+Three ways in, all shown in the picker and `/model`:
+
+- **API key** — `airlock login <provider>` (or env var). Direct HTTP to
+  the provider, stored in your OS keychain.
+- **Subscription (no API key)** — `/model sub:claude`, `sub:codex`, or
+  `sub:opencode` (also in the first-run picker). Uses that CLI's own
+  login: airlock spawns it pointed at its single `exec` MCP tool with its
+  built-in tools disabled, so your subscription runs entirely through
+  this sandbox. One-shot equivalent: `airlock bridge claude "…"`.
+- **Muse** — `airlock copilot-login` runs the OAuth device flow.
+
+`airlock providers` shows what's configured (keys, and which
+subscription CLIs are installed).
 
 ## 🧑‍💻 Develop
 

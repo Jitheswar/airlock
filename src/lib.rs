@@ -32,6 +32,7 @@ use tools::Approver;
 /// echoing as ^C into a cooked line (or killing the process via SIGINT).
 /// Non-TTY falls back to a plain cooked read.
 fn read_line_abortable() -> Option<String> {
+    #[cfg(unix)]
     use std::io::IsTerminal as _;
     #[cfg(unix)]
     if std::io::stdin().is_terminal() {
