@@ -10,7 +10,7 @@
 //! moves to the next endpoint in the chain with no history translation loss.
 
 use crate::error::{ToolError, TResult};
-use crate::ir::{compile, parse_response, CompileOpts, Effort, Msg, WireKind};
+use crate::ir::{compile, parse_response, CompileOpts, Effort, Msg, ThinkingMode, WireKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,6 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use crate::profiles::{ModelProfile, Profiles};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -113,21 +114,43 @@ impl HttpTransport for ReqwestTransport {
 #[derive(Debug, Clone, Serialize)]
 pub struct FailoverHit { pub from: usize, pub to: usize, pub status: u16, pub provider: String }
 
+/// Per-request native-control overrides. `None` means "use the resolved
+/// per-model profile" (the normal path); `Some` is a bench ablation that
+/// changes exactly one variable for one run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompleteOpts {
+    pub effort_override: Option<Effort>,
+    pub thinking_override: Option<ThinkingMode>,
+}
+
 pub struct ProviderChain {
     pub endpoints: Vec<Endpoint>,
     transport: std::sync::Arc<dyn HttpTransport>,
     cooldown_until: Mutex<HashMap<usize, Instant>>,
+    profiles: Profiles,
 }
 
 impl ProviderChain {
     pub fn new(endpoints: Vec<Endpoint>) -> Self {
-        Self { endpoints, transport: std::sync::Arc::new(ReqwestTransport), cooldown_until: Mutex::new(HashMap::new()) }
+        Self { endpoints, transport: std::sync::Arc::new(ReqwestTransport), cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
     }
     pub fn with_transport(endpoints: Vec<Endpoint>, t: std::sync::Arc<dyn HttpTransport>) -> Self {
-        Self { endpoints, transport: t, cooldown_until: Mutex::new(HashMap::new()) }
+        Self { endpoints, transport: t, cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
+    }
+    pub fn with_profiles(mut self, profiles: Profiles) -> Self { self.profiles = profiles; self }
+    pub fn profiles(&self) -> &Profiles { &self.profiles }
+    /// Effective profile for one endpoint's model (config > tier default).
+    pub fn profile_for(&self, model: &str) -> ModelProfile { self.profiles.resolve(model) }
+    /// Profile of the chain's primary endpoint — drives prompt selection.
+    pub fn primary_profile(&self) -> ModelProfile {
+        match self.endpoints.first() {
+            Some(ep) => self.profile_for(&ep.model),
+            None => ModelProfile::tier_default(""),
+        }
     }
     pub fn fast_chain(&self) -> ProviderChain {
         ProviderChain::with_transport(self.endpoints.iter().map(|e| e.fast()).collect(), self.transport.clone())
+            .with_profiles(self.profiles.clone())
     }
     pub fn is_cooling(&self, idx: usize) -> bool {
         self.cooldown_until.lock().unwrap().get(&idx).map(|t| *t > Instant::now()).unwrap_or(false)
@@ -136,7 +159,7 @@ impl ProviderChain {
         self.cooldown_until.lock().unwrap().insert(idx, Instant::now() + Duration::from_secs(secs));
     }
 
-    pub fn complete(&self, msgs: &[Msg], signatures: &[String], effort: Effort) -> Result<(Msg, Vec<FailoverHit>), ToolError> {
+    pub fn complete(&self, msgs: &[Msg], signatures: &[String], opts: CompleteOpts) -> Result<(Msg, Vec<FailoverHit>), ToolError> {
         let mut hits = Vec::new();
         let mut last_err: Option<ToolError> = None;
         for (idx, ep) in self.endpoints.iter().enumerate() {
@@ -144,7 +167,10 @@ impl ProviderChain {
                 hits.push(FailoverHit { from: idx, to: idx, status: 429, provider: ep.provider.clone() });
                 continue;
             }
-            let opts = CompileOpts { model: ep.model.clone(), effort, tool_signatures: signatures.to_vec(), max_tokens: 8192 };
+            let prof = self.profiles.resolve(&ep.model);
+            let effort = opts.effort_override.unwrap_or(prof.default_effort);
+            let thinking_mode = opts.thinking_override.unwrap_or(prof.thinking_mode);
+            let opts = CompileOpts { model: ep.model.clone(), effort, thinking_mode, tool_signatures: signatures.to_vec(), max_tokens: 8192 };
             let body = compile(ep.kind, msgs, &opts);
             match self.transport.post_json(&ep.url(), &body, &ep.headers()) {
                 Ok((status, parsed, raw)) => {
@@ -476,7 +502,7 @@ mod tests {
         ]});
         let chain = ProviderChain::with_transport(vec![ep("openai", "https://a/v1", "m1"), ep("grok", "https://b/v1", "m2")], mock);
         let msgs = vec![Msg::system("s"), Msg::user("hi")];
-        let (m, hits) = chain.complete(&msgs, &[], Effort::Low).unwrap();
+        let (m, hits) = chain.complete(&msgs, &[], CompleteOpts { effort_override: Some(Effort::Low), thinking_override: None }).unwrap();
         assert_eq!(m.text_only(), "hello");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].status, 429);
@@ -487,7 +513,7 @@ mod tests {
         let mock = std::sync::Arc::new(MockT(vec![(503, json!({}))]));
         let chain = ProviderChain::with_transport(vec![ep("openai", "https://a/v1", "m")], mock);
         let msgs = vec![Msg::user("hi")];
-        let e = chain.complete(&msgs, &[], Effort::Low).unwrap_err();
+        let e = chain.complete(&msgs, &[], CompleteOpts { effort_override: Some(Effort::Low), thinking_override: None }).unwrap_err();
         assert!(e.retryable);
     }
     #[test]

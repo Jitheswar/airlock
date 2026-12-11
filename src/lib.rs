@@ -9,7 +9,9 @@ pub mod error;
 pub mod ir;
 pub mod kv;
 pub mod mcp;
+pub mod profiles;
 pub mod provider;
+pub mod bench;
 pub mod sandbox;
 pub mod schema;
 pub mod session;
@@ -54,6 +56,10 @@ pub fn approver_from_policy(policy: &str) -> Approver {
 /// Build a provider chain from specs `provider[:model[:base]]...`.
 /// API key resolution order: vault (`airlock login`) -> provider env var.
 pub fn build_chain(specs: &[String], vault: &provider::Vault) -> TResult<provider::ProviderChain> {
+    build_chain_with_profiles(specs, vault, profiles::Profiles::empty())
+}
+
+pub fn build_chain_with_profiles(specs: &[String], vault: &provider::Vault, profiles: profiles::Profiles) -> TResult<provider::ProviderChain> {
     let mut eps = Vec::new();
     for spec in specs {
         // provider[:model[:base]] — base URLs contain ':' so cap the split.
@@ -75,7 +81,7 @@ pub fn build_chain(specs: &[String], vault: &provider::Vault) -> TResult<provide
         return Err(ToolError::new("auth",
             "no API key for any provider in chain — run `airlock login <provider>` or set the provider env var"));
     }
-    Ok(provider::ProviderChain::new(eps))
+    Ok(provider::ProviderChain::new(eps).with_profiles(profiles))
 }
 
 pub fn default_socket_path() -> PathBuf {

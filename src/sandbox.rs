@@ -77,6 +77,12 @@ pub struct SandboxOutcome {
     pub aborted_orphans: Vec<String>,
     pub error: Option<String>,      // 1:1 line-mapped, host frames stripped
     pub result_json: Option<Value>, // if script returned a value via text-less completion? (kept for tests)
+    /// Effective exec wall time in ms (HITL pause time excluded).
+    pub elapsed_ms: u64,
+    /// Real resource signal for the model, e.g. `[exec: 0.4s / 30.0s]` from
+    /// the sandbox, upgraded by the session runner to
+    /// `[turn N | elapsed: Xs / Ys | exec: Zs]` against the run deadline.
+    pub status_line: Option<String>,
 }
 
 pub struct Sandbox {
@@ -389,10 +395,12 @@ impl Sandbox {
                 err = Some(map_js_error(&raw_stack));
             }
         }
-        self.finish(None, err)
+        let paused = self.shared.paused_ms() as u64;
+        let elapsed_ms = (start.elapsed().as_millis() as u64).saturating_sub(paused);
+        self.finish(None, err, elapsed_ms)
     }
 
-    fn finish(&self, _result: Option<Value>, error: Option<String>) -> SandboxOutcome {
+    fn finish(&self, _result: Option<Value>, error: Option<String>, elapsed_ms: u64) -> SandboxOutcome {
         let mut g = self.shared.inner.lock().unwrap();
         // Settlement: cancel un-awaited orphans (they never executed).
         let mut aborted = Vec::new();
@@ -416,14 +424,19 @@ impl Sandbox {
         for a in &aborted { ledger.push(format!("[ABORTED_ORPHAN] {a}")); }
         if let Some(p) = &plan { ledger.push(format!("[PLAN] {p}")); }
         if let Some(e) = &error { ledger.push(format!("[ERROR] {e}")); }
+        let status_line = Some(format!("[exec: {:.1}s / {:.1}s]",
+            elapsed_ms as f64 / 1000.0, self.limits.wall_ms as f64 / 1000.0));
         SandboxOutcome {
             ledger, texts, media, plan, done, aborted_orphans: aborted, error, result_json: None,
+            elapsed_ms, status_line,
         }
     }
     fn fail(&self, msg: &str) -> SandboxOutcome {
         SandboxOutcome {
             ledger: vec![format!("[ERROR] {msg}")], texts: vec![], media: vec![], plan: None,
             done: vec![], aborted_orphans: vec![], error: Some(msg.to_string()), result_json: None,
+            elapsed_ms: 0,
+            status_line: Some(format!("[exec: 0.0s / {:.1}s]", self.limits.wall_ms as f64 / 1000.0)),
         }
     }
 }
@@ -558,6 +571,46 @@ mod tests {
         assert!(out.texts.join("").contains("fs.read"), "{:?}", out.texts);
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn exec_reports_real_timing() {
+        let (root, b, kv) = setup();
+        let sb = Sandbox::new(b, kv, SandboxLimits::default());
+        let out = sb.run("let s=0; for (let i=0;i<200000;i++) s+=i; text(s);");
+        assert!(out.error.is_none(), "{:?}", out.ledger);
+        let st = out.status_line.clone().expect("status line");
+        assert!(st.starts_with("[exec: ") && st.contains("s / 30.0s]"), "status: {st}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_file_recovery_in_one_script() {
+        let (root, b, kv) = setup();
+        let sb = Sandbox::new(b, kv, SandboxLimits::default());
+        // read -> external change via sh.run -> edit must reject STALE_FILE
+        // -> catch, re-read, edit succeeds, all in a single exec turn.
+        let code = r#"
+          const r = await tools.fs.read({path:"hello.txt"});
+          await tools.sh.run({cmd:"printf 'changed externally' > hello.txt"});
+          try {
+            await tools.fs.edit({path:"hello.txt", search:"world", replace:"x"});
+            text("NO-STALE-DETECTED");
+          } catch (e) {
+            text("caught:" + e.code + ":" + e.retryable);
+            const r2 = await tools.fs.read({path:"hello.txt"});
+            await tools.fs.edit({path:"hello.txt", search:"externally", replace:"internally"});
+            text("recovered");
+          }
+        "#;
+        let out = sb.run(code);
+        assert!(out.error.is_none(), "ledger: {:?}", out.ledger);
+        let joined = out.texts.join("\n");
+        assert!(joined.contains("caught:STALE_FILE:true"), "{joined}");
+        assert!(joined.contains("recovered"), "{joined}");
+        assert!(!joined.contains("NO-STALE-DETECTED"), "{joined}");
+        assert_eq!(std::fs::read_to_string(root.join("hello.txt")).unwrap(), "changed internally");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn cpu_limit_interrupts_infinite_loop() {
         let (root, b, kv) = setup();

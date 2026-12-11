@@ -24,6 +24,10 @@ pub fn now_ms() -> u128 {
 /// Rough token estimate (~4 chars/token). Only used for budgets, never exactness claims.
 pub fn est_tokens(s: &str) -> usize { s.chars().count().div_ceil(4) }
 
+/// SHA-256 hex digest of file bytes — the content identity used by the
+/// broker's per-session read ledger for stale-edit detection.
+pub fn content_hash(bytes: &[u8]) -> String { hex(bytes) }
+
 fn hex(s: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(s);

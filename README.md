@@ -121,14 +121,16 @@ one. You can also pick/failover providers mid-flight:
 | `/sessions` · `/resume <id>` | browse / jump back into a conversation |
 | `/rewind <turn>` | undo the workspace to that turn's snapshot |
 | `/status` · `/diff` | git status / diffstat, right here |
-| `/providers` · `/model <provider>` | see configured providers / switch |
+| `/providers` · `/model <provider>` | see configured providers / switch **and log in inline** (no credential? it prompts for the key right there) |
 | `/login <provider>` | save an API key without leaving the session |
 | `/exec <js>` | run sandbox JS directly, no LLM involved |
 | `/clear` · `/quit` | clear screen · exit (or Ctrl-D) |
 
 Up-arrow recalls your prompt history. End a line with `\` to keep typing
 on the next line. Ctrl-C cancels the current prompt and keeps you in the
-session.
+session. And if you just start typing requests with no provider logged in
+yet, airlock doesn't error out — it walks you through picking a provider
+and pasting its key right there, then sends your request.
 
 ## 🛡️ Safety, in plain English
 
@@ -143,6 +145,12 @@ session.
   stops for **your approval** first.
 - Every mutating turn is snapshotted with git before it runs:
   `/rewind <turn>` puts the workspace back, instantly.
+- **Stale files can't be silently clobbered:** the broker remembers the
+  hash of every file this session read. If a file changed underneath the
+  model (your editor, a formatter, a shell command it ran), `fs.edit`/
+  `fs.write` reject with a catchable, retryable `STALE_FILE` error — the
+  script re-reads and patches again in the same turn instead of writing
+  over your change.
 - API keys live in your OS keychain (AES-256-GCM file fallback) and never
   enter the sandbox.
 - Un-awaited tool calls simply never happen. Infinite loops get cut off
@@ -158,7 +166,55 @@ session.
 - Long outputs spill to disk and come back as `load("key")` references.
   Old outputs are *masked* to disk refs above a context high-water mark —
   never lossily summarised by another LLM call.
-- Sub-agents run on your cheap/fast model; reasoning effort adapts per turn.
+- Sub-agents run on your cheap/fast model; reasoning depth is set by
+  native API parameters per model (below), never by nagging prose.
+- Every `exec` result ends with a **real timing signal** —
+  `[turn 3 | elapsed: 12.4s / 1800.0s | exec: 0.8s]` — actual elapsed time
+  against the run's actual deadline (default 30 min, `--deadline-secs`),
+  so the model paces itself from ground truth. No token countdowns, no
+  urgency words in the prompt; the context high-water mark stays a silent
+  background backstop.
+
+## 🎚️ Per-model profiles & `airlock bench`
+
+Scaffolding scales with the model, not one global setting. Each model
+resolves a profile — `thinking_mode` (native `adaptive` thinking or
+`off`), `default_effort` (`low|medium|high`, sent as a real API
+parameter), `prompt_profile` (`minimal` ~120 tokens for frontier models,
+`guided` for smaller tiers), and `allow_subagents` — from
+`[models.<id>]` config, falling back to per-tier defaults:
+
+```toml
+# ~/.config/airlock/config.toml  or  <project>/.airlock/config.toml
+[models.gpt-5]
+thinking_mode = "adaptive"
+default_effort = "medium"
+prompt_profile = "minimal"
+allow_subagents = true
+input_per_mtok = 1.25      # optional: enables $ cost in bench reports
+output_per_mtok = 10.0
+```
+
+Tool contracts stay progressive: one-line signatures in the cached
+prefix, and `tools.describe(name)` returns the full 3–4 sentence
+contract (semantics, edge cases, caveats, when to use/skip) only when
+the model asks. Security boundaries — sandbox isolation, secret
+blocking, taint/HITL, schema validation, snapshots — are identical
+under every profile.
+
+```sh
+airlock bench --session <id> --json                 # analyze a recorded session
+airlock bench --all --check "cargo test"            # + deterministic ground-truth check
+airlock bench --live --session <id> --check "cargo test"
+airlock bench --live --prompt-profile guided --effort low --no-subagents …
+```
+
+Bench reports **cost per completed task** (tokens, or $ when pricing is
+configured — spanning retries, failover hops, and subagent calls),
+completion rate, turns, cache-hit estimate, and check pass/fail. `--live`
+replays the recorded prompts in a copy of your workspace, and the
+ablation flags change exactly one variable at a time — so you only prune
+a scaffold after measuring that the model recovers natively without it.
 
 ## 🔌 Providers & other ways in
 
@@ -172,8 +228,9 @@ shows what's configured.
 ## 🧑‍💻 Develop
 
 ```sh
-cargo test             # 50+ tests — sandbox, taint/HITL, masking, failover,
-                       # snapshots/rewind, MCP bridge, daemon, e2e, REPL parsing
+cargo test             # 70+ tests — sandbox, taint/HITL, masking, failover,
+                       # snapshots/rewind, MCP bridge, daemon, e2e, REPL parsing,
+                       # stale-file, profiles, timing signals, bench
 cargo clippy --all-targets
 cargo build --release  # → target/release/airlock (that's the whole install)
 ```
@@ -188,7 +245,9 @@ cargo build --release  # → target/release/airlock (that's the whole install)
 | `src/provider.rs` | Provider chains + 429 failover, vault, device flow, CLI bridge |
 | `src/mcp.rs` | MCP clients (stdio + HTTP/SSE) and the one-tool MCP server |
 | `src/kv.rs` | Disk KV spill, session log, observation masking |
-| `src/session.rs` | Turn loop, git snapshots/rewind, subagents |
+| `src/session.rs` | Turn loop, git snapshots/rewind, subagents, timing clock |
+| `src/profiles.rs` | Per-model profiles (`[models.<id>]`), ablation overrides |
+| `src/bench.rs` | Session replay/analysis, cost metrics, deterministic checks |
 | `src/daemon.rs` | Internal Unix-socket daemon (auto-started when needed; Unix only) |
 | `src/update.rs` | `airlock update`: release check, download, managed version flip |
 | `install.sh` / `install.ps1` | curl/irm installers (managed releases, checksums, PATH setup) |

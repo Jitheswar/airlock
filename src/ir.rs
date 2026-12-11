@@ -12,6 +12,13 @@ use serde_json::{json, Map, Value};
 /// Immutable ~120-token system prompt. Locked by test (token estimate + hash).
 pub const SYSTEM_PROMPT: &str = "You have one tool: exec(code) running ES2023 JS in a sandbox with zero ambient authority. await tools.<ns>.<fn>(args) for every capability; emit findings only via text(str), media via image()/audio(), persist via store(k,v)/load(k), plan via setPlan(str). Read tool micro-signatures in the static prefix; use tools.search()/tools.describe() when the catalog is large. Errors are catchable {code,message,retryable,details}. Mutations are snapshotted and reversible. Be concise; never repeat large outputs — load() refs instead.";
 
+/// Guided prompt variant for smaller/cheaper models (selected per-model by
+/// [`crate::profiles::PromptProfile`]). Frontier models get the minimal
+/// prompt above; this variant spells out the same mechanics in plainer
+/// steps. Neither variant carries urgency prose or token countdowns —
+/// compute depth is controlled by native API parameters only.
+pub const SYSTEM_PROMPT_GUIDED: &str = "You have one tool: exec(code) running ES2023 JS in a sandbox with no direct filesystem, network, or environment access. All capabilities go through await tools.<ns>.<fn>(args). Results come back as values; errors arrive as catchable {code,message,retryable,details} objects, so wrap risky calls in try/catch and adjust from the error details. Emit findings with text(str), images with image()/audio(), saved values with store(k,v) and load(k), and a short plan with setPlan(str) when a task has several steps. Read a file before editing it; after editing, fs.edit/fs.write report a stale-file error when the file changed since your last read \u{2014} re-read it and edit again in the same script. The 1-line signatures in the prefix show argument shapes; call tools.search(q) to find tools and tools.describe(name) for fuller contracts, including caveats and edge cases. Each mutating turn is snapshotted before it runs, so git diff shows exactly what changed and /rewind can undo a turn. Prefer load() references over repeating large outputs in text(). A bounded subtask can go to tools.agent.run(prompt,schema) when that fits; direct tool calls are fine too. Each exec result ends with a timing line showing elapsed time against the run deadline and how long that exec took.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role { System, User, Assistant, Tool }
@@ -53,18 +60,39 @@ pub enum WireKind { Anthropic, OpenAiCompat, Gemini }
 #[serde(rename_all = "snake_case")]
 pub enum Effort { Low, Medium, High }
 
-/// Adaptive reasoning effort per turn: cheap by default, escalate only on
-/// error-recovery and explicitly deep tasks.
-pub fn effort_for(last_was_error: bool, prompt: &str) -> Effort {
-    if last_was_error { return Effort::Low; }
-    let p = prompt.to_lowercase();
-    if ["refactor", "design", "prove", "debug deeply", "architecture"].iter().any(|k| p.contains(k)) {
-        Effort::High
-    } else { Effort::Medium }
+/// Native reasoning control, resolved per model (see `profiles`).
+/// `Adaptive` lets the provider decide depth natively (Anthropic
+/// `thinking:{type:"adaptive"}` + `output_config.effort`, OpenAI
+/// `reasoning_effort`, Gemini dynamic thinking budget). `Off` disables
+/// provider reasoning entirely. Effort *level* travels separately as
+/// [`Effort`] — never as prose in the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingMode { #[default] Adaptive, Off }
+
+impl ThinkingMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "adaptive" | "on" | "enabled" => Some(Self::Adaptive),
+            "off" | "disabled" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> &'static str { match self { Self::Adaptive => "adaptive", Self::Off => "off" } }
 }
 
-pub fn effort_budget(e: Effort) -> u32 {
-    match e { Effort::Low => 1024, Effort::Medium => 4096, Effort::High => 16384 }
+impl Effort {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self { Self::Low => "low", Self::Medium => "medium", Self::High => "high" }
+    }
 }
 
 /// Deterministic JSON: sorted keys, no whitespace variance.
@@ -96,6 +124,7 @@ pub fn static_prefix(signatures: &[String]) -> String {
 pub struct CompileOpts {
     pub model: String,
     pub effort: Effort,
+    pub thinking_mode: ThinkingMode,
     pub tool_signatures: Vec<String>, // sorted; included in static prefix
     pub max_tokens: u32,
 }
@@ -150,14 +179,22 @@ fn compile_anthropic(msgs: &[Msg], opts: &CompileOpts) -> Value {
         }
         out_msgs.push(json!({"role":role,"content":content}));
     }
-    json!({
+    let mut out = json!({
         "model": opts.model,
         "system": system,
         "messages": out_msgs,
         "max_tokens": opts.max_tokens,
-        "thinking": {"type":"enabled","budget_tokens": effort_budget(opts.effort)},
         "tools": [{"name":"exec","description":SYSTEM_PROMPT_TOOL_DESC,"input_schema":crate::schema::exec_tool_schema()}],
-    })
+    });
+    match opts.thinking_mode {
+        // Native adaptive thinking; depth is set by the API parameter only.
+        ThinkingMode::Adaptive => {
+            out["thinking"] = json!({"type": "adaptive"});
+            out["output_config"] = json!({"effort": opts.effort.as_str()});
+        }
+        ThinkingMode::Off => out["thinking"] = json!({"type": "disabled"}),
+    }
+    out
 }
 
 fn block_text_value(c: &Value) -> Value {
@@ -207,13 +244,16 @@ fn compile_openai(msgs: &[Msg], opts: &CompileOpts) -> Value {
             }
         }
     }
-    json!({
+    let mut body = json!({
         "model": opts.model,
         "messages": out,
         "max_tokens": opts.max_tokens,
-        "reasoning_effort": match opts.effort { Effort::Low => "low", Effort::Medium => "medium", Effort::High => "high" },
         "tools": [exec_tool_openai()],
-    })
+    });
+    if opts.thinking_mode == ThinkingMode::Adaptive {
+        body["reasoning_effort"] = json!(opts.effort.as_str());
+    }
+    body
 }
 
 fn compile_gemini(msgs: &[Msg], opts: &CompileOpts) -> Value {
@@ -234,11 +274,12 @@ fn compile_gemini(msgs: &[Msg], opts: &CompileOpts) -> Value {
         }
         contents.push(json!({"role":role,"parts":parts}));
     }
+    let think_budget = match opts.thinking_mode { ThinkingMode::Adaptive => -1, ThinkingMode::Off => 0 };
     json!({
         "systemInstruction": {"parts":[{"text": format!("{sys}\n{prefix}")}]},
         "contents": contents,
         "tools": [{"functionDeclarations":[{"name":"exec","description":SYSTEM_PROMPT_TOOL_DESC,"parameters":crate::schema::exec_tool_schema()}]}],
-        "generationConfig": {"maxOutputTokens": opts.max_tokens},
+        "generationConfig": {"maxOutputTokens": opts.max_tokens, "thinkingConfig": {"thinkingBudget": think_budget}},
     })
 }
 
@@ -331,13 +372,48 @@ mod tests {
     #[test]
     fn deterministic_and_failover_compile() {
         let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi")];
-        let opts = CompileOpts { model: "m".into(), effort: Effort::Low, tool_signatures: vec!["tools.fs.read({path:string}):Promise<unknown>".into()], max_tokens: 100 };
+        let opts = CompileOpts { model: "m".into(), effort: Effort::Low, thinking_mode: ThinkingMode::Adaptive, tool_signatures: vec!["tools.fs.read({path:string}):Promise<unknown>".into()], max_tokens: 100 };
         let a = deterministic_json(&compile(WireKind::OpenAiCompat, &msgs, &opts));
         let b = deterministic_json(&compile(WireKind::Anthropic, &msgs, &opts));
         let g = deterministic_json(&compile(WireKind::Gemini, &msgs, &opts));
         assert!(a.contains("\"name\":\"exec\"") && b.contains("cache_control") && g.contains("functionDeclarations"));
         assert_eq!(a, deterministic_json(&compile(WireKind::OpenAiCompat, &msgs, &opts)));
     }
+    #[test]
+    fn prompts_carry_no_urgency_or_countdowns() {
+        for p in [SYSTEM_PROMPT, SYSTEM_PROMPT_GUIDED] {
+            let lc = p.to_ascii_lowercase();
+            for w in ["important", "critical", "be careful", "<brainstorm", "<think", "tokens remaining", "token budget left"] {
+                assert!(!lc.contains(w), "prompt contains scaffolding prose {w:?}: {p}");
+            }
+            // bare MUST as a standalone urgency word is also stripped
+            assert!(!p.split(|c: char| !c.is_ascii_alphabetic()).any(|w| w == "MUST"), "prompt contains MUST: {p}");
+        }
+        assert!(crate::kv::est_tokens(SYSTEM_PROMPT_GUIDED) <= 340,
+            "guided prompt too large: ~{} tokens", crate::kv::est_tokens(SYSTEM_PROMPT_GUIDED));
+    }
+
+    #[test]
+    fn native_thinking_modes_compile() {
+        let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi")];
+        let base = |tm| CompileOpts { model: "m".into(), effort: Effort::High, thinking_mode: tm, tool_signatures: vec![], max_tokens: 100 };
+        let a = compile(WireKind::Anthropic, &msgs, &base(ThinkingMode::Adaptive));
+        assert_eq!(a["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(a["output_config"]["effort"], "high");
+        assert!(a.get("thinking").and_then(|t| t.get("budget_tokens")).is_none(), "legacy budget_tokens gone");
+        let aoff = compile(WireKind::Anthropic, &msgs, &base(ThinkingMode::Off));
+        assert_eq!(aoff["thinking"], json!({"type": "disabled"}));
+        assert!(aoff.get("output_config").is_none());
+        let o = compile(WireKind::OpenAiCompat, &msgs, &base(ThinkingMode::Adaptive));
+        assert_eq!(o["reasoning_effort"], "high");
+        let ooff = compile(WireKind::OpenAiCompat, &msgs, &base(ThinkingMode::Off));
+        assert!(ooff.get("reasoning_effort").is_none());
+        let g = compile(WireKind::Gemini, &msgs, &base(ThinkingMode::Adaptive));
+        assert_eq!(g["generationConfig"]["thinkingConfig"]["thinkingBudget"], -1);
+        let goff = compile(WireKind::Gemini, &msgs, &base(ThinkingMode::Off));
+        assert_eq!(goff["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+    }
+
     #[test]
     fn parse_openai_tool_call() {
         let body = json!({"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{\"code\":\"text(1)\"}"}}]}}]});

@@ -35,6 +35,10 @@ struct Cli {
     /// Start a fresh session instead of continuing the most recent one
     #[arg(long = "new")]
     new_session: bool,
+    /// Deadline in seconds for each prompt run (0 = no deadline); surfaced
+    /// to the model on every exec result as elapsed/deadline timing
+    #[arg(long, global = true, env = "AIRLOCK_DEADLINE_SECS", default_value = "1800")]
+    deadline_secs: u64,
     /// What to do. Omit for interactive mode.
     prompt: Option<String>,
     #[command(subcommand)]
@@ -60,6 +64,46 @@ enum Cmd {
     Update {
         #[arg(long)]
         check: bool,
+    },
+    /// Replay/analyze recorded sessions: cost per completed task, completion
+    /// rate, failover/subagent totals, deterministic checks, ablations
+    Bench {
+        /// Session id to analyze/replay (default: latest session)
+        #[arg(long)]
+        session: Option<String>,
+        /// Replay an exported events.jsonl file instead of a stored session
+        #[arg(long)]
+        events: Option<PathBuf>,
+        /// Analyze every stored session (analysis mode only)
+        #[arg(long)]
+        all: bool,
+        /// Re-run the recorded prompts live in a workspace copy
+        #[arg(long)]
+        live: bool,
+        /// Deterministic ground-truth check command (exit 0 = pass), e.g. "cargo test"
+        #[arg(long)]
+        check: Option<String>,
+        /// Emit the report as JSON
+        #[arg(long)]
+        json: bool,
+        /// provider[:model] for live replay and pricing lookup
+        #[arg(long = "model")]
+        bench_model: Option<String>,
+        /// Ablation: prompt profile override (minimal|guided)
+        #[arg(long)]
+        prompt_profile: Option<String>,
+        /// Ablation: effort override (low|medium|high)
+        #[arg(long)]
+        effort: Option<String>,
+        /// Ablation: thinking override (adaptive|off)
+        #[arg(long)]
+        thinking: Option<String>,
+        /// Ablation: disable tools.agent.run for this run
+        #[arg(long)]
+        no_subagents: bool,
+        /// Keep the replay workspace copy (print its path) instead of deleting it
+        #[arg(long)]
+        keep_copy: bool,
     },
     // ---- everything below is internal plumbing / power-user compat (hidden) ----
     #[command(hide = true)]
@@ -113,6 +157,86 @@ fn open_default_session(root: &Path, fresh: bool) -> anyhow::Result<SessionStore
     Ok(SessionStore::create(root)?)
 }
 
+fn provider_configured(vault: &Vault, pid: &str) -> bool {
+    vault.has(pid) || provider::provider_info(pid)
+        .map(|i| std::env::var(i.env_var).is_ok()).unwrap_or(false)
+}
+
+fn specs_configured(vault: &Vault, specs: &[String]) -> bool {
+    if specs.is_empty() {
+        provider::catalogue().iter().any(|p| provider_configured(vault, p.id))
+    } else {
+        specs.iter().any(|sp| {
+            let pid = sp.split(':').next().unwrap_or("").trim();
+            provider_configured(vault, pid)
+        })
+    }
+}
+
+fn read_line_stdin(prompt: &str) -> String {
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(_) => line.trim().to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Guided inline login for one provider: skips if a credential already
+/// exists (vault or env var), otherwise prompts for the key and stores it.
+/// Returns true when the provider is configured afterwards.
+fn login_for_provider(vault: &Vault, pid: &str) -> bool {
+    let Some(info) = provider::provider_info(pid) else {
+        println!("  {} unknown provider {pid:?} — try /providers", paint("31", "✗"));
+        return false;
+    };
+    if provider_configured(vault, pid) {
+        println!("  {} {pid} is already configured", paint("32", "✓"));
+        return true;
+    }
+    println!("  {} to use {pid}, first save its credential (stored in your OS keychain/vault, never shown to the model).", dim("log in:"));
+    println!("  {}", dim(&format!("get a key at the provider, then paste it below — or press Enter to skip and set {} yourself.", info.env_var)));
+    let key = read_line_stdin(&format!("  {} API key: ", pid));
+    if key.is_empty() {
+        println!("  {} skipped — set {}=… or run /login {pid} later. Nothing is locked; you can switch any time with /model.", paint("33", "…"), info.env_var);
+        return false;
+    }
+    match login(vault, pid, Some(key)) {
+        Ok(()) => true,
+        Err(e) => { println!("  {} login failed: {e}", paint("31", "✗")); false }
+    }
+}
+
+/// If no provider is configured yet, walk the user through picking one and
+/// logging in — in the REPL, at the moment they first ask for something —
+/// instead of dying with an auth error. Returns true when a usable
+/// provider exists afterwards. Slash commands always work regardless.
+fn ensure_provider_interactive(vault: &Vault, providers: &mut Vec<String>) -> bool {
+    if specs_configured(vault, providers) { return true; }
+    println!();
+    println!("  {}", paint("33", "no provider configured yet — let's fix that now (30 seconds)."));
+    println!("  {}", dim("pick a provider; you'll paste its API key next. Esc/empty at the key prompt skips login."));
+    let cat = provider::catalogue();
+    for (i, p) in cat.iter().enumerate() {
+        let have = if provider_configured(vault, p.id) { paint("32", "key ✓") } else { dim("key —") };
+        println!("  {}. {:12} model={:26} {} env={}", i + 1, p.id, p.default_model, have, p.env_var);
+    }
+    let choice = read_line_stdin("  choose provider [anthropic]: ");
+    let spec = if choice.is_empty() {
+        "anthropic".to_string()
+    } else if let Ok(n) = choice.parse::<usize>() {
+        if (1..=cat.len()).contains(&n) { cat[n - 1].id.to_string() }
+        else { println!("  {} number out of range — using anthropic", paint("33", "!")); "anthropic".to_string() }
+    } else {
+        choice.split_whitespace().next().unwrap_or("anthropic").to_string()
+    };
+    let pid = spec.split(':').next().unwrap_or("anthropic").to_string();
+    *providers = vec![spec.clone()];
+    println!("  provider → {spec}");
+    login_for_provider(vault, &pid)
+}
+
 fn print_providers(vault: &Vault) {
     for p in provider::catalogue() {
         let have = vault.has(p.id) || std::env::var(p.env_var).is_ok();
@@ -132,6 +256,7 @@ fn run() -> anyhow::Result<()> {
             println!("{}", airlock::update::run_update(*check)?);
             Ok(())
         }
+        Some(Cmd::Bench { .. }) => bench_cmd(&root, &cli, &vault),
         Some(Cmd::Providers) => { print_providers(&vault); Ok(()) }
         Some(Cmd::Sessions) => {
             for s in airlock::kv::list_sessions(&root) { println!("{s}"); }
@@ -184,13 +309,13 @@ fn run() -> anyhow::Result<()> {
         }
         Some(Cmd::Run { prompt, providers, session, max_turns }) => {
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => open_default_session(&root, cli.new_session)? };
-            println!("{}", run_turns(&root, &cli.hitl, store, prompt, providers, *max_turns, &vault)?);
+            println!("{}", run_turns(&root, &cli.hitl, store, prompt, providers, *max_turns, &vault, cli.deadline_secs.saturating_mul(1000))?);
             Ok(())
         }
         Some(Cmd::Resume { session, prompt, providers, max_turns }) => {
             let id = if session == "latest" { latest_session(&root).ok_or_else(|| anyhow::anyhow!("no sessions yet"))? } else { session.clone() };
             let store = SessionStore::open(&root, &id)?;
-            println!("{}", run_turns(&root, &cli.hitl, store, prompt, providers, *max_turns, &vault)?);
+            println!("{}", run_turns(&root, &cli.hitl, store, prompt, providers, *max_turns, &vault, cli.deadline_secs.saturating_mul(1000))?);
             Ok(())
         }
         Some(Cmd::Rewind { turn, session }) => {
@@ -258,12 +383,12 @@ fn run() -> anyhow::Result<()> {
                     eprintln!("session: {}", store.id);
                     let obs: airlock::session::TurnObserver = Arc::new(print_notice);
                     let spinner = Spinner::start("thinking");
-                    let out = run_turns_observed(&root, &cli.hitl, store, prompt, &cli.providers, MAX_TURNS, &vault, Some(obs));
+                    let out = run_turns_observed(&root, &cli.hitl, store, prompt, &cli.providers, MAX_TURNS, &vault, cli.deadline_secs.saturating_mul(1000), Some(obs));
                     spinner.stop();
                     println!("{}", out?);
                     Ok(())
                 }
-                None => repl(&root, &cli.hitl, &cli.providers, &vault, cli.new_session),
+                None => repl(&root, &cli.hitl, &cli.providers, &vault, cli.new_session, cli.deadline_secs.saturating_mul(1000)),
             }
         }
     }
@@ -373,7 +498,7 @@ fn print_git(root: &Path, diff_stat: bool) {
     }
 }
 
-fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: bool) -> anyhow::Result<()> {
+fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: bool, deadline_ms: u64) -> anyhow::Result<()> {
     let mut store = open_default_session(root, fresh)?;
     let mut providers: Vec<String> = providers_in.to_vec();
     // history file for ↑ recall, Claude-Code style
@@ -389,7 +514,7 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
     if providers.is_empty() {
         let any = provider::catalogue().iter().any(|p| vault.has(p.id) || std::env::var(p.env_var).is_ok());
         if !any {
-            println!("  {}", paint("33", "no provider configured yet — run /login anthropic (or set ANTHROPIC_API_KEY), then just ask."));
+            println!("  {}", paint("33", "no provider configured yet — just ask anything and I'll walk you through picking one, or run /model anthropic now (or /login anthropic)."));
         }
     }
     println!();
@@ -419,7 +544,7 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
             let cmd = parts.next().unwrap_or("");
             let arg = parts.next().unwrap_or("").trim();
             match cmd {
-                "help" | "?" => println!("{}\n  /new · /sessions · /resume <id> · /rewind <turn> · /status · /diff\n  /providers · /model [provider[:model]] · /login <provider> · /update · /exec <code> · /clear · /quit\n  tip: end a line with \\ to continue on the next line.", bold("commands:")),
+                "help" | "?" => println!("{}\n  /new · /sessions · /resume <id> · /rewind <turn> · /status · /diff\n  /providers · /model [provider[:model]] (picks + logs in) · /login <provider> · /update · /exec <code> · /clear · /quit\n  tip: end a line with \\ to continue on the next line.", bold("commands:")),
                 "quit" | "exit" | "q" => { println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(()); }
                 "clear" => { if use_color() { print!("\x1b[2J\x1b[H"); } }
                 "new" => { store = SessionStore::create(root)?; println!("new session: {}", store.id); }
@@ -428,9 +553,32 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
                 "providers" => print_providers(vault),
                 "model" => {
                     if arg.is_empty() {
-                        if providers.is_empty() { println!("provider: auto-detect (first configured)"); }
-                        else { println!("provider: {}", providers.join(", ")); }
-                    } else { providers = vec![arg.to_string()]; println!("provider → {arg}"); }
+                        if providers.is_empty() {
+                            let auto = provider::catalogue().iter()
+                                .find(|p| provider_configured(vault, p.id))
+                                .map(|p| format!("{} (auto-detected, configured ✓)", p.id))
+                                .unwrap_or_else(|| "none configured yet".to_string());
+                            println!("provider: {auto}");
+                        } else { println!("provider: {}", providers.join(", ")); }
+                        print_providers(vault);
+                        println!("  {}", dim("switch + log in: /model <provider>[:<model>]   ·   add a key without switching: /login <provider>"));
+                    } else {
+                        let spec = arg.split_whitespace().next().unwrap_or(arg).to_string();
+                        let pid = spec.split(':').next().unwrap_or("").to_string();
+                        if provider::provider_info(&pid).is_none() {
+                            println!("{} unknown provider {pid:?} — see /providers", paint("31", "error:"));
+                        } else {
+                            providers = vec![spec.clone()];
+                            println!("provider → {spec}");
+                            // picking a provider walks through login when it has no credential —
+                            // never just swap the name and strand the next prompt on an auth error
+                            if !provider_configured(vault, &pid) {
+                                login_for_provider(vault, &pid);
+                            } else {
+                                println!("  {} {pid} credential found", paint("32", "✓"));
+                            }
+                        }
+                    }
                 }
                 "status" => print_git(root, false),
                 "diff" => print_git(root, true),
@@ -439,7 +587,10 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
                     Err(_) => println!("usage: /rewind <turn>  (turns are snapshotted before each mutating step)"),
                 },
                 "login" => {
-                    if arg.is_empty() { println!("usage: /login <provider>   (see /providers)"); }
+                    if arg.is_empty() {
+                        print_providers(vault);
+                        println!("usage: /login <provider>   ·   /model <provider> switches and logs in together");
+                    }
                     else {
                         eprint!("API key: ");
                         let _ = std::io::stderr().flush();
@@ -461,10 +612,15 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
             continue;
         }
 
+        if !ensure_provider_interactive(vault, &mut providers) {
+            println!("  {}", dim("no provider ready yet — run /model <provider> to pick one and log in, /login <provider> to add a key, or /help. You can also just type your request again after that."));
+            println!();
+            continue;
+        }
         let before = git_porcelain(root);
         let obs: airlock::session::TurnObserver = Arc::new(print_notice);
         let spinner = Spinner::start("thinking");
-        let result = run_turns_observed(root, hitl, store.clone(), &input, &providers, MAX_TURNS, vault, Some(obs));
+        let result = run_turns_observed(root, hitl, store.clone(), &input, &providers, MAX_TURNS, vault, deadline_ms, Some(obs));
         spinner.stop();
         match result {
             Ok(out) => {
@@ -484,18 +640,20 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_turns_observed(root: &Path, hitl: &str, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>) -> anyhow::Result<String> {
-    let chain = chain_for(providers, vault).map_err(|e| anyhow::anyhow!(e))?;
+fn run_turns_observed(root: &Path, hitl: &str, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, deadline_ms: u64, observer: Option<airlock::session::TurnObserver>) -> anyhow::Result<String> {
+    let profiles = airlock::profiles::load_profiles_or_default(root);
+    let chain = chain_for(providers, vault, &profiles).map_err(|e| anyhow::anyhow!(e))?;
     let broker = Broker::new(root.to_path_buf(), airlock::approver_from_policy(hitl));
     install_agent_runner(&broker, chain.fast_chain(), SandboxLimits::default(), root.to_path_buf(), store.kv());
     let runner = Runner {
         root: root.to_path_buf(), store, broker, chain,
         limits: SandboxLimits::default(), max_turns,
+        deadline_ms, ablation: airlock::profiles::Ablation::default(),
     };
     runner.run_prompt_observed(prompt, observer).map_err(|e| anyhow::anyhow!(e))
 }
 
-fn chain_for(providers: &[String], vault: &Vault) -> TResult<provider::ProviderChain> {
+fn chain_for(providers: &[String], vault: &Vault, profiles: &airlock::profiles::Profiles) -> TResult<provider::ProviderChain> {
     let specs: Vec<String> = if providers.is_empty() {
         let mut found = None;
         for cand in ["anthropic", "openai", "openrouter", "gemini", "grok", "glm", "minimax", "copilot"] {
@@ -505,13 +663,125 @@ fn chain_for(providers: &[String], vault: &Vault) -> TResult<provider::ProviderC
         }
         match found { Some(c) => vec![c], None => vec!["anthropic".into()] }
     } else { providers.to_vec() };
-    airlock::build_chain(&specs, vault).map_err(|e| {
-        airlock::error::ToolError::new(e.code.clone(), format!("{} — quick fix: run `airlock login anthropic` (or set ANTHROPIC_API_KEY), then try again", e.message))
+    airlock::build_chain_with_profiles(&specs, vault, profiles.clone()).map_err(|e| {
+        if e.code == "auth" {
+            airlock::error::ToolError::new(e.code.clone(),
+                format!("no API key configured for provider(s) {} — run `airlock login <provider>` or set its env var; or just run `airlock` interactively and use /model to pick a provider and log in there", specs.join(", ")))
+        } else { e }
     })
 }
 
-fn run_turns(root: &Path, hitl: &str, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault) -> anyhow::Result<String> {
-    run_turns_observed(root, hitl, store, prompt, providers, max_turns, vault, None)
+fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
+    use airlock::bench::{aggregate, analyze_events, parse_events_file, replay, ReplayOpts};
+    use airlock::profiles::{Ablation, PromptProfile};
+    let (session_opt, events_opt, all, live, check, as_json, bench_model,
+         prompt_profile, effort_s, thinking_s, no_subagents, keep_copy) = match &cli.cmd {
+        Some(Cmd::Bench { session, events, all, live, check, json, bench_model,
+                          prompt_profile, effort, thinking, no_subagents, keep_copy }) =>
+            (session.clone(), events.clone(), *all, *live, check.clone(), *json, bench_model.clone(),
+             prompt_profile.clone(), effort.clone(), thinking.clone(), *no_subagents, *keep_copy),
+        _ => unreachable!(),
+    };
+    // single-variable ablation flags
+    let mut ablation = Ablation::default();
+    if let Some(v) = &prompt_profile {
+        ablation.prompt_profile = Some(PromptProfile::parse(v)
+            .ok_or_else(|| anyhow::anyhow!("--prompt-profile {v:?}: expected minimal|guided"))?);
+    }
+    if let Some(v) = &effort_s {
+        ablation.effort = Some(airlock::ir::Effort::parse(v)
+            .ok_or_else(|| anyhow::anyhow!("--effort {v:?}: expected low|medium|high"))?);
+    }
+    if let Some(v) = &thinking_s {
+        ablation.thinking_mode = Some(airlock::ir::ThinkingMode::parse(v)
+            .ok_or_else(|| anyhow::anyhow!("--thinking {v:?}: expected adaptive|off"))?);
+    }
+    if no_subagents { ablation.allow_subagents = Some(false); }
+
+    let profiles = airlock::profiles::load_profiles_or_default(root);
+    // pricing + profile description from the requested (or first) model
+    let (pricing, profile_desc) = match &bench_model {
+        Some(spec) => {
+            let provider_id = spec.split(':').next().unwrap_or("anthropic");
+            let model = spec.split(':').nth(1).filter(|x| !x.is_empty())
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| provider::provider_info(provider_id)
+                    .map(|i| i.default_model.to_string()).unwrap_or_else(|| provider_id.into()));
+            let prof = profiles.resolve(&model);
+            let pricing = match (prof.input_per_mtok, prof.output_per_mtok) {
+                (Some(a), Some(b)) => Some((a, b)), _ => None,
+            };
+            (pricing, Some(profiles.describe(&model)))
+        }
+        None => (None, None),
+    };
+
+    // gather (session_id, events)
+    let mut gathered: Vec<(String, Vec<airlock::kv::Event>)> = Vec::new();
+    if let Some(path) = &events_opt {
+        let id = path.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "events".into());
+        gathered.push((id, parse_events_file(path).map_err(|e| anyhow::anyhow!(e))?));
+    } else if all {
+        if live { anyhow::bail!("--live replays one session; pass --session <id> or --events <path> (use --all for analysis across sessions)"); }
+        for id in airlock::kv::list_sessions(root) {
+            let store = SessionStore::open(root, &id)?;
+            gathered.push((id, store.read_all()?));
+        }
+        if gathered.is_empty() { anyhow::bail!("no sessions found under {}", root.join(".airlock/sessions").display()); }
+    } else {
+        let id = match &session_opt {
+            Some(x) if x == "latest" => latest_session(root)
+                .ok_or_else(|| anyhow::anyhow!("no sessions yet — run `airlock \"<prompt>\"` once, then bench replays it"))?,
+            Some(x) => x.clone(),
+            None => latest_session(root)
+                .ok_or_else(|| anyhow::anyhow!("no sessions yet — run `airlock \"<prompt>\"` once, then bench replays it"))?,
+        };
+        let store = SessionStore::open(root, &id)?;
+        gathered.push((id, store.read_all()?));
+    }
+
+    if live {
+        let (sid, events) = gathered.into_iter().next().expect("one session");
+        let specs: Vec<String> = match &bench_model {
+            Some(m) => vec![m.clone()],
+            None if !cli.providers.is_empty() => cli.providers.clone(),
+            None => vec![],
+        };
+        let profiles_c = profiles.clone();
+        // validate the chain once so factory errors surface cleanly
+        let _probe = chain_for(&specs, vault, &profiles_c).map_err(|e| anyhow::anyhow!(e))?;
+        let vault_ref = vault;
+        let specs_c = specs.clone();
+        let factory = move || chain_for(&specs_c, vault_ref, &profiles_c)
+            .expect("bench: provider chain (check credentials with `airlock providers`)");
+        let opts = ReplayOpts { ablation: ablation.clone(),
+            deadline_ms: cli.deadline_secs.saturating_mul(1000), max_turns: MAX_TURNS,
+            check: check.clone(), pricing };
+        let (report, copy_root) = replay(root, &sid, &events, &factory,
+            airlock::approver_from_policy(&cli.hitl), &opts)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if as_json { println!("{}", serde_json::to_string_pretty(&airlock::bench::to_json(&report))?); }
+        else { print!("{}", airlock::bench::render_text(&report)); }
+        if keep_copy {
+            println!("replay workspace kept at {}", copy_root.display());
+        } else {
+            let _ = std::fs::remove_dir_all(&copy_root);
+        }
+        return Ok(());
+    }
+
+    let sessions: Vec<_> = gathered.iter()
+        .map(|(id, events)| analyze_events(events, id, pricing)).collect();
+    let check_rep = check.as_deref().map(|c| airlock::bench::run_check(root, c));
+    let report = aggregate("analysis", sessions, check_rep, ablation, profile_desc);
+    if as_json { println!("{}", serde_json::to_string_pretty(&airlock::bench::to_json(&report))?); }
+    else { print!("{}", airlock::bench::render_text(&report)); }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_turns(root: &Path, hitl: &str, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, deadline_ms: u64) -> anyhow::Result<String> {
+    run_turns_observed(root, hitl, store, prompt, providers, max_turns, vault, deadline_ms, None)
 }
 
 #[cfg(unix)]

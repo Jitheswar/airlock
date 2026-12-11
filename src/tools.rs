@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -25,17 +26,40 @@ pub struct ToolDef {
     pub mutating: bool,
     pub egress: bool,
     pub untrusted_source: bool,
+    /// Rich contract surfaced by `tools.describe()` (3-4+ sentences:
+    /// semantics, edge cases, caveats, when to use/skip). The 1-line
+    /// micro-signature stays in the static prefix; this text is on-demand
+    /// only, so baseline tokens and KV-cache hits stay minimal.
+    pub contract: Option<String>,
 }
 
 impl ToolDef {
     pub fn full(&self) -> String { format!("{}.{}", self.ns, self.name) }
     pub fn new(ns: &str, name: &str, desc: &str, input: Value) -> Self {
         Self { ns: ns.into(), name: name.into(), description: desc.into(), input_schema: input,
-               output_schema: None, mutating: false, egress: false, untrusted_source: false }
+               output_schema: None, mutating: false, egress: false, untrusted_source: false, contract: None }
     }
     pub fn mutating(mut self) -> Self { self.mutating = true; self }
     pub fn egress(mut self) -> Self { self.egress = true; self }
     pub fn untrusted(mut self) -> Self { self.untrusted_source = true; self }
+    pub fn contract(mut self, text: &str) -> Self { self.contract = Some(text.into()); self }
+
+    /// Full contract text: the authored contract when present, otherwise a
+    /// synthesized multi-sentence contract from the flags + schemas so MCP
+    /// tools still describe richly without host-side prose.
+    pub fn rich_contract(&self) -> String {
+        if let Some(c) = &self.contract { return c.clone(); }
+        let mut flags = Vec::new();
+        if self.mutating { flags.push("mutating"); }
+        if self.egress { flags.push("network-egress capable"); }
+        if self.untrusted_source { flags.push("returns untrusted content that taints later mutating calls"); }
+        let flags_txt = if flags.is_empty() { "read-only, with no side effects".to_string() }
+            else { format!("flagged as {}", flags.join(" + ")) };
+        format!("{} — {}. This tool is {}. Arguments are validated against the input schema shown below before anything runs, and unknown fields are rejected, so match the schema exactly. {} For caveats and exact return fields, rely on the schemas below; if a call fails validation the error names the offending field.",
+            self.full(), self.description, flags_txt,
+            if self.mutating { "Mutating calls are snapshotted before execution and escalate to your approval when the session is tainted by untrusted content." }
+            else { "Prefer it directly in exec; it is safe to call repeatedly and in parallel with other read-only calls." })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +82,54 @@ pub trait McpClientDyn: Send + Sync {
 #[derive(Default)]
 struct Taint { tainted: bool, sources: Vec<String> }
 
+/// Per-session ledger of content hashes recorded at `fs.read` (and
+/// refreshed after every successful `fs.edit`/`fs.write`). Before a write,
+/// the broker compares the file's current hash against this ledger: a
+/// mismatch means something else changed the file since the model read it
+/// (a shell command, a formatter, the user) and the edit is rejected as
+/// retryable `STALE_FILE` so the script re-reads and patches in the same
+/// turn. Files never read this session have no baseline and are not
+/// checked. The ledger can persist to `<session-dir>/read-hashes.json` so
+/// staleness also survives across REPL prompts within one session.
+pub struct ReadLedger {
+    hashes: Mutex<BTreeMap<PathBuf, String>>,
+    path: Mutex<Option<PathBuf>>,
+}
+
+impl Default for ReadLedger {
+    fn default() -> Self { Self { hashes: Mutex::new(BTreeMap::new()), path: Mutex::new(None) } }
+}
+
+impl ReadLedger {
+    pub fn attach(&self, path: PathBuf) {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&text) {
+                let mut g = self.hashes.lock().unwrap();
+                for (k, v) in m {
+                    if let Some(h) = v.as_str() { g.insert(PathBuf::from(k), h.to_string()); }
+                }
+            }
+        }
+        *self.path.lock().unwrap() = Some(path);
+    }
+    pub fn record(&self, abs: &Path, hash: &str) {
+        self.hashes.lock().unwrap().insert(abs.to_path_buf(), hash.into());
+        self.persist();
+    }
+    pub fn get(&self, abs: &Path) -> Option<String> {
+        self.hashes.lock().unwrap().get(abs).cloned()
+    }
+    pub fn len(&self) -> usize { self.hashes.lock().unwrap().len() }
+    pub fn is_empty(&self) -> bool { self.hashes.lock().unwrap().is_empty() }
+    fn persist(&self) {
+        let Some(path) = self.path.lock().unwrap().clone() else { return };
+        let m: BTreeMap<String, String> = self.hashes.lock().unwrap().iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.clone())).collect();
+        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+        if let Ok(text) = serde_json::to_string(&m) { let _ = std::fs::write(&path, text); }
+    }
+}
+
 struct Inner {
     root: PathBuf,
     tools: Mutex<BTreeMap<String, ToolDef>>,
@@ -66,6 +138,8 @@ struct Inner {
     mcp: Mutex<HashMap<String, Arc<dyn McpClientDyn>>>,
     loaders: Mutex<HashMap<String, McpLoader>>,
     agent_runner: Mutex<Option<AgentRunner>>,
+    reads: Arc<ReadLedger>,
+    subagents_allowed: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -77,6 +151,7 @@ impl Broker {
             root, tools: Mutex::new(BTreeMap::new()), approver,
             taint: Mutex::new(Taint::default()), mcp: Mutex::new(HashMap::new()),
             loaders: Mutex::new(HashMap::new()), agent_runner: Mutex::new(None),
+            reads: Arc::new(ReadLedger::default()), subagents_allowed: AtomicBool::new(true),
         })};
         for t in builtin_tools() { b.register(t); }
         b
@@ -96,6 +171,10 @@ impl Broker {
             mcp: Mutex::new(self.inner.mcp.lock().unwrap().clone()),
             loaders: Mutex::new(self.inner.loaders.lock().unwrap().clone()),
             agent_runner: Mutex::new(self.inner.agent_runner.lock().unwrap().clone()),
+            // share the read ledger + subagent gate across approver swaps
+            // (Sandbox wraps the approver on every exec)
+            reads: self.inner.reads.clone(),
+            subagents_allowed: AtomicBool::new(self.inner.subagents_allowed.load(Ordering::SeqCst)),
         }) }
     }
     pub fn register(&self, def: ToolDef) {
@@ -103,6 +182,20 @@ impl Broker {
     }
     pub fn set_agent_runner(&self, r: AgentRunner) {
         *self.inner.agent_runner.lock().unwrap() = Some(r);
+    }
+    /// Per-model profile gate: when false, `tools.agent.run` rejects
+    /// deterministically instead of delegating (see profiles.rs).
+    pub fn set_allow_subagents(&self, allow: bool) {
+        self.inner.subagents_allowed.store(allow, Ordering::SeqCst);
+    }
+    pub fn subagents_allowed(&self) -> bool { self.inner.subagents_allowed.load(Ordering::SeqCst) }
+    /// Persist the read ledger inside a session dir (loaded if present).
+    pub fn attach_read_ledger(&self, path: PathBuf) { self.inner.reads.attach(path); }
+    pub fn read_ledger(&self) -> Arc<ReadLedger> { self.inner.reads.clone() }
+    /// Recorded content hash for a workspace-relative path, if read this session.
+    pub fn recorded_hash(&self, path: &str) -> Option<String> {
+        let (_, abs) = self.resolve(path).ok()?;
+        self.inner.reads.get(&abs)
     }
     pub fn all_tools(&self) -> Vec<ToolDef> {
         self.inner.tools.lock().unwrap().values().cloned().collect()
@@ -126,18 +219,16 @@ impl Broker {
         out
     }
     pub fn describe(&self, full: &str) -> TResult<String> {
-        if let Some(t) = self.inner.tools.lock().unwrap().get(full) {
-            return Ok(format!("{} — {}\ninput: {}\noutput: {}",
-                t.full(), t.description, deterministic_json(&t.input_schema),
-                t.output_schema.as_ref().map(deterministic_json).unwrap_or_else(|| "unknown".into())));
-        }
+        let found = {
+            let g = self.inner.tools.lock().unwrap();
+            g.get(full).cloned()
+        };
+        if let Some(t) = found { return Ok(format_describe(&t)); }
         // maybe a lazy MCP namespace member
-        if let Some((ns, name)) = full.split_once('.') {
+        if let Some((ns, _name)) = full.split_once('.') {
             self.ensure_mcp(ns)?;
-            if let Some(t) = self.inner.tools.lock().unwrap().get(full) {
-                return Ok(format!("{} — {}\ninput: {}", t.full(), t.description, deterministic_json(&t.input_schema)));
-            }
-            let _ = name;
+            let t = self.inner.tools.lock().unwrap().get(full).cloned();
+            if let Some(t) = t { return Ok(format_describe(&t)); }
         }
         Err(ToolError::new("not_found", format!("no such tool {full:?}")))
     }
@@ -232,6 +323,10 @@ impl Broker {
     }
 
     fn agent_run(&self, args: &Value) -> TResult<Value> {
+        if !self.subagents_allowed() {
+            return Err(ToolError::new("subagents_disabled",
+                "tools.agent.run is disabled for this model by its profile ([models.<id>] allow_subagents = false); do the work directly in this exec"));
+        }
         let prompt = args.get("prompt").and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::new("validation", "agent.run: prompt required"))?;
         let schema = args.get("schema").cloned().unwrap_or(json!({"type":"object"}));
@@ -254,17 +349,36 @@ impl Broker {
         Ok((root_canon, norm))
     }
 
+    /// Ground-truth staleness check: if this session read the file before,
+    /// its current bytes must still hash to the recorded value. A mismatch
+    /// (external edit, formatter, shell command, user) is a catchable,
+    /// retryable STALE_FILE — the recovery is re-read, then edit again.
+    fn check_stale(&self, abs: &Path, path: &str, current: &[u8]) -> TResult<()> {
+        if let Some(prev) = self.inner.reads.get(abs) {
+            let cur = crate::kv::content_hash(current);
+            if cur != prev {
+                return Err(ToolError::retry("STALE_FILE",
+                    format!("{path} changed on disk since this session last read it (external modification); re-read it before editing"))
+                    .with_detail("path", json!(path))
+                    .with_detail("hint", json!("const r = await tools.fs.read({path}); then retry the edit")));
+            }
+        }
+        Ok(())
+    }
+
     fn fs_read(&self, args: &Value) -> TResult<Value> {
         let path = req_str(args, "path")?;
         let (_, abs) = self.resolve(&path)?;
         let bytes = std::fs::read(&abs).map_err(|e| ToolError::new("io", format!("read {path}: {e}")))?;
         match String::from_utf8(bytes.clone()) {
             Ok(content) => {
+                let hash = crate::kv::content_hash(&bytes);
+                self.inner.reads.record(&abs, &hash);
                 let max = args.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(512 * 1024) as usize;
                 let (content, truncated) = if content.len() > max {
                     (content[..max].to_string(), true)
                 } else { (content, false) };
-                Ok(json!({"path": path, "content": content, "bytes": bytes.len(), "truncated": truncated}))
+                Ok(json!({"path": path, "content": content, "bytes": bytes.len(), "truncated": truncated, "content_hash": hash}))
             }
             Err(_) => Err(ToolError::new("binary", format!("{path} is not UTF-8 text"))),
         }
@@ -273,9 +387,15 @@ impl Broker {
         let path = req_str(args, "path")?;
         let content = req_str(args, "content")?;
         let (_, abs) = self.resolve(&path)?;
+        if abs.exists() {
+            let current = std::fs::read(&abs).map_err(io_err)?;
+            self.check_stale(&abs, &path, &current)?;
+        }
         if let Some(parent) = abs.parent() { std::fs::create_dir_all(parent).map_err(io_err)?; }
         std::fs::write(&abs, content.as_bytes()).map_err(io_err)?;
-        Ok(json!({"path": path, "bytes": content.len()}))
+        let hash = crate::kv::content_hash(content.as_bytes());
+        self.inner.reads.record(&abs, &hash);
+        Ok(json!({"path": path, "bytes": content.len(), "content_hash": hash}))
     }
     fn fs_edit(&self, args: &Value) -> TResult<Value> {
         let path = req_str(args, "path")?;
@@ -284,6 +404,7 @@ impl Broker {
         if search.is_empty() { return Err(ToolError::new("validation", "fs.edit: search must be non-empty")); }
         let (_, abs) = self.resolve(&path)?;
         let content = std::fs::read_to_string(&abs).map_err(|e| ToolError::new("io", format!("read {path}: {e}")))?;
+        self.check_stale(&abs, &path, content.as_bytes())?;
         let occ: Vec<usize> = content.match_indices(&search).map(|(i, _)| i).collect();
         if occ.len() != 1 {
             let mut details = BTreeMap::new();
@@ -304,7 +425,9 @@ impl Broker {
         }
         let new_content = format!("{}{}{}", &content[..occ[0]], replace, &content[occ[0] + search.len()..]);
         std::fs::write(&abs, new_content.as_bytes()).map_err(io_err)?;
-        Ok(json!({"path": path, "replaced_bytes": search.len(), "new_bytes": new_content.len()}))
+        let hash = crate::kv::content_hash(new_content.as_bytes());
+        self.inner.reads.record(&abs, &hash);
+        Ok(json!({"path": path, "replaced_bytes": search.len(), "new_bytes": new_content.len(), "content_hash": hash}))
     }
     fn fs_glob(&self, args: &Value) -> TResult<Value> {
         let pattern = req_str(args, "pattern")?;
@@ -564,27 +687,46 @@ fn walk_files(root: &Path, base: &Path, f: &mut dyn FnMut(String)) {
     rec(base, root, f, 0);
 }
 
+/// `tools.describe()` rendering: rich contract first (semantics, edge
+/// cases, caveats, when to use/skip), then exact schemas. This depth is
+/// on-demand only — the static prefix keeps 1-line micro-signatures.
+pub fn format_describe(t: &ToolDef) -> String {
+    format!("{} — {}\n\n{}\n\ninput schema: {}\noutput schema: {}",
+        t.full(), t.description, t.rich_contract(),
+        deterministic_json(&t.input_schema),
+        t.output_schema.as_ref().map(deterministic_json).unwrap_or_else(|| "unknown".into()))
+}
+
 pub fn builtin_tools() -> Vec<ToolDef> {
     vec![
         ToolDef::new("fs", "read", "Read a UTF-8 file (workspace-confined; secrets blocked).",
             json!({"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}))
-            .with_output(json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"bytes":{"type":"integer"},"truncated":{"type":"boolean"}},"required":["path","content"] })),
+            .contract("Reads a UTF-8 text file inside the workspace and returns its content plus a SHA-256 `content_hash`. The broker records that hash in this session's read ledger, which is what makes stale-edit detection possible later. Use it before editing any file you have not seen in this session, and again after a STALE_FILE error or an external change. Caveats: paths are confined to the workspace, secret material (.env, keys, vault paths) is blocked, non-UTF-8 files fail with code \"binary\", and `max_bytes` (default 512KiB) truncates with `truncated:true` while `bytes` still reports the full size. Skip it for searching many files (use fs.grep) or listing names (use fs.glob).")
+            .with_output(json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"bytes":{"type":"integer"},"truncated":{"type":"boolean"},"content_hash":{"type":"string"}},"required":["path","content"] })),
         ToolDef::new("fs", "edit", "Replace the unique occurrence of `search` with `replace` in a file.",
-            json!({"type":"object","properties":{"path":{"type":"string"},"search":{"type":"string"},"replace":{"type":"string"}},"required":["path","search","replace"],"additionalProperties":false})).mutating(),
+            json!({"type":"object","properties":{"path":{"type":"string"},"search":{"type":"string"},"replace":{"type":"string"}},"required":["path","search","replace"],"additionalProperties":false})).mutating()
+            .contract("Replaces the single unique occurrence of the exact string `search` with `replace` and returns the new content hash. Before writing, it verifies the file still matches the hash recorded when this session last read it: if the file changed underneath you (shell command, formatter, user edit), the call rejects with retryable code STALE_FILE and nothing is written \u{2014} catch it, re-read the file, and patch again in the same script. If `search` occurs zero or multiple times the call fails with `edit_no_unique_match` and details listing occurrence lines (or nearest lines when absent), so widen the search with surrounding context instead of guessing. Use it for surgical changes; skip it for whole-file rewrites (fs.write) and never pass a search string you have not confirmed by reading the file first in this session."),
         ToolDef::new("fs", "write", "Write a whole file (workspace-confined).",
-            json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false})).mutating(),
+            json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false})).mutating()
+            .contract("Writes the complete file content, creating parent directories as needed, and records the new content hash in the session read ledger. When this session previously read the file, the same STALE_FILE check as fs.edit applies: a file that changed externally since your last read is rejected (retryable) so a blind overwrite cannot silently discard someone else's edit. Use it for new files and full rewrites; skip it for small patches where fs.edit's unique-match guard gives you a safety check. Caveat: this replaces content wholesale with no merge \u{2014} there is no partial-write mode."),
         ToolDef::new("fs", "glob", "List files matching a glob pattern (** supported).",
-            json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"],"additionalProperties":false})),
+            json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"],"additionalProperties":false}))
+            .contract("Lists workspace files matching a `/`-separated glob pattern where `**` matches any number of path segments, `*` any run within one segment, and `?` a single character. Results are workspace-relative, sorted, and capped at 1000 entries; `.git`, `target`, `node_modules`, and `.airlock` are never walked. Use it to discover files before reading or grepping them. Skip it when you already know the path \u{2014} a direct fs.read is one call \u{2014} and skip it for content search, which is fs.grep's job."),
         ToolDef::new("fs", "grep", "Regex search over workspace files (line results, capped).",
-            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"}},"required":["pattern"],"additionalProperties":false})),
+            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"}},"required":["pattern"],"additionalProperties":false}))
+            .contract("Runs a Rust-regex search over workspace text files and returns up to 200 line matches with 1-based line numbers and 300-character line previews. It scans a single file when `path` names one, otherwise walks the tree (skipping `.git`, `target`, `node_modules`, `.airlock`, and binary-looking files). Use it to locate definitions and call sites before reading the surrounding code. Caveats: an invalid regex is a validation error, results silently stop at the 200-match cap, and it searches content \u{2014} use fs.glob when you only need filenames. Skip it for a single known file; fs.read is exact and cheaper."),
         ToolDef::new("sh", "run", "Run a shell command. Network-jailed by default (unshare --net) unless network:true.",
-            json!({"type":"object","properties":{"cmd":{"type":"string"},"network":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1}},"required":["cmd"],"additionalProperties":false})).mutating().egress(),
+            json!({"type":"object","properties":{"cmd":{"type":"string"},"network":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1}},"required":["cmd"],"additionalProperties":false})).mutating().egress()
+            .contract("Runs a shell command string in the workspace and returns exit_code, stdout, stderr (each capped at 64KiB), duration, and whether the network jail applied. By default the command runs under `unshare --net` with no network access; pass `network:true` only when the task genuinely needs egress, because that also makes the call egress-flagged for HITL when the session is tainted. `timeout_ms` defaults to 30s and is capped at 300s; a timeout kills the process and returns exit_code -1 with the captured output so far. Use it for builds, test suites, and other ground-truth checks \u{2014} its exit code is the deterministic signal \u{2014} and remember that files it modifies will trip STALE_FILE on your next fs.edit until you re-read them. Skip it for plain file reads/edits, which the fs tools do with confinement and hashing."),
         ToolDef::new("git", "status", "git status --porcelain.",
-            json!({"type":"object","properties":{},"additionalProperties":false})),
+            json!({"type":"object","properties":{},"additionalProperties":false}))
+            .contract("Returns the current branch and porcelain status entries (status code + path) for the workspace. Use it to see exactly what changed before reviewing a diff or declaring a task done. It is read-only and cheap, and safe to call any number of times. Skip it when you only need file contents \u{2014} fs.read and git.diff answer those directly." ),
         ToolDef::new("git", "diff", "git diff (optionally scoped to a path).",
-            json!({"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false})),
+            json!({"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}))
+            .contract("Returns the unstaged `git diff` (no color), optionally scoped to one workspace path, truncated at 64KiB with a `truncated` flag. Use it to review your own edits line-by-line before finishing, and to confirm a snapshot/rewind restored what you expected. Caveat: it shows only unstaged changes against the index, so brand-new untracked files appear in git.status but not here. Skip it for files you have the full content of already; the diff adds nothing over fs.read there."),
         ToolDef::new("agent", "run", "Run a bounded subagent on a cheap/fast model; returns JSON validated against `schema`.",
-            json!({"type":"object","properties":{"prompt":{"type":"string"},"schema":{"type":"object"}},"required":["prompt"],"additionalProperties":false})).egress(),
+            json!({"type":"object","properties":{"prompt":{"type":"string"},"schema":{"type":"object"}},"required":["prompt"],"additionalProperties":false})).egress()
+            .contract("Delegates one bounded subtask to a subagent running on the fast model tier and returns a JSON value validated against your `schema` (default: any object). The subagent gets the same sandboxed tools, with depth capped at 2 and at most 4 concurrent subagents; exceeding either is a retryable error, and output that is not schema-valid JSON is rejected rather than trusted. Use it when a parallelizable side-quest would otherwise pollute your context \u{2014} summarised findings in, bulk work out. Skip it for fact-finding you can finish in one direct exec, and note some model profiles disable delegation entirely (`allow_subagents=false`), in which case this call rejects with `subagents_disabled` and you should just do the work yourself."),
     ]
 }
 
@@ -659,6 +801,84 @@ mod tests {
         assert!(std::fs::read_to_string(root.join("a.txt")).unwrap().contains("data"));
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn describe_returns_rich_contracts() {
+        let root = tmp();
+        let b = broker(&root);
+        for name in ["fs.read", "fs.edit", "fs.write", "sh.run", "agent.run"] {
+            let d = b.describe(name).unwrap();
+            // contract depth: at least 3 sentences of prose before the schemas
+            let prose = d.split("input schema:").next().unwrap();
+            let sentences = prose.matches(". ").count() + usize::from(prose.trim_end().ends_with('.'));
+            assert!(sentences >= 3, "{name}: contract needs 3+ sentences, got {sentences}: {prose}");
+            assert!(d.contains("input schema:"), "{name} missing schema: {d}");
+        }
+        assert!(b.describe("fs.edit").unwrap().contains("STALE_FILE"));
+        assert!(b.describe("agent.run").unwrap().contains("subagents_disabled"));
+        // micro-signatures stay exactly one line
+        for sig in b.signatures() { assert!(!sig.contains('\n'), "signature must be 1 line: {sig}"); }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_file_rejected_then_recovers_on_reread() {
+        let root = tmp();
+        std::fs::write(root.join("a.txt"), "hello\nworld\n").unwrap();
+        let b = broker(&root);
+        b.call("fs", "read", &json!({"path":"a.txt"})).unwrap();
+        assert!(b.recorded_hash("a.txt").is_some());
+        // external modification (user / formatter / shell) after the read
+        std::fs::write(root.join("a.txt"), "hello\nWORLD\n").unwrap();
+        let e = b.call("fs", "edit", &json!({"path":"a.txt","search":"world","replace":"x"})).unwrap_err();
+        assert_eq!(e.code, "STALE_FILE", "{e}");
+        assert!(e.retryable, "STALE_FILE must be retryable so the script can re-read");
+        assert_eq!(e.details.get("path").and_then(|v| v.as_str()), Some("a.txt"));
+        // nothing was written
+        assert!(std::fs::read_to_string(root.join("a.txt")).unwrap().contains("WORLD"));
+        // recovery: re-read refreshes the baseline, edit now succeeds
+        b.call("fs", "read", &json!({"path":"a.txt"})).unwrap();
+        b.call("fs", "edit", &json!({"path":"a.txt","search":"WORLD","replace":"there"})).unwrap();
+        // and a second immediate edit works too (ledger refreshed on write)
+        b.call("fs", "edit", &json!({"path":"a.txt","search":"there","replace":"mars"})).unwrap();
+        assert!(std::fs::read_to_string(root.join("a.txt")).unwrap().contains("mars"));
+        // fs.write is stale-checked the same way
+        std::fs::write(root.join("a.txt"), "tampered").unwrap();
+        let e2 = b.call("fs", "write", &json!({"path":"a.txt","content":"overwrite"})).unwrap_err();
+        assert_eq!(e2.code, "STALE_FILE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_ledger_persists_across_brokers() {
+        let root = tmp();
+        std::fs::write(root.join("a.txt"), "v1").unwrap();
+        let ledger_path = root.join(".airlock").join("sessions").join("s1").join("read-hashes.json");
+        let b1 = broker(&root);
+        b1.attach_read_ledger(ledger_path.clone());
+        b1.call("fs", "read", &json!({"path":"a.txt"})).unwrap();
+        std::fs::write(root.join("a.txt"), "v2-external").unwrap();
+        // a fresh broker (next REPL prompt) sharing the session ledger still catches it
+        let b2 = broker(&root);
+        b2.attach_read_ledger(ledger_path);
+        let e = b2.call("fs", "edit", &json!({"path":"a.txt","search":"v2","replace":"x"})).unwrap_err();
+        assert_eq!(e.code, "STALE_FILE", "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_gate_by_profile() {
+        let root = tmp();
+        let b = broker(&root);
+        b.set_allow_subagents(false);
+        let e = b.call("agent", "run", &json!({"prompt":"x"})).unwrap_err();
+        assert_eq!(e.code, "subagents_disabled", "{e}");
+        b.set_allow_subagents(true);
+        // allowed again: fails only because no runner is installed in this test
+        let e2 = b.call("agent", "run", &json!({"prompt":"x"})).unwrap_err();
+        assert_eq!(e2.code, "agent_unavailable", "{e2}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn glob_matching() {
         assert!(glob_match("src/**/*.rs", "src/a/b.rs"));

@@ -249,3 +249,71 @@ fn update_managed_install_flips_current_version() {
     assert!(String::from_utf8_lossy(&rerun.stdout).contains("1.2.2-fake"), "{rerun:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn bench_analysis_cli_reports_cost_and_completion() {
+    let root = tmp_root("bench");
+    let sess = root.join(".airlock").join("sessions").join("benchdemo");
+    std::fs::create_dir_all(&sess).unwrap();
+    let evs = [
+        json!({"seq":0,"ts_ms":1000,"kind":"user","data":{"text":"fix it"}}),
+        json!({"seq":1,"ts_ms":1100,"kind":"assistant","data":{"msg":{"role":"assistant","content":[{"kind":"text","text":"ok"}]}}}),
+        json!({"seq":2,"ts_ms":1200,"kind":"failover","data":{"from":0,"to":1,"status":429,"provider":"openai"}}),
+        json!({"seq":3,"ts_ms":1300,"kind":"tool","data":{"tool_call_id":"c1","code":"text(1)","result":{"texts":["x"]},"is_error":false}}),
+        json!({"seq":4,"ts_ms":2000,"kind":"assistant","data":{"msg":{"role":"assistant","content":[{"kind":"text","text":"done"}]}}}),
+        json!({"seq":5,"ts_ms":3000,"kind":"user","data":{"text":"break it"}}),
+        json!({"seq":6,"ts_ms":3100,"kind":"assistant","data":{"msg":{"role":"assistant","content":[{"kind":"text","text":"try"}]}}}),
+        json!({"seq":7,"ts_ms":3200,"kind":"tool","data":{"tool_call_id":"c2","code":"text(2)","result":{"error":"x"},"is_error":true}}),
+    ];
+    let body = evs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    std::fs::write(sess.join("events.jsonl"), body).unwrap();
+    let bin = env!("CARGO_BIN_EXE_airlock");
+    let out = Command::new(bin)
+        .args(["--root", &root.to_string_lossy(), "bench", "--session", "benchdemo", "--json", "--check", "true"])
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("bench --json must be JSON ({e}): {stdout}"));
+    assert_eq!(v["mode"], "analysis");
+    assert_eq!(v["totals"]["tasks"], 2);
+    assert_eq!(v["totals"]["completed_tasks"], 1);
+    assert_eq!(v["totals"]["failover_hops"], 1);
+    assert_eq!(v["totals"]["errors"], 1);
+    assert!(v["totals"]["tokens_per_completed_task"].as_u64().unwrap_or(0) > 0, "{v}");
+    assert!(v["check"]["passed"].as_bool().unwrap_or(false), "{v}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repl_model_command_logs_in_inline() {
+    // /model <provider> must pick AND log in inline — users are never
+    // stranded on an auth error after choosing a provider in the REPL.
+    let root = tmp_root("replmodel");
+    let home = tmp_root("replmodel-home");
+    let bin = env!("CARGO_BIN_EXE_airlock");
+    let mut child = Command::new(bin)
+        .args(["--root", &root.to_string_lossy()])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env_remove("ANTHROPIC_API_KEY").env_remove("OPENAI_API_KEY")
+        .env_remove("XAI_API_KEY").env_remove("GLM_API_KEY")
+        .env_remove("MINIMAX_API_KEY").env_remove("OPENROUTER_API_KEY")
+        .env_remove("GEMINI_API_KEY").env_remove("COPILOT_TOKEN").env_remove("MUSE_API_KEY")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "/model anthropic").unwrap();
+        writeln!(stdin, "fake-key-e2e").unwrap();
+        writeln!(stdin, "/quit").unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "repl exited nonzero: {combined}");
+    assert!(combined.contains("provider → anthropic"), "{combined}");
+    assert!(combined.contains("stored anthropic credential"), "{combined}");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&home);
+}
