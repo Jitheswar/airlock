@@ -498,8 +498,152 @@ fn print_git(root: &Path, diff_stat: bool) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Terminal chrome (Claude-Code-style REPL presentation, TTY only):
+// a centered dotted-lock splash on an otherwise empty screen, the
+// transcript scrolling inside a DECSTBM region above a pinned bottom
+// input box (rule / input / rule / right-aligned `model • effort`).
+// Non-TTY (piped/test) sessions skip all of this and keep the plain
+// banner + ❯ prompt.
+// ---------------------------------------------------------------------------
+
+fn repl_tty_mode() -> bool {
+    use std::io::IsTerminal as _;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+        && std::env::var("TERM").map(|t| t != "dumb").unwrap_or(true)
+}
+
+/// (cols, rows): COLUMNS/LINES env, else `tput`, else 80x24. Recomputed
+/// per prompt so resizes take effect between turns.
+fn term_size() -> (u16, u16) {
+    fn parse_env(k: &str) -> Option<u16> {
+        std::env::var(k).ok().and_then(|v| v.trim().parse::<u16>().ok()).filter(|n| *n >= 8)
+    }
+    fn tput(arg: &str) -> Option<u16> {
+        let out = std::process::Command::new("tput").arg(arg).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok().filter(|n| *n >= 8)
+    }
+    let cols = parse_env("COLUMNS").or_else(|| tput("cols")).unwrap_or(80).max(20);
+    let rows = parse_env("LINES").or_else(|| tput("lines")).unwrap_or(24).max(8);
+    (cols, rows)
+}
+
+/// (region_bottom, rule_top, input_row, rule_bottom, status_row), 1-based.
+fn box_rows(rows: u16) -> (u16, u16, u16, u16, u16) {
+    let rows = rows.max(8);
+    (rows - 4, rows - 3, rows - 2, rows - 1, rows)
+}
+
+fn splash_art() -> Vec<&'static str> {
+    vec![
+        "     ·········     ",
+        "   ··           ·· ",
+        "  ·               ·",
+        "  ·               ·",
+        "   ··           ·· ",
+        "     ·········     ",
+        "  ···············  ",
+        " ·                 ·",
+        " ·       ···       ·",
+        " ·        ·        ·",
+        " ·        ·        ·",
+        " ·                 ·",
+        "  ···············  ",
+    ]
+}
+
+fn splash_start_row(region_bottom: u16, art_len: usize) -> u16 {
+    let half = (art_len as u16) / 2;
+    (region_bottom / 2).saturating_sub(half).max(1)
+}
+
+/// Bottom-right status label, Claude-style: `model • effort`.
+fn status_label(providers: &[String], vault: &Vault, profiles: &airlock::profiles::Profiles) -> String {
+    let model = if providers.is_empty() {
+        provider::catalogue().iter()
+            .find(|p| provider_configured(vault, p.id))
+            .map(|p| p.default_model.to_string())
+            .unwrap_or_else(|| "no provider".to_string())
+    } else {
+        let spec = &providers[0];
+        let pid = spec.split(':').next().unwrap_or("");
+        spec.split(':').nth(1).filter(|x| !x.is_empty()).map(|x| x.to_string())
+            .unwrap_or_else(|| provider::provider_info(pid)
+                .map(|i| i.default_model.to_string())
+                .unwrap_or_else(|| pid.to_string()))
+    };
+    let effort = profiles.resolve(&model).default_effort.as_str();
+    format!("{model} • {effort}")
+}
+
+fn draw_bottom_box(cols: u16, rows: u16, status: &str) {
+    let (_, r1, inp, r2, st) = box_rows(rows);
+    let rule = "─".repeat(cols as usize);
+    let label = format!(" {status} ");
+    let pad = (cols as usize).saturating_sub(label.chars().count());
+    print!("\u{1b}[{r1};1H\u{1b}[2K{rule}\u{1b}[{inp};1H\u{1b}[2K\u{1b}[{r2};1H\u{1b}[2K{rule}\u{1b}[{st};1H\u{1b}[2K{}{}\u{1b}[{inp};1H",
+        " ".repeat(pad), dim(&label));
+    let _ = std::io::stdout().flush();
+}
+
+/// Park the cursor at the bottom of the scroll region so unconditional
+/// println!/eprintln! output (turns, slash commands, HITL) scrolls the
+/// transcript above the pinned box.
+fn enter_transcript(rows: u16) {
+    let (region_bottom, ..) = box_rows(rows);
+    print!("\u{1b}[{region_bottom};1H");
+    let _ = std::io::stdout().flush();
+}
+
+fn print_splash(cols: u16, rows: u16, notice: Option<&str>) {
+    let art = splash_art();
+    let (region_bottom, ..) = box_rows(rows);
+    let start = splash_start_row(region_bottom, art.len());
+    let width = art.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
+    let pad = (cols.saturating_sub(width) / 2) as usize;
+    let mut out = String::new();
+    for (i, line) in art.iter().enumerate() {
+        out.push_str(&format!("\u{1b}[{};1H{}{}", start + i as u16, " ".repeat(pad), dim(line)));
+    }
+    if let Some(n) = notice {
+        let row = (start + art.len() as u16 + 3).min(region_bottom.saturating_sub(1).max(start + art.len() as u16));
+        out.push_str(&format!("\u{1b}[{row};1H  {} {}", paint("32", "✓"), dim(n)));
+    }
+    print!("{out}");
+    let _ = std::io::stdout().flush();
+}
+
+/// Scroll-region guard: on drop (any repl return path, incl. `?` errors)
+/// the bottom box rows are cleared, margins reset, cursor shown.
+struct BottomGuard { active: bool }
+
+impl BottomGuard {
+    fn enter() -> Self {
+        let (_, rows) = term_size();
+        let (region_bottom, ..) = box_rows(rows);
+        print!("\u{1b}[2J\u{1b}[H\u{1b}[1;{region_bottom}r");
+        let _ = std::io::stdout().flush();
+        Self { active: true }
+    }
+}
+
+impl Drop for BottomGuard {
+    fn drop(&mut self) {
+        if !self.active { return; }
+        let (_, rows) = term_size();
+        let (_, r1, ..) = box_rows(rows);
+        print!("\u{1b}[r\u{1b}[{r1};1H\u{1b}[J\u{1b}[?25h");
+        let _ = std::io::stdout().flush();
+    }
+}
+
 fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: bool, deadline_ms: u64) -> anyhow::Result<()> {
+    let tty_mode = repl_tty_mode();
+    let had_existing = latest_session(root).is_some();
     let mut store = open_default_session(root, fresh)?;
+    let _screen_guard = if tty_mode { Some(BottomGuard::enter()) } else { None };
+    let profiles = airlock::profiles::load_profiles_or_default(root);
     let mut providers: Vec<String> = providers_in.to_vec();
     // history file for ↑ recall, Claude-Code style
     let hist_dir = Vault::default_dir();
@@ -508,26 +652,49 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
     let mut rl = rustyline::Editor::<(), rustyline::history::FileHistory>::new().map_err(|e| anyhow::anyhow!("terminal init: {e}"))?;
     let _ = rl.load_history(&hist_path);
 
-    println!("{}", bold("🔒 airlock"));
-    println!("  {}", dim(&format!("session {} · workspace {}", store.id, root.display())));
-    println!("  {}", dim("ask for anything — edits are snapshotted, /rewind undoes them. /help lists commands."));
-    if providers.is_empty() {
-        let any = provider::catalogue().iter().any(|p| vault.has(p.id) || std::env::var(p.env_var).is_ok());
-        if !any {
-            println!("  {}", paint("33", "no provider configured yet — just ask anything and I'll walk you through picking one, or run /model anthropic now (or /login anthropic)."));
+    if tty_mode {
+        let (cols, rows) = term_size();
+        let notice = if fresh || !had_existing { "New session started" } else { "Session resumed" };
+        print_splash(cols, rows, Some(notice));
+    } else {
+        println!("{}", bold("🔒 airlock"));
+        println!("  {}", dim(&format!("session {} · workspace {}", store.id, root.display())));
+        println!("  {}", dim("ask for anything — edits are snapshotted, /rewind undoes them. /help lists commands."));
+        if providers.is_empty() {
+            let any = provider::catalogue().iter().any(|p| vault.has(p.id) || std::env::var(p.env_var).is_ok());
+            if !any {
+                println!("  {}", paint("33", "no provider configured yet — just ask anything and I'll walk you through picking one, or run /model anthropic now (or /login anthropic)."));
+            }
         }
+        println!();
     }
-    println!();
 
-    let prompt_str = format!("{} ", paint("1;36", "❯"));
+    let prompt_str = if tty_mode { " ".to_string() } else { format!("{} ", paint("1;36", "❯")) };
     loop {
+        if tty_mode {
+            let (cols, rows) = term_size();
+            draw_bottom_box(cols, rows, &status_label(&providers, vault, &profiles));
+        }
         let mut input = String::new();
         // backslash continuation for multi-line prompts
         loop {
-            let line = match rl.readline(&prompt_str) {
+            let this_prompt: &str = if tty_mode && !input.is_empty() {
+                // continuation lines are typed in the transcript area;
+                // the box redraws once the full prompt is submitted
+                enter_transcript(term_size().1);
+                "↳ "
+            } else { &prompt_str };
+            let line = match rl.readline(this_prompt) {
                 Ok(l) => l,
-                Err(rustyline::error::ReadlineError::Interrupted) => { println!("{}", dim("cancelled — Ctrl-D or /quit to exit")); input.clear(); break; }
-                Err(rustyline::error::ReadlineError::Eof) => { println!("\nbye 👋"); let _ = rl.save_history(&hist_path); return Ok(()); }
+                Err(rustyline::error::ReadlineError::Interrupted) => {
+                    if tty_mode { enter_transcript(term_size().1); }
+                    println!("{}", dim("cancelled — Ctrl-D or /quit to exit"));
+                    input.clear(); break;
+                }
+                Err(rustyline::error::ReadlineError::Eof) => {
+                    if tty_mode { enter_transcript(term_size().1); }
+                    println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(());
+                }
                 Err(e) => { eprintln!("input error: {e}"); let _ = rl.save_history(&hist_path); return Ok(()); }
             };
             let cont = line.ends_with('\\') && !line.ends_with("\\\\");
@@ -539,6 +706,16 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
         if input.is_empty() { continue; }
         let _ = rl.add_history_entry(&input);
 
+        if tty_mode {
+            // the submitted line was typed in the bottom box, which will be
+            // redrawn blank at the next prompt — echo it into the transcript
+            enter_transcript(term_size().1);
+            for (i, line) in input.lines().enumerate() {
+                if i == 0 { println!("{} {}", paint("1;36", "❯"), line); }
+                else { println!("  {}", dim(line)); }
+            }
+        }
+
         if let Some(rest) = input.strip_prefix('/') {
             let mut parts = rest.splitn(2, ' ');
             let cmd = parts.next().unwrap_or("");
@@ -546,8 +723,19 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
             match cmd {
                 "help" | "?" => println!("{}\n  /new · /sessions · /resume <id> · /rewind <turn> · /status · /diff\n  /providers · /model [provider[:model]] (picks + logs in) · /login <provider> · /update · /exec <code> · /clear · /quit\n  tip: end a line with \\ to continue on the next line.", bold("commands:")),
                 "quit" | "exit" | "q" => { println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(()); }
-                "clear" => { if use_color() { print!("\x1b[2J\x1b[H"); } }
-                "new" => { store = SessionStore::create(root)?; println!("new session: {}", store.id); }
+                "clear" => {
+                    if tty_mode {
+                        let (cols, rows) = term_size();
+                        print!("\u{1b}[2J\u{1b}[H");
+                        let _ = std::io::stdout().flush();
+                        print_splash(cols, rows, None);
+                    } else if use_color() { print!("\x1b[2J\x1b[H"); }
+                }
+                "new" => {
+                    store = SessionStore::create(root)?;
+                    if tty_mode { println!("{} {}", paint("32", "✓"), dim("New session started")); }
+                    else { println!("new session: {}", store.id); }
+                }
                 "sessions" => { let v = airlock::kv::list_sessions(root); if v.is_empty() { println!("(none)"); } for s in v { println!("  {s}"); } }
                 "resume" => match SessionStore::open(root, arg) { Ok(s) => { println!("resumed {}", s.id); store = s; } Err(e) => println!("resume failed: {e}") },
                 "providers" => print_providers(vault),
@@ -808,5 +996,34 @@ mod tests {
         // no args = interactive
         let cli = super::Cli::try_parse_from(["airlock"]).unwrap();
         assert!(cli.prompt.is_none() && cli.cmd.is_none());
+    }
+
+    #[test]
+    fn bottom_box_layout_math() {
+        // (region_bottom, rule_top, input, rule_bottom, status)
+        assert_eq!(super::box_rows(24), (20, 21, 22, 23, 24));
+        assert_eq!(super::box_rows(4), (4, 5, 6, 7, 8), "tiny terminals clamp to 8 rows");
+        assert!(super::splash_start_row(6, 13) >= 1, "tiny regions never underflow");
+        for rows in [24u16, 40, 50] {
+            let (region_bottom, ..) = super::box_rows(rows);
+            let art = super::splash_art();
+            let start = super::splash_start_row(region_bottom, art.len());
+            assert!(start >= 1 && start + art.len() as u16 <= region_bottom + 1,
+                "splash must fit region: rows={rows} start={start} len={}", art.len());
+        }
+    }
+
+    #[test]
+    fn status_label_shows_model_and_profile_effort() {
+        let dir = std::env::temp_dir().join(format!("airlock-statuslbl-{}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let vault = crate::provider::Vault::new(dir);
+        let profiles = airlock::profiles::Profiles::empty();
+        assert_eq!(super::status_label(&["anthropic:claude-sonnet-4-5".into()], &vault, &profiles),
+            "claude-sonnet-4-5 • medium");
+        assert_eq!(super::status_label(&["anthropic:claude-haiku-4-5".into()], &vault, &profiles),
+            "claude-haiku-4-5 • low", "small tier resolves to low effort");
+        assert_eq!(super::status_label(&["openai".into()], &vault, &profiles),
+            "gpt-5 • medium", "bare provider uses its default model");
     }
 }

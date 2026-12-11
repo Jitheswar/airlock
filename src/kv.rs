@@ -213,7 +213,7 @@ pub fn mask_observations(messages: &mut [Value], kv: &DiskKv, keep_recent: usize
 mod tests {
     use super::*;
     fn tmp() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("airlock-kv-test-{}", now_ms()));
+        let p = std::env::temp_dir().join(format!("airlock-kv-test-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p

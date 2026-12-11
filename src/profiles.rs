@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn load_profiles_from_workspace_file() {
-        let dir = std::env::temp_dir().join(format!("airlock-prof-{}", crate::kv::now_ms()));
+        let dir = std::env::temp_dir().join(format!("airlock-prof-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".airlock")).unwrap();
         std::fs::write(dir.join(".airlock/config.toml"),

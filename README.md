@@ -89,9 +89,16 @@ airlock                        # opens an interactive session, right here
 ```
 
 ```
-🔒 airlock
-  session s1712… · workspace /home/you/your-project
-  ask for anything — edits are snapshotted, /rewind undoes them. /help lists commands.
+        ·········
+      ··       ··
+     ·           ·
+        ·········
+      ·············
+     ·   ···       ·
+        ·         ·
+     ·············
+
+✓ New session started
 
 ❯ fix the failing test in src/parser.rs and run cargo test
   › exec   const t = await tools.fs.read({path:"src/parser.rs"}); …
@@ -107,8 +114,10 @@ Prefer one-shot mode? Same thing, no REPL:
 airlock "add a --json flag to the CLI and update the README"
 ```
 
-It continues your most recent session by default; add `--new` for a fresh
-one. You can also pick/failover providers mid-flight:
+In a terminal the session opens Claude-Code style: a centered splash, the
+transcript scrolling above a pinned input box, and a `model • effort`
+status line at bottom-right. It continues your most recent session by
+default; add `--new` for a fresh one. You can also pick/failover providers mid-flight:
 `airlock --provider anthropic --provider openrouter:gpt-5-mini "…"`.
 
 ### Inside the session

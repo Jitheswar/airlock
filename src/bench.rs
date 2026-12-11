@@ -382,7 +382,7 @@ pub fn replay(root: &Path, original_session_id: &str, events: &[Event],
     if prompts.is_empty() {
         return Err(ToolError::new("validation", format!("session {original_session_id} has no user prompts to replay")));
     }
-    let nonce = format!("{}-{}", std::process::id(), crate::kv::now_ms());
+    let nonce = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let copy_root = std::env::temp_dir().join(format!("airlock-bench-replay-{nonce}"));
     let _ = std::fs::remove_dir_all(&copy_root);
     copy_workspace(root, &copy_root)?;
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn run_check_uses_exit_code() {
-        let dir = std::env::temp_dir().join(format!("airlock-bench-check-{}", crate::kv::now_ms()));
+        let dir = std::env::temp_dir().join(format!("airlock-bench-check-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(run_check(&dir, "true").passed);
         assert!(!run_check(&dir, "false").passed);
@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn copy_workspace_skips_heavy_dirs() {
-        let base = std::env::temp_dir().join(format!("airlock-bench-copy-{}", crate::kv::now_ms()));
+        let base = std::env::temp_dir().join(format!("airlock-bench-copy-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let src = base.join("src-ws");
         let dst = base.join("dst-ws");
         for d in ["target", ".git", ".airlock", "node_modules"] {
@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn live_replay_with_check_and_ablation() {
-        let base = std::env::temp_dir().join(format!("airlock-bench-live-{}", crate::kv::now_ms()));
+        let base = std::env::temp_dir().join(format!("airlock-bench-live-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("a.txt"), "hello world").unwrap();
         let events = vec![
