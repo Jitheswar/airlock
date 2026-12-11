@@ -13,17 +13,47 @@ install=$base/install
 launcher=$base/bin/airlock
 entry=$bin_dir/airlock
 
+heading() {
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+    printf '\033[1m%s\033[0m\n' "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+step() {
+  printf '  %s\n' "$*"
+}
+
 die() {
-  printf 'airlock: %s\n' "$*" >&2
+  printf 'Airlock installer: %s\n' "$*" >&2
   exit 1
 }
 
-if [ "${1:-}" = "--help" ]; then
-  printf '%s\n' "Install the latest Airlock release." \
-    "AIRLOCK_VERSION=vX.Y.Z pins a release. AIRLOCK_VERSION=main builds from source." \
-    "AIRLOCK_INSTALL_DIR sets the executable directory. AIRLOCK_UNINSTALL=1 removes the managed install."
-  exit 0
-fi
+usage() {
+  cat <<'HELP'
+Airlock installer
+
+  sh install.sh                     Install or update Airlock
+  sh install.sh --uninstall         Remove the managed installation
+  sh install.sh --help              Show this help
+
+  AIRLOCK_VERSION=vX.Y.Z            Install a specific release
+  AIRLOCK_VERSION=main              Build from source with Cargo
+  AIRLOCK_INSTALL_DIR=/path/to/bin   Choose where to put the command
+
+Uninstall preserves your settings and sessions. Use the same install
+directory override, if any, that you used during installation.
+HELP
+}
+
+uninstall=${AIRLOCK_UNINSTALL:-0}
+case "$#:${1:-}" in
+  0:) ;;
+  1:--help|1:-h) usage; exit 0 ;;
+  1:--uninstall) uninstall=1 ;;
+  *) printf 'Usage: sh install.sh [--uninstall | --help]\n' >&2; exit 2 ;;
+esac
 
 managed_entry() {
   [ -L "$entry" ] || return 1
@@ -31,11 +61,20 @@ managed_entry() {
   case "$destination" in "$launcher"|"$install"/releases/*/airlock) return 0 ;; *) return 1 ;; esac
 }
 
-if [ "${AIRLOCK_UNINSTALL:-0}" = "1" ]; then
-  if managed_entry; then rm -f "$entry"; fi
-  rm -f "$launcher"
-  rm -rf "$install"
-  printf 'Managed Airlock install removed.\n'
+if [ "$uninstall" = "1" ]; then
+  heading "Airlock uninstall"
+  if managed_entry; then
+    rm -f "$entry"
+    step "Removed $entry"
+  fi
+  if [ -e "$launcher" ] || [ -d "$install" ]; then
+    rm -f "$launcher"
+    rm -rf "$install"
+    step "Removed managed binaries"
+  else
+    step "No managed binaries found"
+  fi
+  step "Settings and sessions kept"
   exit 0
 fi
 
@@ -78,25 +117,28 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 staged=$temporary/airlock
 
+heading "Airlock setup"
 if [ "$version" = "latest" ]; then
-  download https://api.github.com/repos/Jitheswar/airlock/releases/latest "$temporary/release.json"
+  step "Finding the latest release"
+  download https://api.github.com/repos/Jitheswar/airlock/releases/latest "$temporary/release.json" || die "could not fetch the latest published release. Retry or build from source with AIRLOCK_VERSION=main sh install.sh."
   version=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$temporary/release.json" | head -n 1)
+  valid_version "$version" || die 'invalid latest release metadata'
 fi
 
 if [ "$version" = "main" ]; then
   command -v cargo >/dev/null 2>&1 || die "Rust and Cargo are required to build from source"
-  printf 'Building Airlock from source.\n'
+  step 'Building from source'
   download "$repo/archive/refs/heads/main.tar.gz" "$temporary/source.tar.gz"
   mkdir "$temporary/source"
   tar -xzf "$temporary/source.tar.gz" -C "$temporary/source" --strip-components=1
-  (cd "$temporary/source" && cargo build --release --locked)
+  (cd "$temporary/source" && cargo build --release --locked --target-dir target)
   cp "$temporary/source/target/release/airlock" "$staged"
   version=v$("$staged" --version | awk '$1 == "airlock" && NF == 2 { print $2 }')
 else
   valid_version "$version" || die "invalid release version '$version'"
   asset=airlock-$os-$arch.tar.gz
   release=$repo/releases/download/$version
-  printf 'Downloading Airlock %s for %s/%s.\n' "$version" "$os" "$arch"
+  step "Downloading $version for $os/$arch"
   download "$release/$asset" "$temporary/$asset" || die "download failed for $asset. Use AIRLOCK_VERSION=main to build from source."
   download "$release/SHA256SUMS" "$temporary/SHA256SUMS" || die "could not download SHA256SUMS"
   expected=$(awk -v asset="$asset" '$2 == asset || $2 == "*" asset { print tolower($1) }' "$temporary/SHA256SUMS")
@@ -109,6 +151,7 @@ else
   else
     die "sha256sum or shasum is required"
   fi
+  step "Verifying the download"
   [ "$actual" = "$expected" ] || die "SHA-256 mismatch for $asset"
   tar -xOzf "$temporary/$asset" -- airlock > "$staged"
 fi
@@ -156,5 +199,9 @@ if [ -L "$entry" ]; then
 else
   ln -s "$launcher" "$entry"
 fi
-printf 'Airlock %s installed at %s\n' "${version#v}" "$entry"
-case ":$PATH:" in *":$bin_dir:"*) ;; *) printf 'Add %s to your PATH to run airlock by name.\n' "$bin_dir" ;; esac
+step "Installed Airlock ${version#v} at $entry"
+case ":$PATH:" in
+  *":$bin_dir:"*) step "Run airlock to get started" ;;
+  *) step "Run $entry to get started"
+     step "Add $bin_dir to PATH to run airlock by name" ;;
+esac

@@ -860,6 +860,12 @@ cp "$AIRLOCK_FIXTURE/${3##*/}" "$2"
             .env("AIRLOCK_VERSION","v1.2.2").env_remove("AIRLOCK_UNINSTALL");
         cmd
     };
+    let metadata = root.join("latest");
+    std::fs::write(&metadata, r#"{"tag_name":"main"}"#).unwrap();
+    let invalid = install().env_remove("AIRLOCK_VERSION").output().unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid latest release metadata"));
+    std::fs::write(metadata, r#"{"tag_name":"v1.2.2"}"#).unwrap();
     let sums = root.join("SHA256SUMS");
     std::fs::write(&sums, format!("{}  {asset}\n", "0".repeat(64))).unwrap();
     let result = install().output().unwrap();
@@ -868,12 +874,30 @@ cp "$AIRLOCK_FIXTURE/${3##*/}" "$2"
 
     let digest = format!("{:x}", Sha256::digest(std::fs::read(archive).unwrap()));
     std::fs::write(sums, format!("{digest}  {asset}\n")).unwrap();
-    let result = install().output().unwrap();
+    let result = install().env_remove("AIRLOCK_VERSION").output().unwrap();
     assert!(result.status.success(), "{result:?}");
     let exe = root.join("bin/airlock");
     assert_eq!(Command::new(&exe).arg("--version").output().unwrap().stdout, b"airlock 1.2.2\n");
-    assert!(install().env("AIRLOCK_UNINSTALL","1").output().unwrap().status.success());
-    assert!(!exe.exists());
+    let help = install().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--uninstall"));
+    assert_eq!(install().arg("--unknown").output().unwrap().status.code(), Some(2));
+
+    let data = root.join("data/airlock");
+    let state = data.join("keep-me");
+    std::fs::write(&state, "user data").unwrap();
+    let removed = install().arg("--uninstall").output().unwrap();
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(String::from_utf8_lossy(&removed.stdout).contains("Settings and sessions kept"));
+    assert!(!exe.is_symlink());
+    assert!(!data.join("install").exists());
+    assert_eq!(std::fs::read_to_string(state).unwrap(), "user data");
+
+    std::fs::write(&exe, "unmanaged").unwrap();
+    let again = install().env("AIRLOCK_UNINSTALL", "1").output().unwrap();
+    assert!(again.status.success(), "{again:?}");
+    assert!(String::from_utf8_lossy(&again.stdout).contains("No managed binaries found"));
+    assert_eq!(std::fs::read_to_string(exe).unwrap(), "unmanaged");
 }
 
 #[cfg(unix)]

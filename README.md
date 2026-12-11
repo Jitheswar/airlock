@@ -9,8 +9,8 @@ Airlock is a terminal coding agent that gives a model one tool: `exec(code)`. Th
 **Linux and macOS**
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/Jitheswar/airlock/main/install.sh
-sh install.sh
+curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/Jitheswar/airlock/main/install.sh &&
+  sh install.sh
 ```
 
 Add the printed install directory to your `PATH` if needed.
@@ -24,13 +24,24 @@ Invoke-WebRequest https://raw.githubusercontent.com/Jitheswar/airlock/main/insta
 
 Open a new terminal after installation. Release builds target x86-64 and ARM64 on Linux and macOS, and x86-64 on Windows. The installers verify the archive's SHA-256 and check the binary's version before activation.
 
-This README follows `main`. Set `AIRLOCK_VERSION=main` before running the installer to build this branch, or set it to a tag such as `v1.2.1` to pin a release. Source builds require Rust 1.91 or newer and a C toolchain.
+This README follows `main`. Set `AIRLOCK_VERSION=main` before running the installer to build this branch, or set it to a tag such as `v1.2.2` to pin a release. Source builds require Rust 1.91 or newer and a C toolchain.
 
 | Task | Command or setting |
 | --- | --- |
 | Check for or apply an update | `airlock update --check` or `airlock update` |
 | Install to a different directory | Set `AIRLOCK_INSTALL_DIR` before installation |
-| Remove a managed installation | Set `AIRLOCK_UNINSTALL=1` and rerun the installer |
+| Show installer help | `sh install.sh --help` or `.\install.ps1 -Help` |
+
+### Uninstall
+
+Run the same installer you downloaded above.
+
+| Platform | Command |
+| --- | --- |
+| Linux and macOS | `sh install.sh --uninstall` |
+| Windows PowerShell | `.\install.ps1 -Uninstall` |
+
+If you installed with `AIRLOCK_INSTALL_DIR`, set it to the same directory before uninstalling. The installer removes managed binaries and keeps your settings and sessions.
 
 ## Quick start
 
