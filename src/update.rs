@@ -167,6 +167,44 @@ fn update_via_cargo() -> anyhow::Result<String> {
     }
 }
 
+
+/// Detect a managed install: exe lives at <root>/releases/<version>/airlock
+/// (root is e.g. ~/.local/share/airlock/install), where a launcher script
+/// selects the version from <root>/current-version. Returns <root>.
+pub fn managed_root(exe: &Path) -> Option<PathBuf> {
+    let releases = exe.parent()?.parent()?;
+    if releases.file_name().map(|n| n == "releases").unwrap_or(false) {
+        releases.parent().map(|p| p.to_path_buf())
+    } else { None }
+}
+
+fn install_managed(root: &Path, tag: &str, staged_bin: &Path) -> anyhow::Result<String> {
+    let dest_dir = root.join("releases").join(tag);
+    std::fs::create_dir_all(&dest_dir).map_err(|e| anyhow::anyhow!("create release dir: {e}"))?;
+    let dest = dest_dir.join("airlock");
+    std::fs::copy(staged_bin, &dest).map_err(|e| anyhow::anyhow!("install release binary: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+    }
+    // smoke test before flipping current-version
+    let (a, b, c) = parse_version(tag);
+    let out = Command::new(&dest).arg("--version").output();
+    let ok = out.map(|o| {
+        let t = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        t.contains(&format!("{a}.{b}.{c}"))
+    }).unwrap_or(false);
+    if !ok {
+        let _ = std::fs::remove_dir_all(&dest_dir);
+        anyhow::bail!("staged binary failed its --version smoke test (expected {a}.{b}.{c})");
+    }
+    let tmp = root.join(format!("current-version.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, format!("{tag}\n")).map_err(|e| anyhow::anyhow!("write current-version: {e}"))?;
+    std::fs::rename(&tmp, root.join("current-version")).map_err(|e| anyhow::anyhow!("activate version: {e}"))?;
+    Ok(format!("✓ airlock updated {} → {} (managed install at {}) — restart airlock to use the new version", CURRENT_VERSION, tag, root.display()))
+}
+
 /// Returns a human-readable result message. With `check_only`, never modifies anything.
 pub fn run_update(check_only: bool) -> anyhow::Result<String> {
     let rel = fetch_latest().map_err(|e| anyhow::anyhow!("{e} — check your connection, or update manually: https://github.com/{REPO}/releases"))?;
@@ -193,6 +231,13 @@ pub fn run_update(check_only: bool) -> anyhow::Result<String> {
         let _ = std::fs::remove_dir_all(&work);
         return update_via_cargo();
     };
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(root) = managed_root(&cur) {
+            let msg = install_managed(&root, &rel.tag_name, &bin)?;
+            let _ = std::fs::remove_dir_all(&work);
+            return Ok(msg);
+        }
+    }
     let exe = replace_exe(&bin).map_err(|e| anyhow::anyhow!("{e}"))?;
     let _ = std::fs::remove_dir_all(&work);
     Ok(format!("✓ airlock updated {} → {} ({}) — restart airlock to use the new version", CURRENT_VERSION, rel.tag_name, exe.display()))
@@ -215,6 +260,14 @@ mod tests {
         assert_eq!(asset_name_for("macos", "aarch64"), "airlock-macos-aarch64.tar.gz");
         assert_eq!(asset_name_for("darwin", "x86_64"), "airlock-macos-x86_64.tar.gz");
         assert_eq!(asset_name_for("windows", "x86_64"), "airlock-windows-x86_64.zip");
+    }
+    #[test]
+    fn managed_root_detection() {
+        assert_eq!(
+            managed_root(Path::new("/home/u/.local/share/airlock/install/releases/v1.2.0/airlock")),
+            Some(PathBuf::from("/home/u/.local/share/airlock/install")));
+        assert_eq!(managed_root(Path::new("/usr/local/bin/airlock")), None);
+        assert_eq!(managed_root(Path::new("/tmp/airlock")), None);
     }
     #[test]
     fn select_asset_matches_exact_name() {

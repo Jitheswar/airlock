@@ -1,6 +1,6 @@
 [package]
 name = "airlock"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Minimal, production-grade Code-Mode AI agent harness: one exec tool, QuickJS sandbox, brokered local+MCP tools, tiered providers"
 license = "MIT"

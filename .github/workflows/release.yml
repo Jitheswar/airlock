@@ -91,6 +91,12 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Checksums
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum airlock-* > SHA256SUMS
+          cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
