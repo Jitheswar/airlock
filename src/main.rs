@@ -514,8 +514,19 @@ fn repl_tty_mode() -> bool {
         && std::env::var("TERM").map(|t| t != "dumb").unwrap_or(true)
 }
 
-/// (cols, rows): COLUMNS/LINES env, else `tput`, else 80x24. Recomputed
-/// per prompt so resizes take effect between turns.
+/// Parse `stty size` output ("rows cols") into (cols, rows).
+fn parse_stty_size(text: &str) -> Option<(u16, u16)> {
+    let mut it = text.split_whitespace();
+    let rows: u16 = it.next()?.parse().ok()?;
+    let cols: u16 = it.next()?.parse().ok()?;
+    if cols < 8 || rows < 8 { return None; }
+    Some((cols, rows))
+}
+
+/// (cols, rows) of the real terminal. `stty size` on /dev/tty does a
+/// TIOCGWINSZ ioctl — accurate regardless of TERM/COLUMNS staleness and
+/// resize-aware (recomputed per prompt). Falls back to COLUMNS/LINES,
+/// then `tput`, then 80x24 (e.g. Windows without stty).
 fn term_size() -> (u16, u16) {
     fn parse_env(k: &str) -> Option<u16> {
         std::env::var(k).ok().and_then(|v| v.trim().parse::<u16>().ok()).filter(|n| *n >= 8)
@@ -524,6 +535,13 @@ fn term_size() -> (u16, u16) {
         let out = std::process::Command::new("tput").arg(arg).output().ok()?;
         String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok().filter(|n| *n >= 8)
     }
+    fn stty_size() -> Option<(u16, u16)> {
+        let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+        let out = std::process::Command::new("stty").arg("size").stdin(tty).output().ok()?;
+        if !out.status.success() { return None; }
+        parse_stty_size(&String::from_utf8_lossy(&out.stdout))
+    }
+    if let Some(sz) = stty_size() { return (sz.0.max(20), sz.1.max(8)); }
     let cols = parse_env("COLUMNS").or_else(|| tput("cols")).unwrap_or(80).max(20);
     let rows = parse_env("LINES").or_else(|| tput("lines")).unwrap_or(24).max(8);
     (cols, rows)
@@ -537,19 +555,20 @@ fn box_rows(rows: u16) -> (u16, u16, u16, u16, u16) {
 
 fn splash_art() -> Vec<&'static str> {
     vec![
-        "     ·········     ",
-        "   ··           ·· ",
-        "  ·               ·",
-        "  ·               ·",
-        "   ··           ·· ",
-        "     ·········     ",
-        "  ···············  ",
-        " ·                 ·",
-        " ·       ···       ·",
-        " ·        ·        ·",
-        " ·        ·        ·",
-        " ·                 ·",
-        "  ···············  ",
+        "      ••••••••••••      ",
+        "    •••            •••  ",
+        "   ••                •• ",
+        "   ••                •• ",
+        "    •••            •••  ",
+        "      ••••••••••••      ",
+        "  ••••••••••••••••••••  ",
+        " •••                  •••",
+        " •••        ••        •••",
+        " •••       ••••       •••",
+        " •••        ••        •••",
+        " •••        ••        •••",
+        " •••                  •••",
+        "  ••••••••••••••••••••  ",
     ]
 }
 
@@ -608,7 +627,7 @@ fn print_splash(cols: u16, rows: u16, notice: Option<&str>) {
     }
     if let Some(n) = notice {
         let row = (start + art.len() as u16 + 3).min(region_bottom.saturating_sub(1).max(start + art.len() as u16));
-        out.push_str(&format!("\u{1b}[{row};1H  {} {}", paint("32", "✓"), dim(n)));
+        out.push_str(&format!("\u{1b}[{row};1H  {} {}", paint("32", "✓"), paint("1", n)));
     }
     print!("{out}");
     let _ = std::io::stdout().flush();
@@ -638,6 +657,127 @@ impl Drop for BottomGuard {
     }
 }
 
+
+/// All REPL slash commands: (name, usage, one-line description).
+/// Drives /help output, Tab completion, and ghost hints so the three
+/// can never drift apart.
+const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
+    ("help", "/help", "show all available commands"),
+    ("new", "/new", "start a fresh session"),
+    ("sessions", "/sessions", "list stored sessions"),
+    ("resume", "/resume <session-id>", "resume a stored session"),
+    ("rewind", "/rewind <turn>", "undo workspace to a turn snapshot"),
+    ("status", "/status", "git status"),
+    ("diff", "/diff", "git diffstat"),
+    ("providers", "/providers", "show providers and configured keys"),
+    ("model", "/model [provider[:model]]", "switch provider (logs in inline if needed)"),
+    ("login", "/login <provider>", "save a provider API key"),
+    ("update", "/update", "update airlock to the latest version"),
+    ("exec", "/exec <code>", "run sandbox JS directly, no LLM"),
+    ("clear", "/clear", "clear screen and redraw the splash"),
+    ("quit", "/quit", "exit the session"),
+];
+
+fn print_slash_help() {
+    println!("{}", bold("commands:"));
+    for (_, usage, desc) in SLASH_COMMANDS {
+        println!("  {:<26} {}", usage, desc);
+    }
+    println!("  {}", dim("aliases: ? = /help · q, exit = /quit · press Tab after / for completion"));
+}
+
+struct SlashHint(String);
+
+impl rustyline::hint::Hint for SlashHint {
+    fn display(&self) -> &str { &self.0 }
+    fn completion(&self) -> Option<&str> { None }
+}
+
+/// rustyline helper: Tab-completion for slash commands (with
+/// descriptions), provider names after /model and /login, and session
+/// ids after /resume; plus a ghost hint completing the command name.
+struct SlashHelper { root: PathBuf }
+
+impl Default for SlashHelper {
+    fn default() -> Self { Self { root: PathBuf::from(".") } }
+}
+
+impl SlashHelper {
+    fn arg_items(&self, cmd: &str) -> Vec<String> {
+        match cmd {
+            "model" | "login" => provider::catalogue().iter().map(|p| p.id.to_string()).collect(),
+            "resume" => airlock::kv::list_sessions(&self.root),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl rustyline::completion::Completer for SlashHelper {
+    type Candidate = rustyline::completion::Pair;
+    fn complete(&self, line: &str, pos: usize, _ctx: &rustyline::Context<'_>)
+        -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
+        let upto = &line[..pos.min(line.len())];
+        Ok(slash_complete(&self.root, upto))
+    }
+}
+
+/// Pure completion logic (unit-testable without a rustyline Context):
+/// `/` + fragment completes command names; after a space, completes
+/// that command's argument (providers for /model|/login, sessions
+/// for /resume). Returns (replacement_start, candidates).
+fn slash_complete(root: &Path, upto: &str) -> (usize, Vec<rustyline::completion::Pair>) {
+    use rustyline::completion::Pair;
+    let Some(rest) = upto.strip_prefix('/') else { return (upto.len(), Vec::new()) };
+    if !rest.contains(' ') {
+        let cands = SLASH_COMMANDS.iter()
+            .filter(|(name, _, _)| name.starts_with(rest))
+            .map(|(name, usage, desc)| Pair {
+                display: format!("{:<26} {}", usage, desc),
+                replacement: name.to_string(),
+            })
+            .collect();
+        return (1, cands);
+    }
+    let (cmd, frag) = rest.split_once(' ').unwrap();
+    let start = upto.len() - frag.len();
+    let items: Vec<String> = match cmd {
+        "model" | "login" => provider::catalogue().iter().map(|p| p.id.to_string()).collect(),
+        "resume" => airlock::kv::list_sessions(root),
+        _ => Vec::new(),
+    };
+    let cands = items.into_iter()
+        .filter(|i| i.starts_with(frag))
+        .map(|i| Pair { display: i.clone(), replacement: i })
+        .collect();
+    (start, cands)
+}
+
+impl rustyline::hint::Hinter for SlashHelper {
+    type Hint = SlashHint;
+    fn hint(&self, line: &str, pos: usize, _ctx: &rustyline::Context<'_>) -> Option<Self::Hint> {
+        if pos < line.len() { return None; }
+        let upto = &line[..pos];
+        let rest = upto.strip_prefix('/')?;
+        if let Some((cmd, frag)) = rest.split_once(' ') {
+            let first = self.arg_items(cmd).into_iter()
+                .find(|i| i.starts_with(frag) && i.len() > frag.len())?;
+            return Some(SlashHint(first[frag.len()..].to_string()));
+        }
+        if rest.is_empty() {
+            return Some(SlashHint("help — show all available commands".to_string()));
+        }
+        let m: Vec<_> = SLASH_COMMANDS.iter()
+            .filter(|(name, _, _)| name.starts_with(rest) && *name != rest).collect();
+        if m.len() == 1 {
+            Some(SlashHint(format!("{} — {}", &m[0].0[rest.len()..], m[0].2)))
+        } else { None }
+    }
+}
+
+impl rustyline::Helper for SlashHelper {}
+impl rustyline::highlight::Highlighter for SlashHelper {}
+impl rustyline::validate::Validator for SlashHelper {}
+
 fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: bool, deadline_ms: u64) -> anyhow::Result<()> {
     let tty_mode = repl_tty_mode();
     let had_existing = latest_session(root).is_some();
@@ -649,7 +789,8 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
     let hist_dir = Vault::default_dir();
     let _ = std::fs::create_dir_all(&hist_dir);
     let hist_path = hist_dir.join("history");
-    let mut rl = rustyline::Editor::<(), rustyline::history::FileHistory>::new().map_err(|e| anyhow::anyhow!("terminal init: {e}"))?;
+    let mut rl = rustyline::Editor::<SlashHelper, rustyline::history::FileHistory>::new().map_err(|e| anyhow::anyhow!("terminal init: {e}"))?;
+    rl.set_helper(Some(SlashHelper { root: root.to_path_buf() }));
     let _ = rl.load_history(&hist_path);
 
     if tty_mode {
@@ -721,7 +862,7 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
             let cmd = parts.next().unwrap_or("");
             let arg = parts.next().unwrap_or("").trim();
             match cmd {
-                "help" | "?" => println!("{}\n  /new · /sessions · /resume <id> · /rewind <turn> · /status · /diff\n  /providers · /model [provider[:model]] (picks + logs in) · /login <provider> · /update · /exec <code> · /clear · /quit\n  tip: end a line with \\ to continue on the next line.", bold("commands:")),
+                "" | "help" | "?" => print_slash_help(),
                 "quit" | "exit" | "q" => { println!("bye 👋"); let _ = rl.save_history(&hist_path); return Ok(()); }
                 "clear" => {
                     if tty_mode {
@@ -1011,6 +1152,43 @@ mod tests {
             assert!(start >= 1 && start + art.len() as u16 <= region_bottom + 1,
                 "splash must fit region: rows={rows} start={start} len={}", art.len());
         }
+    }
+
+    #[test]
+    fn parse_stty_size_output() {
+        assert_eq!(super::parse_stty_size("40 120\n"), Some((120, 40)));
+        assert_eq!(super::parse_stty_size("24 80"), Some((80, 24)));
+        assert_eq!(super::parse_stty_size("garbage"), None);
+        assert_eq!(super::parse_stty_size("2 3"), None, "below minimum rejected");
+    }
+
+    #[test]
+    fn slash_completion_covers_commands_providers_sessions() {
+        let dir = std::env::temp_dir().join(format!("airlock-slash-{}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join(".airlock/sessions/aaa-one")).unwrap();
+        std::fs::create_dir_all(dir.join(".airlock/sessions/bbb-two")).unwrap();
+        // bare "/" lists every command with descriptions
+        let (start, cands) = super::slash_complete(&dir, "/");
+        assert_eq!(start, 1);
+        assert_eq!(cands.len(), super::SLASH_COMMANDS.len());
+        assert!(cands.iter().any(|c| c.display.contains("/resume <session-id>")), "{:?}", cands.iter().map(|c| c.display.clone()).collect::<Vec<_>>());
+        // prefix narrows
+        let (_, cands) = super::slash_complete(&dir, "/mo");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].replacement, "model");
+        // provider args
+        let (start, cands) = super::slash_complete(&dir, "/model an");
+        assert_eq!(start, 7);
+        assert!(cands.iter().any(|c| c.replacement == "anthropic"));
+        // session args
+        let (_, cands) = super::slash_complete(&dir, "/resume bbb");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].replacement, "bbb-two");
+        // non-slash lines complete nothing
+        let (_, cands) = super::slash_complete(&dir, "hello");
+        assert!(cands.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
