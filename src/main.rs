@@ -212,8 +212,9 @@ fn open_default_session(root: &Path, fresh: bool) -> anyhow::Result<SessionStore
 }
 
 fn provider_configured(vault: &Vault, pid: &str) -> bool {
-    vault.has(pid) || provider::provider_info(pid)
-        .map(|i| std::env::var(i.env_var).is_ok_and(|key| !key.trim().is_empty())).unwrap_or(false)
+    provider::provider_info(pid).is_some_and(|info| {
+        std::env::var(info.env_var).is_ok_and(|key| !key.trim().is_empty()) || vault.has(pid)
+    })
 }
 
 /// Subscription CLIs reachable through the bridge (Lane 3): the CLI's

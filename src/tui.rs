@@ -45,6 +45,11 @@ struct Picker {
     options: Vec<String>,
 }
 
+struct KeyPrompt {
+    provider: String,
+    select_after_save: Option<String>,
+}
+
 #[derive(Default)]
 struct Screen {
     response: String,
@@ -61,7 +66,7 @@ struct Screen {
     full_access: bool,
     selected: usize,
     picker: Option<Picker>,
-    login: Option<String>,
+    login: Option<KeyPrompt>,
     rewind: Option<u64>,
 }
 
@@ -366,7 +371,7 @@ impl Screen {
         let title = if let Some(turn) = self.rewind {
             picker_title = format!(" Restore turn {turn}? Y restore · N back ");
             &picker_title
-        } else if let Some(provider) = &self.login {
+        } else if let Some(KeyPrompt { provider, .. }) = &self.login {
             picker_title = format!(" API key for {provider} ");
             &picker_title
         } else if let Some(picker) = &self.picker {
@@ -508,6 +513,14 @@ fn leave_terminal() -> std::io::Result<()> {
     paste
 }
 
+fn model_label(providers: &[String], vault: &Vault, cfg: &RunConfig) -> String {
+    let label = repl::status_label(providers, vault, &cfg.profiles);
+    match (label.rsplit_once(" • "), cfg.effort) {
+        (Some((name, _)), Some(effort)) => format!("{name} • {}", effort.as_str()),
+        _ => label,
+    }
+}
+
 pub(super) fn run(
     root: &Path,
     cfg: &RunConfig,
@@ -516,7 +529,7 @@ pub(super) fn run(
     fresh: bool,
 ) -> anyhow::Result<()> {
     let store = open_default_session(root, fresh)?;
-    let model = repl::status_label(providers, vault, &cfg.profiles);
+    let model = model_label(providers, vault, cfg);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = leave_terminal();
@@ -687,14 +700,25 @@ fn event_loop(
                 screen.selected = 0;
             }
             KeyCode::Enter => {
-                if let Some(provider) = screen.login.take() {
+                if let Some(KeyPrompt {
+                    provider,
+                    select_after_save,
+                }) = screen.login.take()
+                {
                     let key = std::mem::take(&mut screen.input);
                     if key.trim().is_empty() {
                         screen.message("Login", "No key entered");
+                    } else if key.trim().chars().any(char::is_control) {
+                        screen.message("Login", "Expected a single-line key");
                     } else {
                         match vault.store(&provider, key.trim()) {
                             Ok(_) => {
-                                screen.message("Login", format!("Saved credential for {provider}"))
+                                screen.message("Login", format!("Saved credential for {provider}"));
+                                if let Some(spec) = select_after_save {
+                                    providers = vec![spec.clone()];
+                                    screen.message("Model", spec);
+                                }
+                                model = model_label(&providers, vault, &cfg);
                             }
                             Err(error) => screen.message("Error", error.to_string()),
                         }
@@ -738,14 +762,7 @@ fn event_loop(
                         };
                         match workspace.command(&mut screen, text) {
                             Ok(()) => {
-                                model = repl::status_label(&providers, vault, &cfg.profiles);
-                                if let Some(effort) = cfg.effort {
-                                    model = format!(
-                                        "{} • {}",
-                                        model.split(" • ").next().unwrap_or(&model),
-                                        effort.as_str()
-                                    );
-                                }
+                                model = model_label(&providers, vault, &cfg);
                             }
                             Err(err) => screen.message("Error", err.to_string()),
                         }
@@ -837,7 +854,11 @@ impl Workspace<'_> {
                         "Unknown provider {id}"
                     );
                     if !provider_configured(self.vault, id) {
-                        screen.login = Some(id.to_owned());
+                        screen.login = Some(KeyPrompt {
+                            provider: id.to_owned(),
+                            select_after_save: Some(arg.to_owned()),
+                        });
+                        return Ok(());
                     }
                 }
                 *self.providers = vec![arg.to_owned()];
@@ -932,7 +953,10 @@ impl Workspace<'_> {
                     provider::provider_info(arg).is_some(),
                     "Unknown provider {arg}"
                 );
-                screen.login = Some(arg.to_owned());
+                screen.login = Some(KeyPrompt {
+                    provider: arg.to_owned(),
+                    select_after_save: None,
+                });
             }
             _ => anyhow::bail!("Unknown command {cmd}. Ctrl+P opens commands."),
         }
