@@ -7,7 +7,7 @@
 //! byte-stable and hits provider KV caches.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 /// Immutable ~120-token system prompt. Locked by test (token estimate + hash).
 pub const SYSTEM_PROMPT: &str = "You have one tool: exec(code) running ES2023 JS in a sandbox with zero ambient authority. await tools.<ns>.<fn>(args) for every capability; emit findings only via text(str), media via image()/audio(), persist via store(k,v)/load(k), plan via setPlan(str). Read tool micro-signatures in the static prefix; use tools.search()/tools.describe() when the catalog is large. Errors are catchable {code,message,retryable,details}. Mutations are snapshotted and reversible. Be concise; never repeat large outputs — load() refs instead.";
@@ -191,21 +191,8 @@ impl ProviderCapabilities {
 
 /// Deterministic JSON: sorted keys, no whitespace variance.
 pub fn deterministic_json(v: &Value) -> String {
-    // serde_json Map is BTreeMap-backed without preserve_order; sort defensively anyway.
-    fn norm(v: &Value) -> Value {
-        match v {
-            Value::Object(m) => {
-                let mut out = Map::new();
-                let mut keys: Vec<&String> = m.keys().collect();
-                keys.sort();
-                for k in keys { out.insert(k.clone(), norm(&m[k])); }
-                Value::Object(out)
-            }
-            Value::Array(a) => Value::Array(a.iter().map(norm).collect()),
-            other => other.clone(),
-        }
-    }
-    serde_json::to_string(&norm(v)).unwrap_or_else(|_| "null".into())
+    // serde_json uses sorted maps without preserve_order (see Cargo.toml).
+    v.to_string()
 }
 
 /// Static tool prefix dumped after the system prompt for cache stability.
@@ -355,7 +342,19 @@ fn tool_media<'a>(value: &'a Value, kind: &'a str) -> impl Iterator<Item = (&'a 
 fn tool_result_metadata(value: &Value) -> Value {
     let mut copied = value.clone();
     if let Some(obj) = copied.as_object_mut() {
-        obj.remove("zz_signal");
+        // The session log retains the complete ledger for replay. On the wire
+        // send its meter only once, at the cache-friendly end of the result.
+        if let Some(signal @ Value::String(_)) = obj.remove("zz_signal") {
+            if obj.get("status") == Some(&signal) { obj.remove("status"); }
+            if let Some(Value::Array(ledger)) = obj.get_mut("ledger") {
+                if ledger.last() == Some(&signal) { ledger.pop(); }
+            }
+            for key in ["media", "ledger", "done", "calls", "aborted_orphans", "error", "plan"] {
+                if obj.get(key).is_some_and(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)) {
+                    obj.remove(key);
+                }
+            }
+        }
         if let Some(media) = obj.get_mut("media").and_then(Value::as_array_mut) {
             for attachment in media {
                 if let Some(fields) = attachment.as_object_mut() { fields.remove("data_b64"); }
@@ -740,9 +739,16 @@ mod tests {
     #[test]
     fn dynamic_signal_is_last_in_tool_result_not_static_prefix() {
         let sig = "[turn 2 | ctx: 3k/64k | cache: 80% | cost: $0.01 | elapsed: 2.0s/60.0s]";
-        let content = json!({"status": sig, "zz_signal": sig, "texts": ["x"]});
+        let content = json!({"status": sig, "zz_signal": sig, "texts": ["x"],
+            "ledger": ["[DONE] write", sig], "error": null, "media": [], "calls": []});
         let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi"), Msg::tool_result("c1", content, false)];
         let opts = CompileOpts { tool_signatures: vec!["tools.fs.read({path:string}):Promise<unknown>".into()], ..Default::default() };
+        for kind in [WireKind::Anthropic, WireKind::OpenAiCompat, WireKind::OpenAiResponses, WireKind::Gemini] {
+            let wire = compile(kind, &msgs, &opts).to_string();
+            assert_eq!(wire.matches(sig).count(), 1, "{kind:?}");
+            assert!(wire.contains("[DONE] write"));
+            assert!(!wire.contains("aborted_orphans"));
+        }
         let a = compile(WireKind::Anthropic, &msgs, &opts);
         let parts = a["messages"][1]["content"][0]["content"].as_array().unwrap();
         assert_eq!(parts.last().unwrap()["text"], sig, "meter must be last tool-result text block");
