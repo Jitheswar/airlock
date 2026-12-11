@@ -286,6 +286,96 @@ fn bench_analysis_cli_reports_cost_and_completion() {
 }
 
 #[test]
+fn resource_meter_in_cli_exec_result() {
+    let root = tmp_root("meter");
+    let bin = env!("CARGO_BIN_EXE_airlock");
+    let out = Command::new(bin)
+        .args(["--root", &root.to_string_lossy(), "--deadline-secs", "60", "exec", "text('meter-ok')"])
+        .output().unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("meter-ok"), "{stdout}");
+    assert!(stdout.contains("ctx:"), "resource meter must be in the exec result: {stdout}");
+    assert!(stdout.contains("cache:") && stdout.contains("elapsed:"), "{stdout}");
+    assert!(stdout.contains("zz_signal"), "dynamic signal field present: {stdout}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn external_boundary_skips_internal_hitl() {
+    let root = tmp_root("boundary");
+    let bin = env!("CARGO_BIN_EXE_airlock");
+    let code = "try { await tools.sh.run({cmd:'rm -rf nowhere'}); text('ran'); } catch (e) { text(e.code); }";
+    let host = Command::new(bin).args(["--root", &root.to_string_lossy(), "--hitl", "deny",
+        "--boundary", "host", "exec", code]).output().unwrap();
+    let host_out = String::from_utf8_lossy(&host.stdout);
+    assert!(host_out.contains("hitl_denied"), "host HITL must fire: {host_out}");
+    let external = Command::new(bin).args(["--root", &root.to_string_lossy(), "--hitl", "deny",
+        "--boundary", "external", "exec", code]).output().unwrap();
+    let ext_out = String::from_utf8_lossy(&external.stdout);
+    assert!(ext_out.contains("ran"), "external boundary bypasses internal HITL: {ext_out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bench_compare_profiles_reports_metrics() {
+    let root = tmp_root("compare");
+    let events = root.join("workload.jsonl");
+    let body = [
+        json!({"seq":0,"ts_ms":1000,"kind":"user","data":{"text":"fix bug"}}),
+        json!({"seq":1,"ts_ms":1100,"kind":"assistant","data":{"msg":{"role":"assistant","content":[{"kind":"text","text":"ok"}]}}}),
+        json!({"seq":2,"ts_ms":1200,"kind":"tool","data":{"tool_call_id":"c1","code":"text(1)","result":{"texts":["x"]},"is_error":false}}),
+        json!({"seq":3,"ts_ms":2000,"kind":"assistant","data":{"msg":{"role":"assistant","content":[{"kind":"text","text":"done"}]}}}),
+    ].iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    std::fs::write(&events, body).unwrap();
+    let config = root.join("pricing.toml");
+    std::fs::write(&config, "[models.claude-sonnet-4-7]\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_airlock");
+    let out = Command::new(bin).args(["--root", &root.to_string_lossy(), "bench",
+        "--events", &events.to_string_lossy(), "--compare-profiles", "--json",
+        "--model", "claude-sonnet-4-7"])
+        .env("AIRLOCK_CONFIG", &config).output().unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("JSON expected ({e}): {stdout}"));
+    let rows = v.as_array().expect("comparison rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["frontier"], true);
+    assert!(rows[0]["minimal_self_prune"]["score"].as_f64().unwrap() > 0.0);
+    assert!(rows[0]["minimal_self_prune"]["cost_per_completed_task"].is_number());
+    assert!(rows[0]["minimal_self_prune"]["cache_hit_rate"].is_number());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repo_config_skipped_until_explicit_trust() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = tmp_root("trust");
+    let trust_file = root.join("trusted_dirs.json");
+    std::fs::write(root.join(".harness.toml"), "[models.m]\ndefault_effort = \"high\"\n").unwrap();
+    let events = root.join("workload.jsonl");
+    std::fs::write(&events, "{\"seq\":0,\"ts_ms\":1000,\"kind\":\"user\",\"data\":{\"text\":\"x\"}}\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_airlock");
+    let bench = || Command::new(bin)
+        .args(["--root", &root.to_string_lossy(), "bench", "--events", &events.to_string_lossy(),
+               "--model", "anthropic:m", "--json"])
+        .env("AIRLOCK_TRUST_FILE", &trust_file)
+        .output().unwrap();
+    let before = bench();
+    assert!(before.status.success(), "stderr={}", String::from_utf8_lossy(&before.stderr));
+    let before_v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&before.stdout)).unwrap();
+    assert!(before_v["profile"].as_str().unwrap().contains("effort=medium"), "untrusted config skipped: {before_v}");
+    let trusted = Command::new(bin).args(["--root", &root.to_string_lossy(), "trust", "."])
+        .env("AIRLOCK_TRUST_FILE", &trust_file).output().unwrap();
+    assert!(trusted.status.success() && String::from_utf8_lossy(&trusted.stdout).contains("trusted"), "{trusted:?}");
+    let after = bench();
+    let after_v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&after.stdout)).unwrap();
+    assert!(after_v["profile"].as_str().unwrap().contains("effort=high"), "trusted config loaded: {after_v}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn repl_model_command_logs_in_inline() {
     // /model <provider> must pick AND log in inline — users are never
     // stranded on an auth error after choosing a provider in the REPL.

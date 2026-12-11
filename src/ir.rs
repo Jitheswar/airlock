@@ -37,14 +37,18 @@ pub enum Block {
 pub struct Msg {
     pub role: Role,
     pub content: Vec<Block>,
+    /// Provider-side response id (OpenAI Responses), threaded back on the
+    /// next request when the model supports persistent responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
 }
 
 impl Msg {
-    pub fn system(text: &str) -> Self { Self { role: Role::System, content: vec![Block::Text { text: text.into() }] } }
-    pub fn user(text: &str) -> Self { Self { role: Role::User, content: vec![Block::Text { text: text.into() }] } }
-    pub fn assistant_text(text: &str) -> Self { Self { role: Role::Assistant, content: vec![Block::Text { text: text.into() }] } }
+    pub fn system(text: &str) -> Self { Self { role: Role::System, content: vec![Block::Text { text: text.into() }], response_id: None } }
+    pub fn user(text: &str) -> Self { Self { role: Role::User, content: vec![Block::Text { text: text.into() }], response_id: None } }
+    pub fn assistant_text(text: &str) -> Self { Self { role: Role::Assistant, content: vec![Block::Text { text: text.into() }], response_id: None } }
     pub fn tool_result(id: &str, content: Value, is_error: bool) -> Self {
-        Self { role: Role::Tool, content: vec![Block::ToolResult { tool_call_id: id.into(), content, is_error }] }
+        Self { role: Role::Tool, content: vec![Block::ToolResult { tool_call_id: id.into(), content, is_error }], response_id: None }
     }
     pub fn to_value(&self) -> Value { serde_json::to_value(self).unwrap_or(Value::Null) }
     pub fn from_value(v: &Value) -> Option<Self> { serde_json::from_value(v.clone()).ok() }
@@ -56,29 +60,40 @@ impl Msg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireKind { Anthropic, OpenAiCompat, Gemini }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Compute depth requested by the orchestrator. The five levels map onto
+/// each provider's native control; levels above `high` are only ever sent
+/// when the model's capability matrix says the wire mode supports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Effort { Low, Medium, High }
+pub enum Effort { Low, Medium, High, XHigh, Max }
 
-/// Native reasoning control, resolved per model (see `profiles`).
-/// `Adaptive` lets the provider decide depth natively (Anthropic
-/// `thinking:{type:"adaptive"}` + `output_config.effort`, OpenAI
-/// `reasoning_effort`, Gemini dynamic thinking budget). `Off` disables
-/// provider reasoning entirely. Effort *level* travels separately as
-/// [`Effort`] — never as prose in the prompt.
+/// Native reasoning mode. `BetweenTools` asks the provider to defer thinking
+/// until between tool calls; it is never combined with xhigh/max effort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum ThinkingMode { #[default] Adaptive, Off }
+pub enum ThinkingMode {
+    #[default]
+    Adaptive,
+    Off,
+    BetweenTools,
+}
 
 impl ThinkingMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "adaptive" | "on" | "enabled" => Some(Self::Adaptive),
             "off" | "disabled" | "none" => Some(Self::Off),
+            "between_tools" | "between-tools" => Some(Self::BetweenTools),
             _ => None,
         }
     }
-    pub fn as_str(&self) -> &'static str { match self { Self::Adaptive => "adaptive", Self::Off => "off" } }
+    pub fn as_str(&self) -> &'static str {
+        match self { Self::Adaptive => "adaptive", Self::Off => "off", Self::BetweenTools => "between_tools" }
+    }
+    /// Modes that an xhigh/max effort must never be paired with on the wire.
+    pub fn conflicts_with_max_effort(&self) -> bool {
+        matches!(self, Self::Off | Self::BetweenTools)
+    }
 }
 
 impl Effort {
@@ -87,12 +102,96 @@ impl Effort {
             "low" => Some(Self::Low),
             "medium" | "med" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "xhigh" | "extra_high" => Some(Self::XHigh),
+            "max" | "maximum" => Some(Self::Max),
             _ => None,
         }
     }
     pub fn as_str(&self) -> &'static str {
-        match self { Self::Low => "low", Self::Medium => "medium", Self::High => "high" }
+        match self { Self::Low => "low", Self::Medium => "medium", Self::High => "high",
+            Self::XHigh => "xhigh", Self::Max => "max" }
     }
+}
+
+/// Declarative per-model capability matrix. The orchestrator emits abstract
+/// intent (tier/effort/speed/steering); each provider adapter consults this
+/// matrix and translates only the fields the target actually supports.
+/// Unsupported fields are dropped or safely clamped — never guessed — which
+/// is what keeps strict endpoints from returning HTTP 400.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    pub supports_adaptive_thinking: bool,
+    pub supports_thinking_disabled: bool,
+    pub supports_between_tools: bool,
+    pub supports_per_message_effort: bool,
+    pub supports_speed: bool,
+    pub supports_ws_steering: bool,
+    pub cache_safe_effort_switch: bool,
+}
+
+impl Default for ProviderCapabilities {
+    /// Full native controls: preserves the historical wire shape for callers
+    /// that do not supply a registry capability set (IR unit tests, mocks).
+    fn default() -> Self { Self::native_full() }
+}
+
+impl ProviderCapabilities {
+    pub fn none() -> Self {
+        Self { supports_adaptive_thinking: false, supports_thinking_disabled: false,
+            supports_between_tools: false, supports_per_message_effort: false,
+            supports_speed: false, supports_ws_steering: false, cache_safe_effort_switch: false }
+    }
+    /// Anthropic Claude 4.7+/5.x: adaptive thinking, per-message effort,
+    /// between-tools, cache-safe effort switching. No speed or WS steering.
+    pub fn claude_frontier() -> Self {
+        Self { supports_adaptive_thinking: true, supports_thinking_disabled: true,
+            supports_between_tools: true, supports_per_message_effort: true,
+            supports_speed: false, supports_ws_steering: false, cache_safe_effort_switch: true }
+    }
+    /// OpenAI Responses/Codex: reasoning effort, speed, persistent response
+    /// id (WebSocket steering). Older chat models lack the latter two.
+    pub fn openai_responses() -> Self {
+        Self { supports_adaptive_thinking: true, supports_thinking_disabled: true,
+            supports_between_tools: false, supports_per_message_effort: false,
+            supports_speed: true, supports_ws_steering: true, cache_safe_effort_switch: true }
+    }
+    pub fn openai_chat() -> Self {
+        Self { supports_adaptive_thinking: true, supports_thinking_disabled: true,
+            supports_between_tools: false, supports_per_message_effort: false,
+            supports_speed: false, supports_ws_steering: false, cache_safe_effort_switch: false }
+    }
+    /// Grok/GLM/MiniMax/Muse and other strict OpenAI-compatible endpoints:
+    /// no reasoning, speed, or steering fields may appear on the wire.
+    pub fn strict_compat() -> Self { Self::none() }
+    pub fn gemini() -> Self {
+        Self { supports_adaptive_thinking: true, supports_thinking_disabled: true,
+            ..Self::none() }
+    }
+    /// Full native controls (default for capability-agnostic callers).
+    pub fn native_full() -> Self {
+        Self { supports_adaptive_thinking: true, supports_thinking_disabled: true,
+            supports_between_tools: false, supports_per_message_effort: true,
+            supports_speed: false, supports_ws_steering: false, cache_safe_effort_switch: true }
+    }
+    /// Effort level that is safe to emit for the requested thinking mode:
+    /// disabled/between_tools must never be combined with xhigh/max (400).
+    pub fn safe_effort(&self, mode: ThinkingMode, effort: Effort) -> Effort {
+        if mode.conflicts_with_max_effort() && effort > Effort::High { Effort::High } else { effort }
+    }
+    /// Thinking mode safe to emit: fall back to adaptive when a requested
+    /// mode is unsupported, or `None` when the endpoint has no native
+    /// reasoning control at all (the field is then omitted entirely).
+    pub fn safe_thinking(&self, mode: ThinkingMode) -> Option<ThinkingMode> {
+        match mode {
+            ThinkingMode::Adaptive if self.supports_adaptive_thinking => Some(mode),
+            ThinkingMode::Off if self.supports_thinking_disabled => Some(mode),
+            ThinkingMode::BetweenTools if self.supports_between_tools => Some(mode),
+            _ if self.supports_adaptive_thinking => Some(ThinkingMode::Adaptive),
+            _ => None,
+        }
+    }
+    /// Whether dynamic per-turn effort changes can preserve the prompt cache.
+    pub fn may_switch_effort(&self) -> bool { self.cache_safe_effort_switch }
 }
 
 /// Deterministic JSON: sorted keys, no whitespace variance.
@@ -121,12 +220,50 @@ pub fn static_prefix(signatures: &[String]) -> String {
     format!("TOOLS:\n{}\n", signatures.join("\n"))
 }
 
+/// Independent latency axis. Abstract intent: adapters map it to a native
+/// field only when `supports_speed` is set (OpenAI Responses); strict
+/// OpenAI-compatible endpoints never see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Speed { #[default] Standard, Fast, Ultrafast }
+
+impl Speed {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" | "normal" => Some(Self::Standard),
+            "fast" => Some(Self::Fast),
+            "ultrafast" | "ultra_fast" | "ultra" => Some(Self::Ultrafast),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self { Self::Standard => "standard", Self::Fast => "fast", Self::Ultrafast => "ultrafast" }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CompileOpts {
     pub model: String,
     pub effort: Effort,
     pub thinking_mode: ThinkingMode,
     pub tool_signatures: Vec<String>, // sorted; included in static prefix
     pub max_tokens: u32,
+    /// Registry capability matrix for this exact model.
+    pub caps: ProviderCapabilities,
+    pub speed: Speed,
+    /// Persistent Responses id, used only when WS steering is supported.
+    pub previous_response_id: Option<String>,
+    /// Live steering notes pushed at the turn boundary (WS-capable providers
+    /// also receive them as an explicit steering field).
+    pub steering_queue: Vec<String>,
+}
+
+impl Default for CompileOpts {
+    fn default() -> Self {
+        Self { model: String::new(), effort: Effort::Medium, thinking_mode: ThinkingMode::Adaptive,
+            tool_signatures: Vec::new(), max_tokens: 8192, caps: ProviderCapabilities::default(),
+            speed: Speed::Standard, previous_response_id: None, steering_queue: Vec::new() }
+    }
 }
 
 /// Compile IR for one provider. The returned JSON has cache breakpoints on
@@ -172,9 +309,17 @@ fn compile_anthropic(msgs: &[Msg], opts: &CompileOpts) -> Value {
                 Block::Image { data_b64, mime } => content.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data_b64}})),
                 Block::Audio { .. } => content.push(json!({"type":"text","text":"[audio omitted: Anthropic wire format]"})),
                 Block::ToolCall { id, name, args } => content.push(json!({"type":"tool_use","id":id,"name":name,"input":args})),
-                Block::ToolResult { tool_call_id, content: c, is_error } => content.push(json!({
-                    "type":"tool_result","tool_use_id":tool_call_id,
-                    "content": block_text_value(c), "is_error": is_error})),
+                Block::ToolResult { tool_call_id, content: c, is_error } => {
+                    let mut parts = block_text_value(c);
+                    // Dynamic time/cost meter always goes at the END of the
+                    // latest exec result — never in the static prefix.
+                    if let Some(sig) = tool_result_signal(c) {
+                        parts.as_array_mut().expect("content array").push(json!({"type":"text","text":sig}));
+                    }
+                    content.push(json!({
+                        "type":"tool_result","tool_use_id":tool_call_id,
+                        "content": parts, "is_error": is_error}));
+                }
             }
         }
         out_msgs.push(json!({"role":role,"content":content}));
@@ -186,15 +331,26 @@ fn compile_anthropic(msgs: &[Msg], opts: &CompileOpts) -> Value {
         "max_tokens": opts.max_tokens,
         "tools": [{"name":"exec","description":SYSTEM_PROMPT_TOOL_DESC,"input_schema":crate::schema::exec_tool_schema()}],
     });
-    match opts.thinking_mode {
-        // Native adaptive thinking; depth is set by the API parameter only.
-        ThinkingMode::Adaptive => {
-            out["thinking"] = json!({"type": "adaptive"});
-            out["output_config"] = json!({"effort": opts.effort.as_str()});
+    // Capability-aware translation: only supported fields reach the wire.
+    if let Some(mode) = opts.caps.safe_thinking(opts.thinking_mode) {
+        let effort = opts.caps.safe_effort(mode, opts.effort);
+        match mode {
+            ThinkingMode::Adaptive => {
+                out["thinking"] = json!({"type": "adaptive"});
+                if opts.caps.supports_per_message_effort {
+                    out["output_config"] = json!({"effort": effort.as_str()});
+                }
+            }
+            ThinkingMode::Off => { out["thinking"] = json!({"type": "disabled"}); }
+            ThinkingMode::BetweenTools => { out["thinking"] = json!({"type": "between_tools"}); }
         }
-        ThinkingMode::Off => out["thinking"] = json!({"type": "disabled"}),
     }
     out
+}
+
+/// Extract the dynamic footer from an exec tool-result payload.
+pub fn tool_result_signal(c: &Value) -> Option<String> {
+    c.get("zz_signal").and_then(|v| v.as_str()).map(str::to_string)
 }
 
 fn block_text_value(c: &Value) -> Value {
@@ -225,7 +381,12 @@ fn compile_openai(msgs: &[Msg], opts: &CompileOpts) -> Value {
             Role::Tool => {
                 for b in &m.content {
                     if let Block::ToolResult { tool_call_id, content, .. } = b {
-                        out.push(json!({"role":"tool","tool_call_id":tool_call_id,"content":deterministic_json(content)}));
+                        let mut text = deterministic_json(content);
+                        if let Some(sig) = tool_result_signal(content) {
+                            text.push('\n');
+                            text.push_str(&sig);
+                        }
+                        out.push(json!({"role":"tool","tool_call_id":tool_call_id,"content":text}));
                     }
                 }
             }
@@ -250,8 +411,28 @@ fn compile_openai(msgs: &[Msg], opts: &CompileOpts) -> Value {
         "max_tokens": opts.max_tokens,
         "tools": [exec_tool_openai()],
     });
-    if opts.thinking_mode == ThinkingMode::Adaptive {
-        body["reasoning_effort"] = json!(opts.effort.as_str());
+    if let Some(mode) = opts.caps.safe_thinking(opts.thinking_mode) {
+        if mode == ThinkingMode::Adaptive {
+            let effort = opts.caps.safe_effort(mode, opts.effort).as_str();
+            if opts.caps.supports_ws_steering {
+                // OpenAI Responses/Codex: native reasoning object.
+                body["reasoning"] = json!({"effort": effort});
+            } else {
+                // Legacy Chat Completions field (capability-permitted).
+                body["reasoning_effort"] = json!(effort);
+            }
+        }
+    }
+    if opts.caps.supports_speed && opts.speed != Speed::Standard {
+        body["speed"] = json!(opts.speed.as_str());
+    }
+    if opts.caps.supports_ws_steering {
+        if let Some(id) = &opts.previous_response_id {
+            body["previous_response_id"] = json!(id);
+        }
+        if !opts.steering_queue.is_empty() {
+            body["steering"] = json!(opts.steering_queue);
+        }
     }
     body
 }
@@ -269,12 +450,18 @@ fn compile_gemini(msgs: &[Msg], opts: &CompileOpts) -> Value {
                 Block::Image { data_b64, mime } => parts.push(json!({"inlineData":{"mimeType":mime,"data":data_b64}})),
                 Block::Audio { data_b64, mime } => parts.push(json!({"inlineData":{"mimeType":mime,"data":data_b64}})),
                 Block::ToolCall { id, name, args } => parts.push(json!({"functionCall":{"name":name,"args":args,"id":id}})),
-                Block::ToolResult { content, .. } => parts.push(json!({"functionResponse":{"name":"exec","response":{"result":content}}})),
+                Block::ToolResult { content, .. } => {
+                    let mut resp = json!({"result": content});
+                    if let Some(sig) = tool_result_signal(content) { resp["signal"] = json!(sig); }
+                    parts.push(json!({"functionResponse":{"name":"exec","response":resp}}));
+                }
             }
         }
         contents.push(json!({"role":role,"parts":parts}));
     }
-    let think_budget = match opts.thinking_mode { ThinkingMode::Adaptive => -1, ThinkingMode::Off => 0 };
+    let think_budget = match opts.caps.safe_thinking(opts.thinking_mode) {
+        Some(ThinkingMode::Off) => 0, Some(_) => -1, None => 0,
+    };
     json!({
         "systemInstruction": {"parts":[{"text": format!("{sys}\n{prefix}")}]},
         "contents": contents,
@@ -300,7 +487,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                     _ => {}
                 }
             }
-            Some(Msg { role: Role::Assistant, content: blocks })
+            Some(Msg { role: Role::Assistant, content: blocks, response_id: None })
         }
         WireKind::OpenAiCompat => {
             let choice = body.get("choices")?.as_array()?.first()?;
@@ -321,7 +508,8 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                     });
                 }
             }
-            Some(Msg { role: Role::Assistant, content: blocks })
+            let response_id = body.get("id").and_then(|v| v.as_str()).map(String::from);
+            Some(Msg { role: Role::Assistant, content: blocks, response_id })
         }
         WireKind::Gemini => {
             let parts = body.get("candidates")?.as_array()?.first()?.get("content")?.get("parts")?.as_array()?;
@@ -338,7 +526,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                     });
                 }
             }
-            Some(Msg { role: Role::Assistant, content: blocks })
+            Some(Msg { role: Role::Assistant, content: blocks, response_id: None })
         }
     }
 }
@@ -372,7 +560,7 @@ mod tests {
     #[test]
     fn deterministic_and_failover_compile() {
         let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi")];
-        let opts = CompileOpts { model: "m".into(), effort: Effort::Low, thinking_mode: ThinkingMode::Adaptive, tool_signatures: vec!["tools.fs.read({path:string}):Promise<unknown>".into()], max_tokens: 100 };
+        let opts = CompileOpts { model: "m".into(), effort: Effort::Low, thinking_mode: ThinkingMode::Adaptive, tool_signatures: vec!["tools.fs.read({path:string}):Promise<unknown>".into()], max_tokens: 100, ..Default::default() };
         let a = deterministic_json(&compile(WireKind::OpenAiCompat, &msgs, &opts));
         let b = deterministic_json(&compile(WireKind::Anthropic, &msgs, &opts));
         let g = deterministic_json(&compile(WireKind::Gemini, &msgs, &opts));
@@ -396,7 +584,7 @@ mod tests {
     #[test]
     fn native_thinking_modes_compile() {
         let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi")];
-        let base = |tm| CompileOpts { model: "m".into(), effort: Effort::High, thinking_mode: tm, tool_signatures: vec![], max_tokens: 100 };
+        let base = |tm| CompileOpts { model: "m".into(), effort: Effort::High, thinking_mode: tm, tool_signatures: vec![], max_tokens: 100, ..Default::default() };
         let a = compile(WireKind::Anthropic, &msgs, &base(ThinkingMode::Adaptive));
         assert_eq!(a["thinking"], json!({"type": "adaptive"}));
         assert_eq!(a["output_config"]["effort"], "high");
@@ -416,9 +604,10 @@ mod tests {
 
     #[test]
     fn parse_openai_tool_call() {
-        let body = json!({"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{\"code\":\"text(1)\"}"}}]}}]});
+        let body = json!({"id":"resp-42","choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{\"code\":\"text(1)\"}"}}]}}]});
         let m = parse_response(WireKind::OpenAiCompat, &body).unwrap();
         assert_eq!(extract_exec_code(&m).unwrap().1, "text(1)");
+        assert_eq!(m.response_id.as_deref(), Some("resp-42"));
     }
 
     #[test]
@@ -429,5 +618,57 @@ mod tests {
         let g = json!({"candidates":[{"content":{"parts":[{"text":"x"},{"functionCall":{"name":"exec","args":{"code":"text(2)"},"id":"g1"}}]}}]});
         let m2 = parse_response(WireKind::Gemini, &g).unwrap();
         assert_eq!(extract_exec_code(&m2).unwrap().1, "text(2)");
+    }
+
+    #[test]
+    fn capability_matrix_translates_only_supported_fields() {
+        let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi")];
+        // Strict OpenAI-compatible endpoints must see no reasoning/speed/steering.
+        let opts = CompileOpts { model: "grok-4".into(), effort: Effort::Max, thinking_mode: ThinkingMode::Adaptive,
+            speed: Speed::Ultrafast, steering_queue: vec!["note".into()],
+            previous_response_id: Some("r1".into()), caps: ProviderCapabilities::strict_compat(), ..Default::default() };
+        let wire = compile(WireKind::OpenAiCompat, &msgs, &opts);
+        for f in ["reasoning", "reasoning_effort", "speed", "previous_response_id", "steering"] {
+            assert!(wire.get(f).is_none(), "compat must strip {f}: {wire}");
+        }
+        // Responses/Codex: native reasoning object + speed + persistent id.
+        let opts2 = CompileOpts { caps: ProviderCapabilities::openai_responses(), ..opts.clone() };
+        let w2 = compile(WireKind::OpenAiCompat, &msgs, &opts2);
+        assert_eq!(w2["reasoning"]["effort"], "max");
+        assert_eq!(w2["speed"], "ultrafast");
+        assert_eq!(w2["previous_response_id"], "r1");
+        assert_eq!(w2["steering"][0], "note");
+        // Anthropic never emits speed, response id, or budget_tokens.
+        let w3 = compile(WireKind::Anthropic, &msgs, &opts2);
+        assert_eq!(w3["thinking"], json!({"type":"adaptive"}));
+        assert!(w3.get("budget_tokens").is_none() && w3.get("speed").is_none() && w3.get("previous_response_id").is_none());
+    }
+
+    #[test]
+    fn disabled_and_between_tools_never_pair_with_max_effort() {
+        let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi")];
+        for mode in [ThinkingMode::Off, ThinkingMode::BetweenTools] {
+            let opts = CompileOpts { model: "claude-sonnet-4-7".into(), effort: Effort::Max,
+                thinking_mode: mode, caps: ProviderCapabilities::claude_frontier(), ..Default::default() };
+            let w = compile(WireKind::Anthropic, &msgs, &opts);
+            let txt = w.to_string();
+            assert!(!txt.contains("\"max\"") && !txt.contains("\"xhigh\""), "mode {mode:?} + max must clamp: {txt}");
+            assert!(w.get("thinking").and_then(|t| t.get("budget_tokens")).is_none());
+        }
+    }
+
+    #[test]
+    fn dynamic_signal_is_last_in_tool_result_not_static_prefix() {
+        let sig = "[turn 2 | ctx: 3k/64k | cache: 80% | cost: $0.01 | elapsed: 2.0s/60.0s]";
+        let content = json!({"status": sig, "zz_signal": sig, "texts": ["x"]});
+        let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi"), Msg::tool_result("c1", content, false)];
+        let opts = CompileOpts { tool_signatures: vec!["tools.fs.read({path:string}):Promise<unknown>".into()], ..Default::default() };
+        let a = compile(WireKind::Anthropic, &msgs, &opts);
+        let parts = a["messages"][1]["content"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.last().unwrap()["text"], sig, "meter must be last tool-result text block");
+        let o = compile(WireKind::OpenAiCompat, &msgs, &opts);
+        assert!(o["messages"][2]["content"].as_str().unwrap().ends_with(sig), "wire={o}");
+        let prefix = static_prefix(&opts.tool_signatures);
+        assert!(!prefix.contains("elapsed:") && !SYSTEM_PROMPT.contains("ctx:"));
     }
 }

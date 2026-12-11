@@ -10,7 +10,7 @@
 //! moves to the next endpoint in the chain with no history translation loss.
 
 use crate::error::{ToolError, TResult};
-use crate::ir::{compile, parse_response, CompileOpts, Effort, Msg, ThinkingMode, WireKind};
+use crate::ir::{compile, parse_response, CompileOpts, Effort, Msg, Speed, ThinkingMode, WireKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -46,6 +46,32 @@ pub fn catalogue() -> Vec<ProviderInfo> {
 }
 pub fn provider_info(id: &str) -> Option<ProviderInfo> { catalogue().into_iter().find(|p| p.id == id) }
 
+pub use crate::ir::ProviderCapabilities;
+
+/// Declarative capability matrix resolved per (provider, model) in the
+/// registry. No hardcoded wire hacks live in the adapters: they only read
+/// these flags. Model-name checks here are about *declaring* what a model
+/// supports, not about shaping JSON in the compiler.
+pub fn capabilities_for(provider: &str, model: &str) -> ProviderCapabilities {
+    let m = model.to_ascii_lowercase();
+    match provider {
+        "anthropic" => {
+            let frontier = m.contains("4.7") || m.contains("claude-5") || m.contains("opus-5")
+                || m.contains("sonnet-5") || m.contains("claude-4.7");
+            if frontier { ProviderCapabilities::claude_frontier() }
+            else { ProviderCapabilities { cache_safe_effort_switch: true, ..ProviderCapabilities::openai_chat() } }
+        }
+        "openai" => {
+            if m.contains("gpt-6") || m.contains("codex") { ProviderCapabilities::openai_responses() }
+            else { ProviderCapabilities::openai_chat() }
+        }
+        "gemini" => ProviderCapabilities::gemini(),
+        // Grok, GLM, MiniMax, Muse, OpenRouter, Copilot: strict compatible
+        // endpoints that reject reasoning/speed fields with HTTP 400.
+        _ => ProviderCapabilities::strict_compat(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     pub provider: String,
@@ -54,6 +80,8 @@ pub struct Endpoint {
     pub model: String,
     pub fast_model: Option<String>,
     pub api_key: String,
+    /// Capability matrix for this exact model (registry-resolved).
+    pub caps: ProviderCapabilities,
 }
 
 impl Endpoint {
@@ -117,10 +145,16 @@ pub struct FailoverHit { pub from: usize, pub to: usize, pub status: u16, pub pr
 /// Per-request native-control overrides. `None` means "use the resolved
 /// per-model profile" (the normal path); `Some` is a bench ablation that
 /// changes exactly one variable for one run.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CompleteOpts {
     pub effort_override: Option<Effort>,
     pub thinking_override: Option<ThinkingMode>,
+    /// Independent speed axis (None = profile default / standard).
+    pub speed: Option<Speed>,
+    /// Capability matrix override (None = registry-resolved per endpoint).
+    pub caps: Option<ProviderCapabilities>,
+    pub previous_response_id: Option<String>,
+    pub steering_queue: Vec<String>,
 }
 
 pub struct ProviderChain {
@@ -148,6 +182,10 @@ impl ProviderChain {
             None => ModelProfile::tier_default(""),
         }
     }
+    /// Capability matrix of the primary endpoint — drives safe routing dials.
+    pub fn primary_caps(&self) -> ProviderCapabilities {
+        self.endpoints.first().map(|e| e.caps).unwrap_or_else(ProviderCapabilities::claude_frontier)
+    }
     pub fn fast_chain(&self) -> ProviderChain {
         ProviderChain::with_transport(self.endpoints.iter().map(|e| e.fast()).collect(), self.transport.clone())
             .with_profiles(self.profiles.clone())
@@ -170,8 +208,15 @@ impl ProviderChain {
             let prof = self.profiles.resolve(&ep.model);
             let effort = opts.effort_override.unwrap_or(prof.default_effort);
             let thinking_mode = opts.thinking_override.unwrap_or(prof.thinking_mode);
-            let opts = CompileOpts { model: ep.model.clone(), effort, thinking_mode, tool_signatures: signatures.to_vec(), max_tokens: 8192 };
-            let body = compile(ep.kind, msgs, &opts);
+            let caps = opts.caps.unwrap_or(ep.caps);
+            let wire = CompileOpts {
+                model: ep.model.clone(), effort, thinking_mode,
+                tool_signatures: signatures.to_vec(), max_tokens: 8192, caps,
+                speed: opts.speed.unwrap_or_default(),
+                previous_response_id: opts.previous_response_id.clone(),
+                steering_queue: opts.steering_queue.clone(),
+            };
+            let body = compile(ep.kind, msgs, &wire);
             match self.transport.post_json(&ep.url(), &body, &ep.headers()) {
                 Ok((status, parsed, raw)) => {
                     if (200..300).contains(&status) {
@@ -500,7 +545,7 @@ mod tests {
         }
     }
     fn ep(provider: &str, base: &str, model: &str) -> Endpoint {
-        Endpoint { provider: provider.into(), kind: WireKind::OpenAiCompat, base: base.into(), model: model.into(), fast_model: Some("fast".into()), api_key: "k".into() }
+        Endpoint { provider: provider.into(), kind: WireKind::OpenAiCompat, base: base.into(), model: model.into(), fast_model: Some("fast".into()), api_key: "k".into(), caps: capabilities_for(provider, model) }
     }
     #[test]
     fn failover_on_429_to_next_endpoint() {
@@ -510,7 +555,7 @@ mod tests {
         ]});
         let chain = ProviderChain::with_transport(vec![ep("openai", "https://a/v1", "m1"), ep("grok", "https://b/v1", "m2")], mock);
         let msgs = vec![Msg::system("s"), Msg::user("hi")];
-        let (m, hits) = chain.complete(&msgs, &[], CompleteOpts { effort_override: Some(Effort::Low), thinking_override: None }).unwrap();
+        let (m, hits) = chain.complete(&msgs, &[], CompleteOpts { effort_override: Some(Effort::Low), thinking_override: None, ..Default::default() }).unwrap();
         assert_eq!(m.text_only(), "hello");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].status, 429);
@@ -521,7 +566,7 @@ mod tests {
         let mock = std::sync::Arc::new(MockT(vec![(503, json!({}))]));
         let chain = ProviderChain::with_transport(vec![ep("openai", "https://a/v1", "m")], mock);
         let msgs = vec![Msg::user("hi")];
-        let e = chain.complete(&msgs, &[], CompleteOpts { effort_override: Some(Effort::Low), thinking_override: None }).unwrap_err();
+        let e = chain.complete(&msgs, &[], CompleteOpts { effort_override: Some(Effort::Low), thinking_override: None, ..Default::default() }).unwrap_err();
         assert!(e.retryable);
     }
     #[test]

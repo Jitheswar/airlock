@@ -12,10 +12,17 @@ pub mod mcp;
 pub mod profiles;
 pub mod provider;
 pub mod bench;
+pub mod context;
+pub mod handoff;
+pub mod policy;
+pub mod routing;
 pub mod sandbox;
 pub mod schema;
+pub mod security;
 pub mod session;
+pub mod steering;
 pub mod tools;
+pub mod trust;
 pub mod update;
 #[cfg(unix)]
 pub mod daemon;
@@ -163,8 +170,9 @@ pub fn build_chain_with_profiles(specs: &[String], vault: &provider::Vault, prof
             .or_else(|| std::env::var(info.env_var).ok())
             .unwrap_or_default();
         eps.push(provider::Endpoint {
-            provider: id.into(), kind: info.kind, base, model,
+            provider: id.into(), kind: info.kind, base, model: model.clone(),
             fast_model: Some(info.fast_model.into()), api_key,
+            caps: provider::capabilities_for(id, &model),
         });
     }
     if eps.iter().all(|e| e.api_key.is_empty()) {

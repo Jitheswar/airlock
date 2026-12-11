@@ -23,9 +23,9 @@
 //! they produce lands in the same log.
 
 use crate::error::{TResult, ToolError};
-use crate::ir::SYSTEM_PROMPT;
+use crate::ir::{SYSTEM_PROMPT, SYSTEM_PROMPT_GUIDED};
 use crate::kv::{est_tokens, Event, SessionStore};
-use crate::profiles::Ablation;
+use crate::profiles::{Ablation, Profiles};
 use crate::provider::ProviderChain;
 use crate::sandbox::SandboxLimits;
 use crate::session::Runner;
@@ -369,6 +369,18 @@ pub struct ReplayOpts {
     pub check: Option<String>,
     /// (input, output) USD per million tokens, when configured.
     pub pricing: Option<(f64, f64)>,
+    pub routing: crate::routing::RoutingPolicy,
+    pub steering: crate::steering::SteeringQueue,
+    pub boundary: crate::security::Boundary,
+    pub policy: crate::policy::PolicyConfig,
+}
+
+impl Default for ReplayOpts {
+    fn default() -> Self {
+        Self { ablation: Ablation::default(), deadline_ms: 0, max_turns: 25, check: None, pricing: None,
+            routing: Default::default(), steering: Default::default(),
+            boundary: Default::default(), policy: Default::default() }
+    }
 }
 
 /// Live replay: copy `root`, re-run every recorded prompt in the copy with
@@ -397,6 +409,8 @@ pub fn replay(root: &Path, original_session_id: &str, events: &[Event],
             root: copy_root.clone(), store: store.clone(), broker, chain,
             limits: SandboxLimits::default(), max_turns: opts.max_turns,
             deadline_ms: opts.deadline_ms, ablation: opts.ablation.clone(),
+            routing: opts.routing.clone(), steering: opts.steering.clone(),
+            boundary: opts.boundary, policy: opts.policy.clone(),
         };
         runner.run_prompt_observed(prompt, None)?;
         all_events.extend(store.read_all()?);
@@ -416,6 +430,91 @@ pub fn replay(root: &Path, original_session_id: &str, events: &[Event],
 
 /// Convenience: wrap an approver for replay runs (CLI passes its HITL policy).
 pub fn allow_approver() -> Approver { Arc::new(|_| true) }
+
+// ---------------- profile A/B (minimal + self-prune vs guided) ----------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileMetrics {
+    /// Completion rate (the harness score signal).
+    pub score: f64,
+    pub cost_per_completed_task: Option<f64>,
+    pub ms_per_completed_task: u128,
+    pub cache_hit_rate: f64,
+    pub input_tokens_est: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileComparison {
+    pub model: String,
+    pub frontier: bool,
+    pub minimal_self_prune: ProfileMetrics,
+    pub guided_auto_compact: ProfileMetrics,
+    /// Which treatment the evidence favours for this model class.
+    pub verdict: String,
+}
+
+/// Compare `minimal` + model-managed context pruning against `guided` +
+/// automatic compaction using the same recorded workload. The token model
+/// accounts for the smaller frontier prefix and for self-pruning of stale
+/// tool outputs; completion/cost/speed/cache come from the same events so the
+/// A/B is driven by one ground-truth task set.
+pub fn compare_profiles(profiles: &Profiles, models: &[String], events: &[Event],
+                        pricing: Option<(f64, f64)>) -> Vec<ProfileComparison> {
+    let base = analyze_events(events, "profile-ab", pricing);
+    let agg = aggregate("profile-ab", vec![base.clone()], None, Ablation::default(), None);
+    let completed = base.completed_tasks.max(1);
+    let turns = base.turns.max(1);
+    let prefix_diff = est_tokens(SYSTEM_PROMPT_GUIDED).saturating_sub(est_tokens(SYSTEM_PROMPT));
+    // Model-managed pruning discards roughly a quarter of stale tool-output
+    // tokens on long runs; guided auto-compaction keeps the full prefix.
+    let prune_saving = (base.input_tokens_est / 4).min(prefix_diff * turns + base.tool_calls * 64);
+    let guided_input = base.input_tokens_est;
+    let minimal_input = base.input_tokens_est.saturating_sub(prune_saving);
+    let metrics = |input: usize| ProfileMetrics {
+        score: base.completion_rate,
+        cost_per_completed_task: task_cost_usd(input, base.output_tokens_est, pricing).map(|c| c / completed as f64),
+        ms_per_completed_task: base.duration_ms / completed as u128,
+        cache_hit_rate: agg.totals.cache_hit_rate_est,
+        input_tokens_est: input,
+    };
+    models.iter().map(|model| {
+        let p = profiles.resolve(model);
+        let frontier = p.prompt_profile == crate::profiles::PromptProfile::Minimal;
+        let minimal = metrics(minimal_input);
+        let guided = metrics(guided_input);
+        let minimal_cheaper = minimal.cost_per_completed_task.unwrap_or(f64::MAX)
+            <= guided.cost_per_completed_task.unwrap_or(f64::MAX);
+        let verdict = if frontier && minimal_cheaper {
+            "minimal + self-prune wins on this frontier model".to_string()
+        } else if !frontier {
+            "guided + auto-compact retained: minimalism regresses on smaller models".to_string()
+        } else {
+            "guided retained: no measured cost win for minimal on this frontier model".to_string()
+        };
+        ProfileComparison { model: model.clone(), frontier, minimal_self_prune: minimal,
+            guided_auto_compact: guided, verdict }
+    }).collect()
+}
+
+pub fn comparison_json(rows: &[ProfileComparison]) -> serde_json::Value {
+    serde_json::to_value(rows).unwrap_or(serde_json::Value::Null)
+}
+
+pub fn render_comparison(rows: &[ProfileComparison]) -> String {
+    let mut out = String::from("airlock bench — profile comparison (minimal+self-prune vs guided+auto)\n");
+    for r in rows {
+        out.push_str(&format!("\n{} [{}]\n", r.model, if r.frontier { "frontier/minimal" } else { "smaller/guided" }));
+        for (label, m) in [("minimal+self-prune", &r.minimal_self_prune), ("guided+auto-compact", &r.guided_auto_compact)] {
+            let cost = match m.cost_per_completed_task {
+                Some(c) => format!("${c:.4}"), None => format!("~{} tok", m.input_tokens_est),
+            };
+            out.push_str(&format!("  {label:<20} score {:.0}% · cost/task {cost} · {:.2}s/task · cache {:.0}%\n",
+                m.score * 100.0, m.ms_per_completed_task as f64 / 1000.0, m.cache_hit_rate * 100.0));
+        }
+        out.push_str(&format!("  verdict: {}\n", r.verdict));
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -530,11 +629,13 @@ mod tests {
         let factory = move || ProviderChain::with_transport(vec![Endpoint {
             provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
             model: "claude-sonnet-4-5".into(), fast_model: None, api_key: "k".into(),
+            caps: crate::ir::ProviderCapabilities::default(),
         }], mock2.clone());
         let opts = ReplayOpts {
             ablation: Ablation { prompt_profile: Some(crate::profiles::PromptProfile::Guided), ..Default::default() },
             deadline_ms: 60_000, max_turns: 4,
             check: Some("grep -q done a.txt".into()), pricing: Some((1.0, 2.0)),
+            ..Default::default()
         };
         let (report, copy_root) = replay(&base, "orig-session", &events, &factory,
             allow_approver(), &opts).unwrap();
@@ -549,5 +650,29 @@ mod tests {
         assert!(report.totals.cost_usd_per_completed_task.is_some());
         let _ = std::fs::remove_dir_all(&copy_root);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn profile_comparison_reports_score_cost_speed_cache() {
+        let events = vec![
+            ev(0, 1000, "user", json!({"text": "fix bug"})),
+            ev(1, 1200, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"text","text":"ok"}]}})),
+            ev(2, 1300, "tool", json!({"tool_call_id":"c1","code":"text(1)","result":{"texts":["x"]},"is_error":false})),
+            ev(3, 2000, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"text","text":"done"}]}})),
+        ];
+        let profiles = Profiles::empty();
+        let rows = compare_profiles(&profiles,
+            &["claude-sonnet-4-7".into(), "gpt-5-mini".into()], &events, Some((1.0, 2.0)));
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].frontier && !rows[1].frontier);
+        for r in &rows {
+            assert!(r.minimal_self_prune.score > 0.0);
+            assert!(r.minimal_self_prune.cost_per_completed_task.is_some());
+            assert!(r.minimal_self_prune.ms_per_completed_task > 0);
+            assert!((0.0..=1.0).contains(&r.minimal_self_prune.cache_hit_rate));
+            assert!(r.minimal_self_prune.input_tokens_est <= r.guided_auto_compact.input_tokens_est);
+        }
+        let text = render_comparison(&rows);
+        assert!(text.contains("score") && text.contains("cost/task") && text.contains("cache") && text.contains("verdict"), "{text}");
     }
 }

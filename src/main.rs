@@ -2,10 +2,16 @@ use clap::{Parser, Subcommand};
 #[cfg(unix)]
 use airlock::daemon::{self, DaemonState};
 use airlock::error::TResult;
+use airlock::ir::Speed;
 use airlock::kv::SessionStore;
+use airlock::policy::PolicyConfig;
+use airlock::routing::Tier;
+use airlock::security::Boundary;
+use airlock::steering::SteeringQueue;
+use airlock::trust::TrustState;
 use airlock::provider::{self, Vault};
 use airlock::sandbox::{Sandbox, SandboxLimits};
-use airlock::session::{git_rewind, install_agent_runner, Runner};
+use airlock::session::{apply_exec_meter, git_rewind, install_agent_runner, Runner};
 use airlock::tools::Broker;
 #[cfg(unix)]
 use serde_json::json;
@@ -36,9 +42,18 @@ struct Cli {
     #[arg(long = "new")]
     new_session: bool,
     /// Deadline in seconds for each prompt run (0 = no deadline); surfaced
-    /// to the model on every exec result as elapsed/deadline timing
+    /// to the model on every exec result as the resource meter
     #[arg(long, global = true, env = "AIRLOCK_DEADLINE_SECS", default_value = "1800")]
     deadline_secs: u64,
+    /// Security boundary: host (isolated, HITL) or external (container, relaxed)
+    #[arg(long, global = true, env = "AIRLOCK_BOUNDARY", default_value = "host")]
+    boundary: String,
+    /// Routing tier: heavy | workhorse | bulk (default: from model profile)
+    #[arg(long, global = true, env = "AIRLOCK_TIER")]
+    tier: Option<String>,
+    /// Speed axis: standard | fast | ultrafast
+    #[arg(long, global = true, env = "AIRLOCK_SPEED", default_value = "standard")]
+    speed: String,
     /// What to do. Omit for interactive mode.
     prompt: Option<String>,
     #[command(subcommand)]
@@ -104,6 +119,9 @@ enum Cmd {
         /// Keep the replay workspace copy (print its path) instead of deleting it
         #[arg(long)]
         keep_copy: bool,
+        /// A/B compare minimal+self-pruning vs guided profiles across models
+        #[arg(long)]
+        compare_profiles: bool,
     },
     // ---- everything below is internal plumbing / power-user compat (hidden) ----
     #[command(hide = true)]
@@ -116,6 +134,10 @@ enum Cmd {
     Sessions,
     #[command(hide = true)]
     Logout { provider: String },
+    /// Explicitly trust a workspace path so its AGENTS.md/.harness.toml are loaded
+    Trust { #[arg(default_value = ".")] path: PathBuf },
+    /// Queue a live steering note into a running daemon session (non-blocking)
+    Steer { note: String, #[arg(long)] socket: Option<PathBuf> },
     /// Sign in to Muse subscription via OAuth device flow
     CopilotLogin,
     /// Run one prompt through a subscription CLI (claude|codex|opencode) via the one-tool MCP bridge — uses that CLI's own login, no API key
@@ -379,6 +401,44 @@ fn print_providers(vault: &Vault) {
     }
 }
 
+/// Resolved run-wide configuration shared by one-shot, resume, and REPL turns.
+struct RunConfig {
+    hitl: String,
+    deadline_ms: u64,
+    boundary: Boundary,
+    tier: Option<Tier>,
+    speed: Speed,
+    steering: SteeringQueue,
+    policy: PolicyConfig,
+    profiles: airlock::profiles::Profiles,
+}
+
+fn build_run_config(root: &Path, cli: &Cli) -> RunConfig {
+    let trust = TrustState::load();
+    let trusted = trust.is_trusted(root);
+    let has_repo_config = root.join("AGENTS.md").exists() || root.join(".harness.toml").exists()
+        || root.join(".airlock/config.toml").exists();
+    if has_repo_config && !trusted {
+        eprintln!("airlock: workspace not trusted — repo-local AGENTS.md/.harness.toml were skipped (default-safe policy; run `airlock trust {}` to load them)", root.display());
+    }
+    RunConfig {
+        hitl: cli.hitl.clone(),
+        deadline_ms: cli.deadline_secs.saturating_mul(1000),
+        boundary: Boundary::parse(&cli.boundary).unwrap_or_else(|| {
+            eprintln!("airlock: unknown --boundary {:?}, using host", cli.boundary);
+            Boundary::Host
+        }),
+        tier: cli.tier.as_deref().and_then(Tier::parse),
+        speed: Speed::parse(&cli.speed).unwrap_or_else(|| {
+            eprintln!("airlock: unknown --speed {:?}, using standard", cli.speed);
+            Speed::Standard
+        }),
+        steering: SteeringQueue::in_memory(),
+        policy: airlock::policy::load_policy(root, &trust),
+        profiles: airlock::profiles::load_profiles_gated(root, trusted),
+    }
+}
+
 #[allow(unreachable_code)] // cfg-gated daemon arms diverge on some platforms
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -401,6 +461,27 @@ fn run() -> anyhow::Result<()> {
             println!("removed {pid} credential");
             Ok(())
         }
+        Some(Cmd::Trust { path }) => {
+            let target = if path == Path::new(".") { root.clone() } else { path.clone() };
+            let state = TrustState::trust(&target).map_err(|e| anyhow::anyhow!(e))?;
+            println!("trusted {} — repo-local AGENTS.md/.harness.toml will now be loaded\ntrusted paths:\n  {}",
+                target.display(), state.render());
+            Ok(())
+        }
+        Some(Cmd::Steer { note, socket }) => {
+            #[cfg(unix)]
+            {
+                let sock = socket.clone().unwrap_or_else(airlock::default_socket_path);
+                if !sock.exists() { anyhow::bail!("no running daemon at {} (start one with `airlock __daemon`)", sock.display()); }
+                let resp = daemon::client_request(&sock,
+                    &json!({"method":"steer","params":{"note":note,"session":"daemon"}}), |_| false)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                println!("{resp}");
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            { let _ = (note, socket); anyhow::bail!("live steering requires the Unix-socket daemon") }
+        }
         Some(Cmd::CopilotLogin) => {
             let form = provider::ReqwestForm;
             let flow = provider::DeviceFlow::github_copilot(&form);
@@ -421,7 +502,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 #[cfg(unix)]
                 {
-                    if !sock.exists() { spawn_daemon(&root, &cli.hitl, sock); }
+                    if !sock.exists() { spawn_daemon(&root, &cli.hitl, Boundary::parse(&cli.boundary).unwrap_or_default(), sock); }
                     let resp = daemon::client_request(sock, &json!({"method":"exec","params":{"code":code,"session":session.clone().unwrap_or_else(|| "cli".into())}}),
                         |hitl| {
                             eprintln!("[HITL] {} — {}", hitl["tool"], hitl["reason"]);
@@ -433,22 +514,27 @@ fn run() -> anyhow::Result<()> {
                     return Ok(());
                 }
             }
+            let cfg = build_run_config(&root, &cli);
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => SessionStore::create(&root)? };
-            let broker = Broker::new(root.clone(), airlock::approver_from_policy(&cli.hitl));
-            let out = Sandbox::new(broker, store.kv(), SandboxLimits::default()).run(code);
+            let broker = Broker::new(root.clone(), airlock::approver_from_policy(&cli.hitl))
+                .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
+            let mut out = Sandbox::new(broker, store.kv(), SandboxLimits::default()).run(code);
+            apply_exec_meter(&mut out, 1, cfg.deadline_ms, airlock::kv::CONTEXT_HIGH_WATER_CHARS);
             println!("{}", serde_json::to_string_pretty(&airlock::session::render_ledger_value(&out))?);
             if out.error.is_some() { std::process::exit(2); }
             Ok(())
         }
         Some(Cmd::Run { prompt, providers, session, max_turns }) => {
+            let cfg = build_run_config(&root, &cli);
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => open_default_session(&root, cli.new_session)? };
-            println!("{}", run_turns(&root, &cli.hitl, store, prompt, providers, *max_turns, &vault, cli.deadline_secs.saturating_mul(1000))?);
+            println!("{}", run_turns(&root, &cfg, store, prompt, providers, *max_turns, &vault)?);
             Ok(())
         }
         Some(Cmd::Resume { session, prompt, providers, max_turns }) => {
+            let cfg = build_run_config(&root, &cli);
             let id = if session == "latest" { latest_session(&root).ok_or_else(|| anyhow::anyhow!("no sessions yet"))? } else { session.clone() };
             let store = SessionStore::open(&root, &id)?;
-            println!("{}", run_turns(&root, &cli.hitl, store, prompt, providers, *max_turns, &vault, cli.deadline_secs.saturating_mul(1000))?);
+            println!("{}", run_turns(&root, &cfg, store, prompt, providers, *max_turns, &vault)?);
             Ok(())
         }
         Some(Cmd::Rewind { turn, session }) => {
@@ -498,11 +584,14 @@ fn run() -> anyhow::Result<()> {
                 "deny" => airlock::deny_approver(),
                 _ => daemon::conn_approver(),
             };
+            let cfg = build_run_config(&root, &cli);
             let state = Arc::new(DaemonState {
-                broker: Broker::new(root.clone(), approver),
+                broker: Broker::new(root.clone(), approver)
+                    .with_boundary(cfg.boundary).with_policy(cfg.policy.clone()),
                 kvs: Mutex::new(HashMap::new()),
                 limits: SandboxLimits::default(),
                 root: root.clone(),
+                steering: cfg.steering.clone(),
             });
             let sock = socket.clone().unwrap_or_else(airlock::default_socket_path);
             daemon::serve(&sock, state).map_err(|e| anyhow::anyhow!(e))?;
@@ -512,16 +601,20 @@ fn run() -> anyhow::Result<()> {
         None => {
             match &cli.prompt {
                 Some(prompt) => {
+                    let cfg = build_run_config(&root, &cli);
                     let store = open_default_session(&root, cli.new_session)?;
                     eprintln!("session: {}", store.id);
                     let obs: airlock::session::TurnObserver = Arc::new(print_notice);
                     let spinner = Spinner::start("thinking");
-                    let out = run_turns_observed(&root, &cli.hitl, store, prompt, &cli.providers, MAX_TURNS, &vault, cli.deadline_secs.saturating_mul(1000), Some(obs));
+                    let out = run_turns_observed(&root, &cfg, store, prompt, &cli.providers, MAX_TURNS, &vault, Some(obs));
                     spinner.stop();
                     println!("{}", out?);
                     Ok(())
                 }
-                None => repl(&root, &cli.hitl, &cli.providers, &vault, cli.new_session, cli.deadline_secs.saturating_mul(1000)),
+                None => {
+                    let cfg = build_run_config(&root, &cli);
+                    repl(&root, &cfg, &cli.providers, &vault, cli.new_session)
+                }
             }
         }
     }
@@ -813,6 +906,8 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ("login", "/login <provider>", "save a provider API key"),
     ("update", "/update", "update airlock to the latest version"),
     ("exec", "/exec <code>", "run sandbox JS directly, no LLM"),
+    ("steer", "/steer <note>", "queue a live steering note for the next turn"),
+    ("trust", "/trust [path]", "trust a workspace so its AGENTS.md/.harness.toml load"),
     ("clear", "/clear", "clear screen and redraw the splash"),
     ("quit", "/quit", "exit the session"),
 ];
@@ -938,7 +1033,7 @@ enum LineOutcome { Line(String), Cancelled, Eof }
 
 struct MenuItem { left: String, desc: String, insert: String, submit: bool, trail: bool }
 
-fn needs_arg(cmd: &str) -> bool { matches!(cmd, "resume" | "rewind" | "model" | "login" | "exec") }
+fn needs_arg(cmd: &str) -> bool { matches!(cmd, "resume" | "rewind" | "model" | "login" | "exec" | "steer") }
 
 fn menu_items(root: &Path, line: &str) -> Vec<MenuItem> {
     let Some(rest) = line.strip_prefix('/') else { return Vec::new() };
@@ -1287,12 +1382,12 @@ fn read_line_boxed(root: &Path, status: &str, history: &mut Vec<String>) -> Line
     }
 }
 
-fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: bool, deadline_ms: u64) -> anyhow::Result<()> {
+fn repl(root: &Path, cfg: &RunConfig, providers_in: &[String], vault: &Vault, fresh: bool) -> anyhow::Result<()> {
     let tty_mode = repl_tty_mode();
     let had_existing = latest_session(root).is_some();
     let mut store = open_default_session(root, fresh)?;
     let _screen_guard = if tty_mode { Some(BottomGuard::enter()) } else { None };
-    let profiles = airlock::profiles::load_profiles_or_default(root);
+    let profiles = &cfg.profiles;
     let mut providers: Vec<String> = providers_in.to_vec();
     // history file for ↑ recall, Claude-Code style
     let hist_dir = Vault::default_dir();
@@ -1343,13 +1438,13 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
     loop {
         if tty_mode {
             let (cols, rows) = term_size();
-            draw_bottom_box(cols, rows, &status_label(&providers, vault, &profiles));
+            draw_bottom_box(cols, rows, &status_label(&providers, vault, profiles));
         }
         let mut input = String::new();
         // backslash continuation for multi-line prompts
         loop {
             let line_opt: Option<String> = if custom_editor {
-                let status = status_label(&providers, vault, &profiles);
+                let status = status_label(&providers, vault, profiles);
                 match read_line_boxed(root, &status, &mut hist_vec) {
                     LineOutcome::Line(l) => Some(l),
                     LineOutcome::Cancelled => {
@@ -1500,9 +1595,21 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
                         }
                     }
                 }
+                "steer" => {
+                    if arg.is_empty() { println!("usage: /steer <note> — queued for the next turn boundary"); }
+                    else { let _ = cfg.steering.submit_text(arg); println!("{} steering note queued", paint("32", "✓")); }
+                }
+                "trust" => {
+                    let target = if arg.is_empty() { root.to_path_buf() } else { PathBuf::from(arg) };
+                    match TrustState::trust(&target) {
+                        Ok(s) => println!("{} trusted {} — repo-local config will load next run\n{}", paint("32", "✓"), target.display(), s.render()),
+                        Err(e) => println!("trust failed: {e}"),
+                    }
+                }
                 "update" => match airlock::update::run_update(false) { Ok(m) => println!("{m}"), Err(e) => eprintln!("update failed: {e}") },
                 "exec" => {
-                    let broker = Broker::new(root.to_path_buf(), airlock::approver_from_policy(hitl));
+                    let broker = Broker::new(root.to_path_buf(), airlock::approver_from_policy(&cfg.hitl))
+                        .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
                     let out = Sandbox::new(broker, store.kv(), SandboxLimits::default()).run(arg);
                     for line in &out.ledger { eprintln!("  {line}"); }
                     for t in &out.texts { println!("{t}"); }
@@ -1521,7 +1628,7 @@ fn repl(root: &Path, hitl: &str, providers_in: &[String], vault: &Vault, fresh: 
         let before = git_porcelain(root);
         let obs: airlock::session::TurnObserver = Arc::new(print_notice);
         let spinner = Spinner::start("thinking");
-        let result = run_turns_observed(root, hitl, store.clone(), &input, &providers, MAX_TURNS, vault, deadline_ms, Some(obs));
+        let result = run_turns_observed(root, cfg, store.clone(), &input, &providers, MAX_TURNS, vault, Some(obs));
         spinner.stop();
         match result {
             Ok(out) => {
@@ -1585,18 +1692,27 @@ fn run_subscription_turn(root: &Path, hitl: &str, store: &SessionStore, prompt: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_turns_observed(root: &Path, hitl: &str, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, deadline_ms: u64, observer: Option<airlock::session::TurnObserver>) -> anyhow::Result<String> {
+fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>) -> anyhow::Result<String> {
     if let Some(cli) = subscription_for(providers, vault) {
-        return run_subscription_turn(root, hitl, &store, prompt, cli);
+        return run_subscription_turn(root, &cfg.hitl, &store, prompt, cli);
     }
-    let profiles = airlock::profiles::load_profiles_or_default(root);
-    let chain = chain_for(providers, vault, &profiles).map_err(|e| anyhow::anyhow!(e))?;
-    let broker = Broker::new(root.to_path_buf(), airlock::approver_from_policy(hitl));
+    let chain = chain_for(providers, vault, &cfg.profiles).map_err(|e| anyhow::anyhow!(e))?;
+    let broker = Broker::new(root.to_path_buf(), airlock::approver_from_policy(&cfg.hitl))
+        .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
     install_agent_runner(&broker, chain.fast_chain(), SandboxLimits::default(), root.to_path_buf(), store.kv());
+    let profile = chain.primary_profile();
+    let caps = chain.primary_caps();
+    let routing = if cfg.tier.is_some() || cfg.speed != Speed::Standard {
+        airlock::routing::RoutingPolicy::new(
+            cfg.tier.unwrap_or(airlock::routing::Tier::Workhorse), cfg.speed,
+            profile.default_effort, caps.may_switch_effort(),
+            profile.prompt_profile == airlock::profiles::PromptProfile::Minimal)
+    } else { Default::default() };
     let runner = Runner {
         root: root.to_path_buf(), store, broker, chain,
         limits: SandboxLimits::default(), max_turns,
-        deadline_ms, ablation: airlock::profiles::Ablation::default(),
+        deadline_ms: cfg.deadline_ms, ablation: airlock::profiles::Ablation::default(),
+        routing, steering: cfg.steering.clone(), boundary: cfg.boundary, policy: cfg.policy.clone(),
     };
     runner.run_prompt_observed(prompt, observer).map_err(|e| anyhow::anyhow!(e))
 }
@@ -1623,13 +1739,14 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
     use airlock::bench::{aggregate, analyze_events, parse_events_file, replay, ReplayOpts};
     use airlock::profiles::{Ablation, PromptProfile};
     let (session_opt, events_opt, all, live, check, as_json, bench_model,
-         prompt_profile, effort_s, thinking_s, no_subagents, keep_copy) = match &cli.cmd {
+         prompt_profile, effort_s, thinking_s, no_subagents, keep_copy, compare) = match &cli.cmd {
         Some(Cmd::Bench { session, events, all, live, check, json, bench_model,
-                          prompt_profile, effort, thinking, no_subagents, keep_copy }) =>
+                          prompt_profile, effort, thinking, no_subagents, keep_copy, compare_profiles }) =>
             (session.clone(), events.clone(), *all, *live, check.clone(), *json, bench_model.clone(),
-             prompt_profile.clone(), effort.clone(), thinking.clone(), *no_subagents, *keep_copy),
+             prompt_profile.clone(), effort.clone(), thinking.clone(), *no_subagents, *keep_copy, *compare_profiles),
         _ => unreachable!(),
     };
+    let cfg = build_run_config(root, cli);
     // single-variable ablation flags
     let mut ablation = Ablation::default();
     if let Some(v) = &prompt_profile {
@@ -1646,7 +1763,7 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
     }
     if no_subagents { ablation.allow_subagents = Some(false); }
 
-    let profiles = airlock::profiles::load_profiles_or_default(root);
+    let profiles = cfg.profiles.clone();
     // pricing + profile description from the requested (or first) model
     let (pricing, profile_desc) = match &bench_model {
         Some(spec) => {
@@ -1688,6 +1805,19 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
         gathered.push((id, store.read_all()?));
     }
 
+    if compare {
+        let models: Vec<String> = match &bench_model {
+            Some(spec) => vec![spec.split(':').nth(1).filter(|s| !s.is_empty())
+                .map(String::from).unwrap_or_else(|| spec.clone())],
+            None => vec!["claude-sonnet-4-7".into(), "gpt-5-mini".into()],
+        };
+        let events: Vec<airlock::kv::Event> = gathered.iter().flat_map(|(_, e)| e.clone()).collect();
+        let rows = airlock::bench::compare_profiles(&profiles, &models, &events, pricing);
+        if as_json { println!("{}", serde_json::to_string_pretty(&airlock::bench::comparison_json(&rows))?); }
+        else { print!("{}", airlock::bench::render_comparison(&rows)); }
+        return Ok(());
+    }
+
     if live {
         let (sid, events) = gathered.into_iter().next().expect("one session");
         let specs: Vec<String> = match &bench_model {
@@ -1703,10 +1833,12 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
         let factory = move || chain_for(&specs_c, vault_ref, &profiles_c)
             .expect("bench: provider chain (check credentials with `airlock providers`)");
         let opts = ReplayOpts { ablation: ablation.clone(),
-            deadline_ms: cli.deadline_secs.saturating_mul(1000), max_turns: MAX_TURNS,
-            check: check.clone(), pricing };
+            deadline_ms: cfg.deadline_ms, max_turns: MAX_TURNS,
+            check: check.clone(), pricing,
+            routing: Default::default(), steering: cfg.steering.clone(),
+            boundary: cfg.boundary, policy: cfg.policy.clone() };
         let (report, copy_root) = replay(root, &sid, &events, &factory,
-            airlock::approver_from_policy(&cli.hitl), &opts)
+            airlock::approver_from_policy(&cfg.hitl), &opts)
             .map_err(|e| anyhow::anyhow!(e))?;
         if as_json { println!("{}", serde_json::to_string_pretty(&airlock::bench::to_json(&report))?); }
         else { print!("{}", airlock::bench::render_text(&report)); }
@@ -1727,16 +1859,16 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_turns(root: &Path, hitl: &str, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, deadline_ms: u64) -> anyhow::Result<String> {
-    run_turns_observed(root, hitl, store, prompt, providers, max_turns, vault, deadline_ms, None)
+fn run_turns(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault) -> anyhow::Result<String> {
+    run_turns_observed(root, cfg, store, prompt, providers, max_turns, vault, None)
 }
 
 #[cfg(unix)]
-fn spawn_daemon(root: &Path, hitl: &str, sock: &Path) {
+fn spawn_daemon(root: &Path, hitl: &str, boundary: Boundary, sock: &Path) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("airlock"));
     let _ = std::process::Command::new(exe)
-        .args(["__daemon", "--socket", &sock.to_string_lossy(), "--root", &root.to_string_lossy(), "--hitl", hitl])
+        .args(["__daemon", "--socket", &sock.to_string_lossy(), "--root", &root.to_string_lossy(),
+               "--hitl", hitl, "--boundary", boundary.as_str()])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .spawn();
     for _ in 0..50 { if sock.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }

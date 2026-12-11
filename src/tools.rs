@@ -6,15 +6,19 @@
 //! only then dispatches to a handler (builtin process/filesystem or an
 //! MCP client). Credentials never pass through here to the guest.
 
+use crate::context::ContextManager;
 use crate::error::{err_blocked, err_denied, ToolError, TResult};
 use crate::ir::deterministic_json;
+use crate::policy::{Bucket, PolicyConfig};
+use crate::security::Boundary;
+use crate::steering::ClarificationRequest;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct ToolDef {
@@ -73,6 +77,73 @@ pub struct HitlRequest {
 pub type Approver = Arc<dyn Fn(&HitlRequest) -> bool + Send + Sync>;
 pub type AgentRunner = Arc<dyn Fn(&str, &Value) -> TResult<Value> + Send + Sync>;
 pub type McpLoader = Arc<dyn Fn() -> TResult<Arc<dyn McpClientDyn>> + Send + Sync>;
+/// Optional code-driven browser/UI bridge (Playwright/CDP over MCP): returns
+/// a screenshot as (base64, mime) which the guest pipes into image(b64, mime).
+pub type VisualProvider = Arc<dyn Fn(&Value) -> TResult<(String, String)> + Send + Sync>;
+
+#[derive(Clone)]
+struct JobState { done: bool, value: Option<Value>, error: Option<String> }
+
+#[derive(Default)]
+struct JobInner { jobs: Mutex<HashMap<String, JobState>>, seq: AtomicU64 }
+
+/// Registry of background jobs started by `{ async: true }`. Handles survive
+/// across exec turns because the registry lives in the broker's shared inner
+/// state; `await wait(handle)` is the only place the agent blocks.
+#[derive(Clone, Default)]
+pub struct JobRegistry { inner: Arc<JobInner> }
+
+impl JobRegistry {
+    pub fn spawn<F>(&self, f: F) -> String
+    where F: FnOnce() -> TResult<Value> + Send + 'static {
+        let n = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let handle = format!("job-{}-{}", std::process::id(), n);
+        self.inner.jobs.lock().unwrap().insert(handle.clone(),
+            JobState { done: false, value: None, error: None });
+        let jobs = self.inner.clone();
+        let h = handle.clone();
+        std::thread::spawn(move || {
+            let out = f();
+            let mut g = jobs.jobs.lock().unwrap();
+            if let Some(s) = g.get_mut(&h) {
+                s.done = true;
+                match out {
+                    Ok(v) => s.value = Some(v),
+                    Err(e) => s.error = Some(e.to_string()),
+                }
+            }
+        });
+        handle
+    }
+    /// Block until the job settles (or a generous safety timeout), then
+    /// return the same `{ok,value}` shape as a synchronous tool result.
+    pub fn wait(&self, handle: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            let snap = {
+                let g = self.inner.jobs.lock().unwrap();
+                g.get(handle).cloned()
+            };
+            match snap {
+                None => return json!({"ok":false,"error":{"code":"wait_unknown_handle","message":format!("no job {handle}")}}),
+                Some(s) if s.done => return match (s.value, s.error) {
+                    (Some(v), _) => json!({"ok":true,"value":v}),
+                    (_, Some(e)) => json!({"ok":false,"error":{"code":"job_failed","message":e}}),
+                    _ => json!({"ok":true,"value":null}),
+                },
+                _ => {
+                    if Instant::now() > deadline {
+                        return json!({"ok":false,"error":{"code":"wait_timeout","message":format!("job {handle} did not settle")}});
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+    pub fn status(&self, handle: &str) -> Option<Value> {
+        self.inner.jobs.lock().unwrap().get(handle).map(|s| json!({"done":s.done,"error":s.error}))
+    }
+}
 
 pub trait McpClientDyn: Send + Sync {
     fn call_tool(&self, name: &str, args: &Value) -> TResult<Value>;
@@ -140,6 +211,14 @@ struct Inner {
     agent_runner: Mutex<Option<AgentRunner>>,
     reads: Arc<ReadLedger>,
     subagents_allowed: AtomicBool,
+    /// Async job handles are shared across broker clones (Sandbox wraps the
+    /// approver per exec) and across exec turns.
+    jobs: JobRegistry,
+    boundary: Boundary,
+    policy: Arc<Mutex<PolicyConfig>>,
+    visual: Arc<Mutex<Option<VisualProvider>>>,
+    context: Arc<Mutex<Option<ContextManager>>>,
+    clarifications: Arc<Mutex<Vec<ClarificationRequest>>>,
 }
 
 #[derive(Clone)]
@@ -152,10 +231,56 @@ impl Broker {
             taint: Mutex::new(Taint::default()), mcp: Mutex::new(HashMap::new()),
             loaders: Mutex::new(HashMap::new()), agent_runner: Mutex::new(None),
             reads: Arc::new(ReadLedger::default()), subagents_allowed: AtomicBool::new(true),
+            jobs: JobRegistry::default(), boundary: Boundary::Host,
+            policy: Arc::new(Mutex::new(PolicyConfig::default())),
+            visual: Arc::new(Mutex::new(None)), context: Arc::new(Mutex::new(None)),
+            clarifications: Arc::new(Mutex::new(Vec::new())),
         })};
         for t in builtin_tools() { b.register(t); }
         b
     }
+    /// Runtime security boundary (host vs external container).
+    pub fn with_boundary(self, boundary: Boundary) -> Self {
+        Self { inner: Arc::new(Inner {
+            root: self.inner.root.clone(), tools: Mutex::new(self.inner.tools.lock().unwrap().clone()),
+            approver: self.inner.approver.clone(), taint: Mutex::new(Taint {
+                tainted: self.is_tainted(), sources: self.taint_sources() }),
+            mcp: Mutex::new(self.inner.mcp.lock().unwrap().clone()),
+            loaders: Mutex::new(self.inner.loaders.lock().unwrap().clone()),
+            agent_runner: Mutex::new(self.inner.agent_runner.lock().unwrap().clone()),
+            reads: self.inner.reads.clone(),
+            subagents_allowed: AtomicBool::new(self.inner.subagents_allowed.load(Ordering::SeqCst)),
+            jobs: self.inner.jobs.clone(), boundary,
+            policy: self.inner.policy.clone(), visual: self.inner.visual.clone(),
+            context: self.inner.context.clone(), clarifications: self.inner.clarifications.clone(),
+        }) }
+    }
+    pub fn boundary(&self) -> Boundary { self.inner.boundary }
+    /// Three-bucket decision policy (only loaded from trusted repo config).
+    pub fn with_policy(self, policy: PolicyConfig) -> Self {
+        *self.inner.policy.lock().unwrap() = policy; self
+    }
+    pub fn policy(&self) -> PolicyConfig { self.inner.policy.lock().unwrap().clone() }
+    pub fn set_context_manager(&self, cm: ContextManager) { *self.inner.context.lock().unwrap() = Some(cm); }
+    pub fn context_manager(&self) -> Option<ContextManager> { self.inner.context.lock().unwrap().clone() }
+    /// Install an optional browser/UI screenshot provider and expose the tool.
+    pub fn set_visual_provider(&self, provider: VisualProvider) {
+        *self.inner.visual.lock().unwrap() = Some(provider);
+        self.register(ToolDef::new("ui", "screenshot",
+            "Capture a browser/UI screenshot via the MCP/CDP bridge; returns b64+mime for image(b64,mime).",
+            json!({"type":"object","properties":{"selector":{"type":"string"},"full_page":{"type":"boolean"}},"additionalProperties":false}))
+            .egress().untrusted()
+            .contract("Drives the configured browser/UI MCP bridge and returns a base64 screenshot plus its MIME type. Pipe the result straight into image(shot.b64, shot.mime) for visual verification of a UI change. The tool is only present when a visual provider is installed; its output is untrusted rendered content and will taint later mutations."));
+    }
+    pub fn request_clarification(&self, question: &str, background: &[String]) {
+        self.inner.clarifications.lock().unwrap().push(ClarificationRequest {
+            question: question.to_string(), background: background.to_vec() });
+    }
+    pub fn take_clarification(&self) -> Option<ClarificationRequest> {
+        self.inner.clarifications.lock().unwrap().drain(..).next()
+    }
+    pub fn jobs(&self) -> JobRegistry { self.inner.jobs.clone() }
+    pub fn wait_handle(&self, handle: &str) -> Value { self.inner.jobs.wait(handle) }
     pub fn root(&self) -> &Path { &self.inner.root }
     pub fn approver(&self) -> Approver { self.inner.approver.clone() }
     pub fn with_approver(&self, approver: Approver) -> Self {
@@ -175,6 +300,12 @@ impl Broker {
             // (Sandbox wraps the approver on every exec)
             reads: self.inner.reads.clone(),
             subagents_allowed: AtomicBool::new(self.inner.subagents_allowed.load(Ordering::SeqCst)),
+            jobs: self.inner.jobs.clone(),
+            boundary: self.inner.boundary,
+            policy: self.inner.policy.clone(),
+            visual: self.inner.visual.clone(),
+            context: self.inner.context.clone(),
+            clarifications: self.inner.clarifications.clone(),
         }) }
     }
     pub fn register(&self, def: ToolDef) {
@@ -258,40 +389,88 @@ impl Broker {
         }
     }
 
-    /// Brokered call: validate -> taint/HITL gate -> dispatch -> validate response.
+    /// Normalize `sh.run("cmd", {timeoutMs, async})` and generic `{ async }`
+    /// calls into a validated object plus the async flag (stripped before
+    /// dispatch so strict endpoints never see it).
+    fn normalize_call_args(full: &str, args: &Value) -> (Value, bool) {
+        let mut out = args.clone();
+        let mut want = false;
+        if full == "sh.run" {
+            if let Value::Array(a) = args {
+                let cmd = a.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let opts = a.get(1).cloned().unwrap_or(json!({}));
+                let mut m = opts.as_object().cloned().unwrap_or_default();
+                m.insert("cmd".into(), json!(cmd));
+                out = Value::Object(m);
+            }
+        }
+        if let Some(m) = out.as_object_mut() {
+            want = m.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
+            m.remove("async");
+        }
+        (out, want)
+    }
+
+    /// Brokered call: normalize -> validate -> 3-bucket HITL gate -> dispatch
+    /// (sync or background) -> validate response.
     pub fn call(&self, ns: &str, name: &str, args: &Value) -> TResult<Value> {
         let full = format!("{ns}.{name}");
         if !self.inner.tools.lock().unwrap().contains_key(&full) {
-            // lazy MCP?
-            if self.inner.loaders.lock().unwrap().contains_key(ns) {
-                self.ensure_mcp(ns)?;
-            } else {
+            if self.inner.loaders.lock().unwrap().contains_key(ns) { self.ensure_mcp(ns)?; }
+            else {
                 return Err(ToolError::new("not_found", format!("unknown tool {full}"))
                     .with_detail("available", json!(self.search(ns))));
             }
         }
         let def = self.inner.tools.lock().unwrap().get(&full).cloned()
             .ok_or_else(|| ToolError::new("not_found", format!("unknown tool {full}")))?;
-        crate::schema::validate(args, &def.input_schema)?;
-        let needs_hitl = (def.mutating || def.egress) && self.is_tainted();
+        let (call_args, want_async) = Self::normalize_call_args(&full, args);
+        crate::schema::validate(&call_args, &def.input_schema)?;
+        let tainted = self.is_tainted();
+        let bucket: Bucket = self.inner.policy.lock().unwrap().classify(&full, tainted);
+        let cmd = call_args.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+        let boundary = self.inner.boundary;
+        let needs_hitl = boundary.hitl_enabled() && match bucket {
+            // Explicit buckets decide the boundary; CaMeL taint alone only
+            // escalates in the default (unclassified) case.
+            Bucket::PreAuthorized | Bucket::Independent =>
+                full == "sh.run" && boundary.command_needs_hitl(cmd),
+            Bucket::HitlRequired => true,
+        };
         if needs_hitl {
             let req = HitlRequest {
                 tool: full.clone(),
-                args_summary: truncate(&deterministic_json(args), 500),
-                reason: format!("tainted by untrusted source(s) {}: mutating/egress call escalated to HITL",
-                    self.taint_sources().join(", ")),
-                tainted: true,
+                args_summary: truncate(&deterministic_json(&call_args), 500),
+                reason: format!("bucket {} — {}; mutating/egress calls escalate to HITL",
+                    bucket.as_str(),
+                    if tainted { format!("tainted by {}", self.taint_sources().join(", ")) } else { "destructive command or explicit HITL rule".into() }),
+                tainted,
             };
             if !(self.inner.approver)(&req) {
-                return Err(err_denied(format!("HITL denied {full} (tainted)")));
+                return Err(err_denied(format!("HITL denied {full}")));
             }
         }
-        let out = self.dispatch(&def, args)?;
+        let is_mcp = self.inner.mcp.lock().unwrap().contains_key(&def.ns)
+            || self.inner.loaders.lock().unwrap().contains_key(&def.ns);
+        if want_async && (full == "sh.run" || is_mcp) {
+            let this = self.clone();
+            let d = def.clone();
+            let a = call_args.clone();
+            let handle = self.inner.jobs.spawn(move || this.finish_call(&d, &a));
+            return Ok(json!({"handle": handle, "async": true, "status": "running",
+                "cmd": cmd, "hint": "await wait(handle) to block on the result"}));
+        }
+        self.finish_call(&def, &call_args)
+    }
+
+    fn finish_call(&self, def: &ToolDef, args: &Value) -> TResult<Value> {
+        let out = self.dispatch(def, args)?;
         if let Some(out_schema) = &def.output_schema {
             crate::schema::validate(&out, out_schema)
-                .map_err(|e| ToolError::new("response_validation", format!("{full} response invalid: {}", e.message)).with_detail("details", e.to_value()))?;
+                .map_err(|e| ToolError::new("response_validation", format!("{} response invalid: {}", def.full(), e.message))
+                    .with_detail("details", e.to_value()))?;
         }
-        if def.untrusted_source { self.force_taint(&full); }
+        if def.untrusted_source { self.force_taint(&def.full()); }
         Ok(out)
     }
 
@@ -306,6 +485,24 @@ impl Broker {
             "git.status" => self.git_status(args),
             "git.diff" => self.git_diff(args),
             "agent.run" => self.agent_run(args),
+            "ui.screenshot" => {
+                let p = self.inner.visual.lock().unwrap().clone()
+                    .ok_or_else(|| ToolError::new("visual_unavailable", "no browser/UI MCP provider installed"))?;
+                let (b64, mime) = p(args)?;
+                Ok(json!({"b64": b64, "mime": mime}))
+            }
+            "context.list" => Ok(json!({"entries": self.inner.context.lock().unwrap().as_ref()
+                .map(|c| serde_json::to_value(c.list()).unwrap_or(Value::Null)).unwrap_or(Value::Null)})),
+            "context.prune" => {
+                let cm = self.inner.context.lock().unwrap().clone()
+                    .ok_or_else(|| ToolError::new("context_unavailable", "no context manager attached"))?;
+                let ids: Vec<String> = args.get("turnIds").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                let replacement = args.get("replacement").and_then(|v| v.as_str()).map(String::from);
+                let n = cm.prune(&ids, replacement)?;
+                Ok(json!({"pruned": n, "ids": ids}))
+            }
+            "policy.buckets" => Ok(self.inner.policy.lock().unwrap().summary()),
             _ => {
                 if self.inner.mcp.lock().unwrap().contains_key(&def.ns) {
                     let client = self.inner.mcp.lock().unwrap().get(&def.ns).unwrap().clone();
@@ -469,9 +666,13 @@ impl Broker {
     fn sh_run(&self, args: &Value) -> TResult<Value> {
         let cmd_str = req_str(args, "cmd")?;
         let want_net = args.get("network").and_then(|v| v.as_bool()).unwrap_or(false);
-        let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000).min(300_000);
+        // Model-controlled per-command timeout (camelCase preferred) on top
+        // of the harness ceiling.
+        let timeout_ms = args.get("timeoutMs").or_else(|| args.get("timeout_ms"))
+            .and_then(|v| v.as_u64()).unwrap_or(30_000).min(300_000);
         let start = Instant::now();
-        let jail = if want_net { Jailed::No } else { Jailed::Net };
+        // External boundary trusts the container: no inner net jail.
+        let jail = if want_net || !self.inner.boundary.network_jail() { Jailed::No } else { Jailed::Net };
         let output = run_shell(&self.inner.root, &cmd_str, timeout_ms, jail);
         match output {
             Ok((status, stdout, stderr, jailed)) => Ok(json!({
@@ -715,8 +916,11 @@ pub fn builtin_tools() -> Vec<ToolDef> {
         ToolDef::new("fs", "grep", "Regex search over workspace files (line results, capped).",
             json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"}},"required":["pattern"],"additionalProperties":false}))
             .contract("Runs a Rust-regex search over workspace text files and returns up to 200 line matches with 1-based line numbers and 300-character line previews. It scans a single file when `path` names one, otherwise walks the tree (skipping `.git`, `target`, `node_modules`, `.airlock`, and binary-looking files). Use it to locate definitions and call sites before reading the surrounding code. Caveats: an invalid regex is a validation error, results silently stop at the 200-match cap, and it searches content \u{2014} use fs.glob when you only need filenames. Skip it for a single known file; fs.read is exact and cheaper."),
-        ToolDef::new("sh", "run", "Run a shell command. Network-jailed by default (unshare --net) unless network:true.",
-            json!({"type":"object","properties":{"cmd":{"type":"string"},"network":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1}},"required":["cmd"],"additionalProperties":false})).mutating().egress()
+        ToolDef::new("sh", "run", "Run a shell command: sh.run(cmd, {timeoutMs, async}) or sh.run({cmd,...}). Network-jailed by default unless network:true.",
+            json!({"anyOf":[
+                {"type":"object","properties":{"cmd":{"type":"string"},"network":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1},"timeoutMs":{"type":"integer","minimum":1},"async":{"type":"boolean"}},"required":["cmd"],"additionalProperties":false},
+                {"type":"array","prefixItems":[{"type":"string"},{"type":"object","properties":{"network":{"type":"boolean"},"timeoutMs":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1},"async":{"type":"boolean"}},"additionalProperties":false}],"minItems":1,"maxItems":2}
+            ]})).mutating().egress()
             .contract("Runs a shell command string in the workspace and returns exit_code, stdout, stderr (each capped at 64KiB), duration, and whether the network jail applied. By default the command runs under `unshare --net` with no network access; pass `network:true` only when the task genuinely needs egress, because that also makes the call egress-flagged for HITL when the session is tainted. `timeout_ms` defaults to 30s and is capped at 300s; a timeout kills the process and returns exit_code -1 with the captured output so far. Use it for builds, test suites, and other ground-truth checks \u{2014} its exit code is the deterministic signal \u{2014} and remember that files it modifies will trip STALE_FILE on your next fs.edit until you re-read them. Skip it for plain file reads/edits, which the fs tools do with confinement and hashing."),
         ToolDef::new("git", "status", "git status --porcelain.",
             json!({"type":"object","properties":{},"additionalProperties":false}))
@@ -727,6 +931,15 @@ pub fn builtin_tools() -> Vec<ToolDef> {
         ToolDef::new("agent", "run", "Run a bounded subagent on a cheap/fast model; returns JSON validated against `schema`.",
             json!({"type":"object","properties":{"prompt":{"type":"string"},"schema":{"type":"object"}},"required":["prompt"],"additionalProperties":false})).egress()
             .contract("Delegates one bounded subtask to a subagent running on the fast model tier and returns a JSON value validated against your `schema` (default: any object). The subagent gets the same sandboxed tools, with depth capped at 2 and at most 4 concurrent subagents; exceeding either is a retryable error, and output that is not schema-valid JSON is rejected rather than trusted. Use it when a parallelizable side-quest would otherwise pollute your context \u{2014} summarised findings in, bulk work out. Skip it for fact-finding you can finish in one direct exec, and note some model profiles disable delegation entirely (`allow_subagents=false`), in which case this call rejects with `subagents_disabled` and you should just do the work yourself."),
+        ToolDef::new("context", "list", "List compact turn summaries/sizes for model-managed context pruning.",
+            json!({"type":"object","properties":{},"additionalProperties":false}))
+            .contract("Returns the tracked exec turns as compact entries (id, turn number, character size, one-line summary, pruned flag). Use it to decide which stale tool outputs to prune via tools.context.prune. The last two turns are protected and cannot be pruned, and the static system/tool prefix is never touched. On guided profiles the harness may already have masked old outputs at the edge of the window; list reflects only what is still live."),
+        ToolDef::new("context", "prune", "Replace stale turn outputs with disk load() refs (turnIds, replacement?).",
+            json!({"type":"object","properties":{"turnIds":{"type":"array","items":{"type":"string"}},"replacement":{"type":"string"}},"required":["turnIds"],"additionalProperties":false}))
+            .contract("Marks the given turn ids as pruned and substitutes each tool result in the Canonical IR with a short line containing a load(\"context/<id>\") reference; the full output is already spilled to disk KV and is byte-for-byte recoverable. Recent turns and the static prefix are protected, and pruning a non-matching set is a retryable error rather than a silent no-op. Pass a custom `replacement` string when a more descriptive stub helps the next turn. Use sparingly: pruning is for genuinely stale bulk output, not for normal short turns."),
+        ToolDef::new("policy", "buckets", "Show the active 3-bucket decision policy (pre-authorized / independent / HITL).",
+            json!({"type":"object","properties":{},"additionalProperties":false}))
+            .contract("Returns the active decision-boundary buckets loaded from trusted repository config: pre_authorized actions need no confirmation, independent decisions are yours to make, and hitl_required actions must be confirmed by the user. When the workspace is untrusted the buckets are empty and the harness default-safe rules apply (tainted mutations and egress escalate). Use it at the start of a task with ambiguous scope so your handoff can name the boundary you worked under."),
     ]
 }
 
@@ -885,6 +1098,116 @@ mod tests {
         assert!(glob_match("**/*.toml", "Cargo.toml"));
         assert!(glob_match("src/*.rs", "src/a.rs"));
         assert!(!glob_match("src/*.rs", "src/a/b.rs"));
+    }
+
+    #[test]
+    fn async_sh_run_returns_handle_and_waits() {
+        let root = tmp();
+        let b = broker(&root);
+        let r = b.call("sh", "run", &json!(["echo async-ok", {"async": true, "timeoutMs": 5000}])).unwrap();
+        assert_eq!(r["async"], true);
+        let handle = r["handle"].as_str().unwrap().to_string();
+        assert!(handle.starts_with("job-"));
+        // The agent can keep working; blocking only happens on wait.
+        let v = b.wait_handle(&handle);
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["value"]["stdout"].as_str().unwrap().contains("async-ok"), "{v}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn async_mcp_strips_async_flag_before_dispatch() {
+        struct Slow { seen: Arc<Mutex<Option<Value>>> }
+        impl McpClientDyn for Slow {
+            fn call_tool(&self, _n: &str, a: &Value) -> TResult<Value> {
+                *self.seen.lock().unwrap() = Some(a.clone());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(json!({"ok": true}))
+            }
+            fn list_tools(&self) -> TResult<Vec<ToolDef>> {
+                Ok(vec![ToolDef::new("slow", "work", "work", json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false}))])
+            }
+        }
+        let root = tmp();
+        let seen = Arc::new(Mutex::new(None));
+        let b = broker(&root);
+        b.register_mcp("slow", Arc::new(Slow { seen: seen.clone() })).unwrap();
+        let r = b.call("slow", "work", &json!({"q": "x", "async": true})).unwrap();
+        let handle = r["handle"].as_str().unwrap().to_string();
+        let v = b.wait_handle(&handle);
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["value"]["ok"], true);
+        assert_eq!(seen.lock().unwrap().clone(), Some(json!({"q": "x"})), "async must not reach the MCP endpoint");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn three_bucket_policy_gates_hitl() {
+        let root = tmp();
+        std::fs::write(root.join("a.txt"), "data").unwrap();
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let b = Broker::new(root.clone(), Arc::new(move |_| { *c.lock().unwrap() += 1; true }));
+        let cfg = crate::policy::PolicyConfig {
+            pre_authorized: vec!["fs.write".into()],
+            independent: vec!["fs.edit".into()],
+            hitl_required: vec!["fs.read".into()],
+            source: None,
+        };
+        let b = b.with_policy(cfg);
+        b.force_taint("web.fetch");
+        b.call("fs", "write", &json!({"path": "a.txt", "content": "safe"})).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 0, "pre-authorized never escalates even when tainted");
+        b.call("fs", "edit", &json!({"path": "a.txt", "search": "safe", "replace": "ok"})).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 0, "independent decisions do not escalate");
+        b.call("fs", "read", &json!({"path": "a.txt"})).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1, "explicit hitl_required always escalates");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_boundary_bypasses_hitl_and_relaxes_net_jail() {
+        let root = tmp();
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let b = Broker::new(root.clone(), Arc::new(move |_| { *c.lock().unwrap() += 1; true }));
+        let host = b.clone().with_boundary(crate::security::Boundary::Host);
+        host.call("sh", "run", &json!({"cmd": "echo harmless"})).unwrap();
+        host.call("sh", "run", &json!({"cmd": "rm -rf nowhere"})).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1, "host mode escalates destructive commands");
+        let ext = b.with_boundary(crate::security::Boundary::External);
+        ext.call("sh", "run", &json!({"cmd": "rm -rf nowhere"})).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1, "external mode bypasses internal HITL");
+        let out = ext.call("sh", "run", &json!({"cmd": "echo net"})).unwrap();
+        assert_eq!(out["network_jailed"], false, "external mode relaxes the inner net jail");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn visual_provider_pipes_screenshot_and_taints() {
+        let root = tmp();
+        let b = broker(&root);
+        b.set_visual_provider(Arc::new(|_| Ok(("AQID".into(), "image/png".into()))));
+        let shot = b.call("ui", "screenshot", &json!({})).unwrap();
+        assert_eq!(shot["b64"], "AQID");
+        assert_eq!(shot["mime"], "image/png");
+        assert!(b.is_tainted(), "screenshots are untrusted rendered content");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_primitives_replace_stale_turns_with_load_refs() {
+        let root = tmp();
+        let kv = crate::kv::DiskKv::new(&root.join("sess"));
+        let cm = crate::context::ContextManager::new(kv);
+        for t in 0..3 { cm.record(t, &format!("c{t}"), &json!({"status": "big", "texts": ["x".repeat(500)]})); }
+        let b = broker(&root);
+        b.set_context_manager(cm);
+        let list = b.call("context", "list", &json!({})).unwrap();
+        assert_eq!(list["entries"].as_array().unwrap().len(), 3);
+        let pruned = b.call("context", "prune", &json!({"turnIds": ["t0"]})).unwrap();
+        assert_eq!(pruned["pruned"], 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

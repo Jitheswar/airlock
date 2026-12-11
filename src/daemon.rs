@@ -8,7 +8,8 @@
 use crate::error::{ToolError, TResult};
 use crate::kv::DiskKv;
 use crate::sandbox::{Sandbox, SandboxLimits};
-use crate::session::render_ledger_value;
+use crate::session::{apply_exec_meter, render_ledger_value};
+use crate::steering::{SteeringNote, SteeringQueue};
 use crate::tools::Broker;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -57,6 +58,8 @@ pub struct DaemonState {
     pub kvs: Mutex<HashMap<String, DiskKv>>,
     pub limits: SandboxLimits,
     pub root: std::path::PathBuf,
+    /// Live steering inbox shared by all client connections.
+    pub steering: SteeringQueue,
 }
 
 impl DaemonState {
@@ -109,12 +112,37 @@ fn handle_conn(stream: UnixStream, state: Arc<DaemonState>) -> TResult<()> {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let result: Value = match method {
             "health" => json!({"ok":true,"result":{"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id()}}),
+            "steer" => {
+                let note = req.get("params").and_then(|p| p.get("note")).and_then(|n| n.as_str()).unwrap_or("");
+                if note.trim().is_empty() {
+                    json!({"ok":false,"error":{"code":"validation","message":"note must be non-empty"}})
+                } else {
+                    let bg: Vec<String> = req.get("params").and_then(|p| p.get("background")).and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    let n = SteeringNote { text: note.to_string(), allow_background: bg };
+                    match state.steering.submit(n) {
+                        Ok(()) => json!({"ok":true,"result":{"queued":state.steering.len(),"cancelled":false}}),
+                        Err(e) => json!({"ok":false,"error":e.to_value()}),
+                    }
+                }
+            }
+            "steering" => json!({"ok":true,"result":{"pending":state.steering.len()}}),
+            "wait" => {
+                let handle = req.get("params").and_then(|p| p.get("handle")).and_then(|h| h.as_str()).unwrap_or("");
+                json!({"ok":true,"result":state.broker.wait_handle(handle)})
+            }
             "exec" => {
                 let code = req.get("params").and_then(|p| p.get("code")).and_then(|c| c.as_str()).unwrap_or("");
                 let session = req.get("params").and_then(|p| p.get("session")).and_then(|s| s.as_str()).unwrap_or("daemon");
                 let kv = state.kv_for(session);
-                let out = Sandbox::new(state.broker.clone(), kv, state.limits.clone()).run(code);
-                json!({"ok": out.error.is_none(), "result": render_ledger_value(&out)})
+                let mut out = Sandbox::new(state.broker.clone(), kv, state.limits.clone()).run(code);
+                apply_exec_meter(&mut out, 1, 0, crate::kv::CONTEXT_HIGH_WATER_CHARS);
+                // Next-turn boundary: surface queued steering notes without
+                // cancelling anything that already ran.
+                let notes = state.steering.drain();
+                for n in &notes { out.ledger.insert(0, format!("[STEERING] {}", n.text)); }
+                json!({"ok": out.error.is_none(), "result": render_ledger_value(&out),
+                    "steering": notes.iter().map(|n| json!({"text": n.text, "allow_background": n.allow_background})).collect::<Vec<_>>()})
             }
             _ => json!({"ok":false,"error":{"code":"validation","message":format!("unknown method {method:?}")}}),
         };
@@ -171,7 +199,7 @@ mod tests {
         let sock = root.join("h.sock");
         let deny: Approver = Arc::new(|_| false);
         let broker = Broker::new(root.clone(), deny);
-        let state = Arc::new(DaemonState { broker, kvs: Mutex::new(HashMap::new()), limits: SandboxLimits::default(), root: root.clone() });
+        let state = Arc::new(DaemonState { broker, kvs: Mutex::new(HashMap::new()), limits: SandboxLimits::default(), root: root.clone(), steering: SteeringQueue::in_memory() });
         let sock2 = sock.clone();
         std::thread::spawn(move || { let _ = serve(&sock2, state); });
         // wait for socket
@@ -181,6 +209,31 @@ mod tests {
         let exec = client_request(&sock, &json!({"method":"exec","id":2,"params":{"code":"const r=await tools.fs.read({path:\"x.txt\"}); text(r.content);","session":"d1"}}), |_| false).unwrap();
         assert_eq!(exec["ok"], true, "{exec}");
         assert!(exec["result"]["texts"][0].as_str().unwrap().contains("daemon-ok"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_steering_queue_and_async_wait() {
+        let root = std::env::temp_dir().join(format!("airlock-dae-steer-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sock = root.join("s.sock");
+        let broker = Broker::new(root.clone(), crate::allow_approver());
+        let state = Arc::new(DaemonState { broker, kvs: Mutex::new(HashMap::new()),
+            limits: SandboxLimits::default(), root: root.clone(), steering: SteeringQueue::in_memory() });
+        let sock2 = sock.clone();
+        std::thread::spawn(move || { let _ = serve(&sock2, state); });
+        for _ in 0..100 { if sock.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        let q = client_request(&sock, &json!({"method":"steer","id":1,"params":{"note":"change course","background":["build"]}}), |_| false).unwrap();
+        assert_eq!(q["ok"], true, "{q}");
+        assert_eq!(q["result"]["queued"], 1);
+        let exec = client_request(&sock, &json!({"method":"exec","id":2,"params":{"code":"text('ok')","session":"s"}}), |_| false).unwrap();
+        assert_eq!(exec["steering"][0]["text"], "change course", "{exec}");
+        assert!(exec["result"]["ledger"][0].as_str().unwrap().contains("[STEERING]"), "{exec}");
+        let started = client_request(&sock, &json!({"method":"exec","id":3,"params":{"code":"const h=await tools.sh.run({cmd:'echo bg',async:true}); text(h.handle);","session":"s"}}), |_| false).unwrap();
+        let handle = started["result"]["texts"][0].as_str().unwrap().to_string();
+        let waited = client_request(&sock, &json!({"method":"wait","id":4,"params":{"handle":handle}}), |_| false).unwrap();
+        assert_eq!(waited["result"]["ok"], true, "{waited}");
+        assert!(waited["result"]["value"]["stdout"].as_str().unwrap().contains("bg"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

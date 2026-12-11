@@ -178,12 +178,11 @@ and pasting its key right there, then sends your request.
   never lossily summarised by another LLM call.
 - Sub-agents run on your cheap/fast model; reasoning depth is set by
   native API parameters per model (below), never by nagging prose.
-- Every `exec` result ends with a **real timing signal** —
-  `[turn 3 | elapsed: 12.4s / 1800.0s | exec: 0.8s]` — actual elapsed time
-  against the run's actual deadline (default 30 min, `--deadline-secs`),
-  so the model paces itself from ground truth. No token countdowns, no
-  urgency words in the prompt; the context high-water mark stays a silent
-  background backstop.
+- Every `exec` result ends with a compact **resource meter** —
+  `[turn 3 | ctx: 42k/117k | cache: 67% | cost: $0.12 | elapsed: 12.4s/1800.0s]` —
+  appended to the latest tool result only, never to the cached static prefix.
+  No token countdowns or urgency words in the prompt; context masking is a
+  silent edge-of-window backstop.
 
 ## 🎚️ Per-model profiles & `airlock bench`
 
@@ -225,6 +224,35 @@ completion rate, turns, cache-hit estimate, and check pass/fail. `--live`
 replays the recorded prompts in a copy of your workspace, and the
 ablation flags change exactly one variable at a time — so you only prune
 a scaffold after measuring that the model recovers natively without it.
+`airlock bench --compare-profiles --json` A/Bs `minimal` + model-managed
+pruning against `guided` + automatic compaction (score, $/task, wall speed,
+cache-hit rate) on frontier and smaller models.
+
+## 🧭 Routing, steering & boundaries
+
+- **3-axis routing** — `--tier heavy|workhorse|bulk`, `--effort`, and an
+  independent `--speed standard|fast|ultrafast`. Effort is dialled per turn
+  (low on mechanical reads, high on crash recovery) only when the model's
+  capability matrix confirms a cache-safe switch; each provider adapter
+  emits only the fields it actually supports, so strict endpoints never 400.
+- **Live steering** — `airlock steer "note"` (or `/steer` in the REPL) queues
+  a note into a running daemon without cancelling in-flight tools; it is
+  injected at the next turn boundary (or pushed over the Responses socket).
+  `sh.run("cmd", {timeoutMs, async})` returns a job handle immediately —
+  block only with `await wait(handle)`. `clarify(question, background)` asks
+  without stopping allowed background jobs. `context.list()` /
+  `context.prune(ids)` replace stale outputs with `load()` refs; the last two
+  turns and the cache prefix stay intact.
+- **Trust gate** — repo-local `AGENTS.md` / `.harness.toml` are ignored until
+  `airlock trust [path]` records the workspace in `~/.harness/trusted_dirs.json`.
+  Untrusted folders run the default-safe policy and print one startup notice.
+- **Boundaries** — `--boundary host` (default) keeps full isolation, CaMeL
+  taint, net jail and HITL; `--boundary external` trusts an ephemeral
+  container, skipping internal prompts while retaining snapshots, crash
+  ledgers and the resource meter. Decisions live in three explicit buckets:
+  pre-authorized, independent, and HITL-required. Completion carries a short
+  structured `HANDOFF` (changed / checked / attention); optional browser MCP
+  screenshots pipe straight into `image(b64, mime)`.
 
 ## 🔌 Providers & other ways in
 

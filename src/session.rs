@@ -1,12 +1,18 @@
 //! Session runner: Canonical-IR loop around the single `exec` tool, git
 //! `write-tree` snapshots before mutating turns, subagents, and resume.
 
+use crate::context::ContextManager;
 use crate::error::{ToolError, TResult};
+use crate::handoff::Handoff;
 use crate::ir::{extract_exec_code, Msg, Role};
-use crate::kv::{mask_observations, DiskKv, SessionStore, CONTEXT_HIGH_WATER_CHARS};
+use crate::kv::{est_tokens, mask_observations, DiskKv, SessionStore, CONTEXT_HIGH_WATER_CHARS};
 use crate::profiles::{Ablation, ModelProfile};
 use crate::provider::{CompleteOpts, ProviderChain};
+use crate::routing::{Route, RoutingPolicy, TurnSignal};
 use crate::sandbox::{Sandbox, SandboxLimits, SandboxOutcome};
+use crate::security::Boundary;
+use crate::steering::SteeringQueue;
+use crate::policy::PolicyConfig;
 use crate::tools::Broker;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -18,6 +24,8 @@ use std::time::Instant;
 pub const INLINE_TOOL_LIMIT: usize = 20;
 pub const MAX_AGENT_DEPTH: usize = 2;
 pub const MAX_AGENT_CONCURRENCY: usize = 4;
+/// Edge-of-window fallback threshold for self-managing (frontier) profiles.
+pub const CONTEXT_HARD_LIMIT_CHARS: usize = 240_000;
 
 pub fn git_is_repo(root: &Path) -> bool {
     Command::new("git").args(["rev-parse", "--is-inside-work-tree"]).current_dir(root)
@@ -102,7 +110,22 @@ pub fn render_ledger_value(out: &SandboxOutcome) -> Value {
         "aborted_orphans": out.aborted_orphans,
         "error": out.error,
         "ledger": out.ledger,
+        // Sorted-last key: the dynamic meter is appended at the very end of
+        // the tool result by the IR compiler, never into the static prefix.
+        "zz_signal": out.status_line,
     })
+}
+
+/// Stamp the full per-turn resource meter onto a direct exec result (CLI
+/// `exec`, daemon `exec`) so every exec() return carries the same footer as
+/// an agent turn.
+pub fn apply_exec_meter(out: &mut SandboxOutcome, turn: usize, deadline_ms: u64, ctx_limit: usize) {
+    let ctx_chars = out.status_line.as_deref().unwrap_or("").len()
+        + out.texts.iter().map(|t| t.len()).sum::<usize>();
+    let meter = ResourceMeter { ctx_chars, ctx_limit, cache_hit_rate: 0.0, cost_usd: None };
+    let status = meter.render(turn, out.elapsed_ms, deadline_ms);
+    out.status_line = Some(status.clone());
+    out.ledger.push(status);
 }
 
 pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
@@ -111,6 +134,19 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
         match ev.kind.as_str() {
             "user" => {
                 if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) { out.push(Msg::user(t)); }
+            }
+            "steering" => {
+                if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) {
+                    out.push(Msg::user(&format!("[steering] {t}")));
+                }
+            }
+            "clarify" => {
+                if let Some(q) = ev.data.get("question").and_then(|v| v.as_str()) {
+                    let bg = ev.data.get("background").and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                    out.push(Msg::user(&format!("[clarification requested] {q} — background tasks allowed to continue: {}",
+                        if bg.is_empty() { "none" } else { &bg })));
+                }
             }
             "assistant" => {
                 if let Some(m) = ev.data.get("msg").and_then(Msg::from_value) { out.push(m); }
@@ -127,33 +163,95 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
     out
 }
 
-/// Real resource signal clock for one prompt run. Every exec result
-/// carries `[turn N | elapsed: Xs / Ys | exec: Zs]` — actual elapsed time
-/// against the run's actual deadline, plus that exec's own duration — so
-/// the model paces itself from ground truth instead of prose urgency or a
-/// visible token countdown. `deadline_ms == 0` means no deadline (the
-/// status line then reads `/ no deadline`). When a deadline is set it is
-/// enforced: the loop stops starting new turns past it.
+/// One-line per-turn resource meter. It is appended only to the latest
+/// `exec()` result (see `render_ledger_value` / `ir::tool_result_signal`), so
+/// provider KV caches over the static system+tool prefix stay intact.
+#[derive(Debug, Clone)]
+pub struct ResourceMeter {
+    pub ctx_chars: usize,
+    pub ctx_limit: usize,
+    pub cache_hit_rate: f64,
+    pub cost_usd: Option<f64>,
+}
+
+impl Default for ResourceMeter {
+    fn default() -> Self { Self { ctx_chars: 0, ctx_limit: CONTEXT_HIGH_WATER_CHARS, cache_hit_rate: 0.0, cost_usd: None } }
+}
+
+impl ResourceMeter {
+    pub fn render(&self, turn: usize, elapsed_ms: u64, deadline_ms: u64) -> String {
+        let ctx_k = self.ctx_chars / 1024;
+        let limit_k = self.ctx_limit / 1024;
+        let cost = match self.cost_usd { Some(c) => format!("${c:.4}"), None => "n/a".into() };
+        let elapsed = elapsed_ms as f64 / 1000.0;
+        let deadline = if deadline_ms > 0 { format!("{:.1}s", deadline_ms as f64 / 1000.0) } else { "no deadline".into() };
+        format!("[turn {turn} | ctx: {ctx_k}k/{limit_k}k | cache: {:.0}% | cost: {cost} | elapsed: {elapsed:.1}s/{deadline}]",
+            (self.cache_hit_rate * 100.0).round())
+    }
+}
+
+/// Real resource signal clock for one prompt run. Every exec result carries
+/// the full meter above: actual elapsed time against the run's deadline,
+/// context usage, cache-hit estimate, and cost so far.
+/// Cumulative estimated USD from recorded events and the model's pricing.
+fn cumulative_cost(store: &SessionStore, profile: &ModelProfile) -> Option<f64> {
+    let (pin, pout) = (profile.input_per_mtok?, profile.output_per_mtok?);
+    let mut input = 0usize;
+    let mut output = 0usize;
+    for e in store.read_all().unwrap_or_default() {
+        match e.kind.as_str() {
+            "user" => input += e.data.get("text").and_then(|v| v.as_str()).map(est_tokens).unwrap_or(0),
+            "assistant" => {
+                output += e.data.get("msg").map(|m| m.to_string()).map(|s| est_tokens(&s)).unwrap_or(0);
+                input += est_tokens(crate::ir::SYSTEM_PROMPT);
+            }
+            "tool" => input += e.data.get("result").map(|r| r.to_string()).map(|s| est_tokens(&s)).unwrap_or(0),
+            _ => {}
+        }
+    }
+    Some((input as f64 * pin + output as f64 * pout) / 1_000_000.0)
+}
+
+/// Synthesize a concise handoff from recorded evidence when the model did
+/// not emit one explicitly.
+fn synthesize_handoff(store: &SessionStore) -> Handoff {
+    let mut changed = Vec::new();
+    let mut checked = Vec::new();
+    let mut attention = Vec::new();
+    for e in store.read_all().unwrap_or_default() {
+        if e.kind != "tool" { continue; }
+        let is_err = e.data.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_err {
+            let err = e.data.get("result").and_then(|r| r.get("error")).and_then(|v| v.as_str()).unwrap_or("tool error");
+            let item = crate::tools::truncate(err, 160);
+            if !attention.contains(&item) { attention.push(item); }
+        }
+        let done = e.data.get("result").and_then(|r| r.get("done")).and_then(|v| v.as_array());
+        for d in done.into_iter().flatten().filter_map(|v| v.as_str()) {
+            let item = if d == "sh.run" || d == "git.status" || d == "git.diff" || d == "fs.read" {
+                format!("{d} (read-only/check)")
+            } else { d.to_string() };
+            let bucket = if d == "sh.run" || d == "git.status" || d == "git.diff" || d == "fs.read" { &mut checked } else { &mut changed };
+            if !bucket.contains(&item) { bucket.push(item); }
+        }
+    }
+    Handoff { what_changed: changed, what_checked: checked, needs_attention: attention }
+}
+
 pub struct TurnClock {
     start: Instant,
     pub deadline_ms: u64,
+    pub meter: ResourceMeter,
 }
 
 impl TurnClock {
-    pub fn new(deadline_ms: u64) -> Self { Self { start: Instant::now(), deadline_ms } }
+    pub fn new(deadline_ms: u64) -> Self { Self { start: Instant::now(), deadline_ms, meter: ResourceMeter::default() } }
     pub fn elapsed_ms(&self) -> u64 { self.start.elapsed().as_millis() as u64 }
     pub fn past_deadline(&self) -> bool {
         self.deadline_ms > 0 && self.elapsed_ms() > self.deadline_ms
     }
-    pub fn status(&self, turn: usize, exec_ms: u64) -> String {
-        let elapsed_s = self.elapsed_ms() as f64 / 1000.0;
-        let exec_s = exec_ms as f64 / 1000.0;
-        if self.deadline_ms > 0 {
-            format!("[turn {turn} | elapsed: {elapsed_s:.1}s / {:.1}s | exec: {exec_s:.1}s]",
-                self.deadline_ms as f64 / 1000.0)
-        } else {
-            format!("[turn {turn} | elapsed: {elapsed_s:.1}s / no deadline | exec: {exec_s:.1}s]")
-        }
+    pub fn status(&self, turn: usize, _exec_ms: u64) -> String {
+        self.meter.render(turn, self.elapsed_ms(), self.deadline_ms)
     }
 }
 
@@ -169,6 +267,14 @@ pub struct Runner {
     /// Single-variable ablation overrides (bench). Empty in normal runs:
     /// prompt/effort/thinking/subagents all come from the per-model profile.
     pub ablation: Ablation,
+    /// 3-axis routing policy (default = derive from the resolved profile).
+    pub routing: RoutingPolicy,
+    /// Live steering inbox injected at turn boundaries.
+    pub steering: SteeringQueue,
+    /// host (isolated) vs external (container) security boundary.
+    pub boundary: Boundary,
+    /// Explicit three-bucket decision policy.
+    pub policy: PolicyConfig,
 }
 
 impl Runner {
@@ -200,42 +306,75 @@ impl Runner {
     pub fn run_prompt_observed(&self, prompt: &str, observer: Option<TurnObserver>) -> TResult<String> {
         let profile = self.effective_profile();
         let sys_prompt: &'static str = profile.prompt_profile.prompt();
-        self.broker.set_allow_subagents(profile.allow_subagents);
-        self.broker.attach_read_ledger(self.store.dir().join("read-hashes.json"));
+        let caps = self.chain.primary_caps();
+        // A default routing policy derives tier/context mode from the model
+        // profile; explicit CLI policy wins.
+        let routing = if self.routing == RoutingPolicy::default() {
+            RoutingPolicy::for_profile(profile.prompt_profile, profile.default_effort,
+                caps.may_switch_effort(), None, crate::ir::Speed::Standard)
+        } else { self.routing.clone() };
+        let broker = self.broker.clone().with_boundary(self.boundary).with_policy(self.policy.clone());
+        broker.set_allow_subagents(profile.allow_subagents);
+        broker.attach_read_ledger(self.store.dir().join("read-hashes.json"));
+        let kv = self.store.kv();
+        let cm = ContextManager::new(kv.clone());
+        broker.set_context_manager(cm.clone());
         self.store.append("user", json!({"text": prompt}))?;
         let mut history = events_to_history(&self.store.read_all()?);
-        let kv = self.store.kv();
         let signatures = self.signatures_for_prompt();
-        let clock = TurnClock::new(self.deadline_ms);
+        let mut clock = TurnClock::new(self.deadline_ms);
         let start_turn = self.store.snapshots()?.keys().max().map(|m| m + 1).unwrap_or(0);
         let mut final_text = String::new();
+        let mut signal = TurnSignal::Normal;
+        let mut completed_handoff = false;
+        let mut previous_response_id: Option<String> = None;
+        let threshold = if routing.self_manage_context { CONTEXT_HARD_LIMIT_CHARS } else { CONTEXT_HIGH_WATER_CHARS };
+        let cost = cumulative_cost(&self.store, &profile);
         for turn in start_turn..start_turn.saturating_add(self.max_turns as u64) {
             if turn > start_turn && clock.past_deadline() {
                 let _ = self.store.append("deadline", json!({
                     "turn": turn, "elapsed_ms": clock.elapsed_ms(), "deadline_ms": clock.deadline_ms}));
                 break;
             }
+            // Drain live steering notes without cancelling in-flight work.
+            let notes: Vec<String> = self.steering.drain().into_iter().map(|n| n.text).collect();
+            if !notes.is_empty() {
+                for n in &notes { let _ = self.store.append("steering", json!({"text": n})); }
+                history = events_to_history(&self.store.read_all()?);
+            }
             let mut msgs = vec![Msg::system(sys_prompt)];
             msgs.extend(history.iter().cloned());
-            // Restorable Observation Masking above the high-water mark.
-            let mut vals: Vec<Value> = msgs.iter().map(|m| m.to_value()).collect();
-            let joined: usize = vals.iter().map(|v| v.to_string().len()).sum();
-            if joined > CONTEXT_HIGH_WATER_CHARS {
+            // Model-managed pruning: replace stale outputs with load() refs.
+            cm.apply(&mut msgs);
+            let joined: usize = msgs.iter().map(|m| m.to_value().to_string().len()).sum();
+            // Automatic masking is only an edge-of-window fallback: guided
+            // profiles use the high-water mark; self-managing frontier
+            // profiles only fall back at the hard limit.
+            if joined > threshold {
+                let mut vals: Vec<Value> = msgs.iter().map(|m| m.to_value()).collect();
                 let n = mask_observations(&mut vals, &kv, 2);
-                if n > 0 { let _ = self.store.append("masking", json!({"masked": n})); }
+                if n > 0 { let _ = self.store.append("masking", json!({"masked": n, "fallback": true})); }
                 msgs = vals.iter().filter_map(Msg::from_value).collect();
                 if msgs.first().map(|m| m.role) != Some(Role::System) {
                     msgs.insert(0, Msg::system(sys_prompt));
                 }
             }
-            // Native control only: effort/thinking come from the per-model
-            // profile (endpoint-resolved in the chain), with bench ablation
-            // overrides when present. No prompt-prose compute steering.
+            let turn_no = (turn - start_turn + 1) as usize;
+            clock.meter = ResourceMeter {
+                ctx_chars: joined, ctx_limit: threshold,
+                cache_hit_rate: if turn_no > 1 { (turn_no - 1) as f64 / turn_no as f64 } else { 0.0 },
+                cost_usd: cost,
+            };
+            let route: Route = routing.decide(signal);
+            // Abstract intent -> capability-filtered wire controls.
             let complete_opts = CompleteOpts {
-                effort_override: self.ablation.effort,
+                effort_override: self.ablation.effort.or(Some(route.effort)),
                 thinking_override: self.ablation.thinking_mode,
+                speed: Some(route.speed), caps: Some(caps),
+                steering_queue: notes, previous_response_id: previous_response_id.clone(),
             };
             let (assistant, hits) = self.chain.complete(&msgs, &signatures, complete_opts)?;
+            if assistant.response_id.is_some() { previous_response_id = assistant.response_id.clone(); }
             for h in &hits {
                 let _ = self.store.append("failover", json!({"from": h.from, "to": h.to, "status": h.status, "provider": h.provider}));
             }
@@ -243,10 +382,8 @@ impl Runner {
             let _ = self.store.append("assistant", json!({"msg": assistant.to_value()}));
             history.push(assistant.clone());
             let Some((call_id, code)) = extract_exec_code(&assistant) else { break };
-            // Snapshot before the (potentially mutating) exec turn.
             let _ = git_snapshot(&self.root, &self.store, turn);
-            let mut outcome = Sandbox::new(self.broker.clone(), kv.clone(), self.limits.clone()).run(&code);
-            let turn_no = (turn - start_turn + 1) as usize;
+            let mut outcome = Sandbox::new(broker.clone(), kv.clone(), self.limits.clone()).run(&code);
             let status = clock.status(turn_no, outcome.elapsed_ms);
             outcome.status_line = Some(status.clone());
             outcome.ledger.push(status);
@@ -255,11 +392,48 @@ impl Runner {
             }
             let result = render_ledger_value(&outcome);
             let is_err = outcome.error.is_some();
+            let _ = cm.record(turn, &call_id, &result);
             let _ = self.store.append("tool", json!({
                 "tool_call_id": call_id, "code": code, "result": result, "is_error": is_err}));
             if !final_text.is_empty() { final_text.push('\n'); }
             for t in &outcome.texts { final_text.push_str(t); final_text.push('\n'); }
             history.push(Msg::tool_result(&call_id, result, is_err));
+
+            // Structured handoff on completion: only a validated handoff ends
+            // the run early; malformed ones are reported and the loop goes on.
+            if let Some(hv) = outcome.handoff.clone() {
+                match serde_json::from_value::<Handoff>(hv) {
+                    Ok(h) if h.validate().is_ok() => {
+                        let rendered = h.render();
+                        let _ = self.store.append("handoff", serde_json::to_value(&h).unwrap_or(Value::Null));
+                        final_text.push('\n');
+                        final_text.push_str(&rendered);
+                        completed_handoff = true;
+                        break;
+                    }
+                    Ok(h) => {
+                        let _ = self.store.append("handoff_invalid", json!({"error": "handoff exceeds limits or has empty items", "received": h}));
+                    }
+                    Err(e) => { let _ = self.store.append("handoff_invalid", json!({"error": e.to_string()})); }
+                }
+            }
+            // Non-blocking clarification: background jobs keep running.
+            if let Some(c) = broker.take_clarification() {
+                let _ = self.store.append("clarify", serde_json::to_value(&c).unwrap_or(Value::Null));
+                final_text.push_str(&format!("\n[awaiting clarification] {} — allowed background tasks: {}",
+                    c.question, if c.background.is_empty() { "none".into() } else { c.background.join(", ") }));
+                break;
+            }
+            let mutating = outcome.done.iter().filter(|d| !d.starts_with("[JOB_WAIT]")).count();
+            let text_bytes: usize = outcome.texts.iter().map(|t| t.len()).sum();
+            signal = if is_err { TurnSignal::CrashRecovery }
+                else if mutating == 0 && text_bytes < 2000 { TurnSignal::MechanicalRead }
+                else { TurnSignal::Normal };
+        }
+        if !completed_handoff {
+            let h = synthesize_handoff(&self.store);
+            if !final_text.is_empty() { final_text.push('\n'); }
+            final_text.push_str(&h.render());
         }
         Ok(final_text)
     }
@@ -377,9 +551,9 @@ mod tests {
         let mock = StdArc::new(ScriptMock { bodies: Mutex::new(vec![call_body, final_body]), idx: Mutex::new(0) });
         let chain = ProviderChain::with_transport(vec![Endpoint {
             provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
-            model: "m".into(), fast_model: None, api_key: "k".into(),
+            model: "m".into(), fast_model: None, api_key: "k".into(), caps: crate::ir::ProviderCapabilities::default(),
         }], mock);
-        let runner = Runner { root: root.clone(), store: store.clone(), broker, chain, limits: SandboxLimits::default(), max_turns: 4, deadline_ms: 0, ablation: Ablation::default() };
+        let runner = Runner { root: root.clone(), store: store.clone(), broker, chain, limits: SandboxLimits::default(), max_turns: 4, deadline_ms: 0, ablation: Ablation::default(), routing: Default::default(), steering: Default::default(), boundary: Default::default(), policy: Default::default() };
         let out = runner.run_prompt("read hello").unwrap();
         assert!(out.contains("done-loop"), "{out}");
         let evs = store.read_all().unwrap();
@@ -394,11 +568,12 @@ mod tests {
     fn turn_clock_formats_real_signals() {
         let c = TurnClock::new(90_000);
         let st = c.status(3, 450);
-        assert!(st.starts_with("[turn 3 | elapsed: "), "{st}");
-        assert!(st.contains(" / 90.0s | exec: 0.5s]"), "{st}");
+        assert!(st.starts_with("[turn 3 | ctx: "), "{st}");
+        assert!(st.contains(" | cache: 0% | cost: n/a | elapsed: "), "{st}");
+        assert!(st.contains("/90.0s]"), "{st}");
         let c0 = TurnClock::new(0);
-        assert!(c0.status(1, 0).contains("/ no deadline"), "{}", c0.status(1, 0));
-        let past = TurnClock { start: Instant::now() - std::time::Duration::from_secs(5), deadline_ms: 1000 };
+        assert!(c0.status(1, 0).contains("no deadline"), "{}", c0.status(1, 0));
+        let past = TurnClock { start: Instant::now() - std::time::Duration::from_secs(5), deadline_ms: 1000, meter: ResourceMeter::default() };
         assert!(past.past_deadline());
         assert!(!TurnClock::new(0).past_deadline());
     }
@@ -427,13 +602,15 @@ mod tests {
         let mock = StdArc::new(CaptureMock { requests: Mutex::new(vec![]), idx: Mutex::new(0) });
         let chain = ProviderChain::with_transport(vec![Endpoint {
             provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
-            model: "some-small-model".into(), fast_model: None, api_key: "k".into(),
+            model: "some-small-model".into(), fast_model: None, api_key: "k".into(), caps: crate::ir::ProviderCapabilities::default(),
         }], mock.clone());
         // guided ablation + subagents off, deadline set: all visible on the wire/result
         let runner = Runner { root: root.clone(), store: store.clone(), broker: broker.clone(), chain,
             limits: SandboxLimits::default(), max_turns: 4, deadline_ms: 120_000,
             ablation: Ablation { prompt_profile: Some(crate::profiles::PromptProfile::Guided),
-                allow_subagents: Some(false), ..Default::default() } };
+                allow_subagents: Some(false), ..Default::default() },
+            routing: Default::default(), steering: Default::default(),
+            boundary: Default::default(), policy: Default::default() };
         let out = runner.run_prompt("do a thing").unwrap();
         assert!(out.contains("final-answer"), "{out}");
         // guided prompt went out (small-model tier text), not the minimal one
@@ -443,8 +620,8 @@ mod tests {
         let evs = store.read_all().unwrap();
         let tool = evs.iter().find(|e| e.kind == "tool").expect("tool event");
         let status = tool.data["result"]["status"].as_str().unwrap_or("");
-        assert!(status.starts_with("[turn 1 | elapsed: "), "status={status}");
-        assert!(status.contains(" / 120.0s | exec: "), "status={status}");
+        assert!(status.starts_with("[turn 1 | ctx: "), "status={status}");
+        assert!(status.contains(" | cache: ") && status.contains("/120.0s]"), "status={status}");
         // subagent gate from the profile fired inside the sandbox exec
         let texts = tool.data["result"]["texts"].to_string();
         assert!(texts.contains("err:subagents_disabled"), "subagent gate must fire in exec, texts={texts}");
@@ -463,15 +640,144 @@ mod tests {
         let mock = StdArc::new(ScriptMock { bodies: Mutex::new(vec![call_body]), idx: Mutex::new(0) });
         let chain = ProviderChain::with_transport(vec![Endpoint {
             provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
-            model: "m".into(), fast_model: None, api_key: "k".into(),
+            model: "m".into(), fast_model: None, api_key: "k".into(), caps: crate::ir::ProviderCapabilities::default(),
         }], mock);
         let runner = Runner { root: root.clone(), store: store.clone(), broker, chain,
-            limits: SandboxLimits::default(), max_turns: 25, deadline_ms: 1, ablation: Ablation::default() };
+            limits: SandboxLimits::default(), max_turns: 25, deadline_ms: 1, ablation: Ablation::default(), routing: Default::default(), steering: Default::default(), boundary: Default::default(), policy: Default::default() };
         runner.run_prompt("loop forever").unwrap();
         let evs = store.read_all().unwrap();
         let tools = evs.iter().filter(|e| e.kind == "tool").count();
         assert!(tools < 25, "deadline must stop the loop, ran {tools} execs");
         assert!(evs.iter().any(|e| e.kind == "deadline"), "deadline event recorded");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct SeqMock { bodies: Mutex<Vec<Value>>, requests: Mutex<Vec<Value>> }
+    impl HttpTransport for SeqMock {
+        fn post_json(&self, _u: &str, b: &Value, _h: &[(String, String)]) -> TResult<(u16, Value, String)> {
+            let mut reqs = self.requests.lock().unwrap();
+            reqs.push(b.clone());
+            let i = reqs.len() - 1;
+            let v = self.bodies.lock().unwrap().get(i).cloned()
+                .unwrap_or_else(|| json!({"choices":[{"message":{"content":"final"}}]}));
+            Ok((200, v.clone(), v.to_string()))
+        }
+    }
+    fn exec_response(code: &str) -> Value {
+        json!({"choices":[{"message":{"content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"exec","arguments":serde_json::to_string(&json!({"code":code})).unwrap()}}]}}]})
+    }
+    fn text_response(s: &str) -> Value { json!({"choices":[{"message":{"content":s}}]}) }
+    fn seq_chain(mock: StdArc<SeqMock>, model: &str, caps: crate::ir::ProviderCapabilities, profiles: crate::profiles::Profiles) -> ProviderChain {
+        ProviderChain::with_transport(vec![Endpoint {
+            provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
+            model: model.into(), fast_model: None, api_key: "k".into(), caps,
+        }], mock).with_profiles(profiles)
+    }
+    fn full_runner(root: &Path, store: SessionStore, broker: Broker, chain: ProviderChain) -> Runner {
+        Runner { root: root.to_path_buf(), store, broker, chain, limits: SandboxLimits::default(),
+            max_turns: 6, deadline_ms: 0, ablation: Ablation::default(),
+            routing: Default::default(), steering: Default::default(),
+            boundary: Default::default(), policy: Default::default() }
+    }
+
+    #[test]
+    fn resource_meter_includes_ctx_cache_cost_and_is_last_in_result() {
+        let root = tmp();
+        std::fs::write(root.join("hello.txt"), "world").unwrap();
+        let store = SessionStore::open(&root, "meter").unwrap();
+        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
+            exec_response("const r=await tools.fs.read({path:'hello.txt'}); text(r.content);"),
+            text_response("done")]), requests: Mutex::new(vec![]) });
+        let profiles = crate::profiles::parse_config("[models.m]\ninput_per_mtok=1.0\noutput_per_mtok=2.0\n").unwrap();
+        let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), profiles);
+        let out = full_runner(&root, store.clone(), broker, chain).run_prompt("read file").unwrap();
+        assert!(out.contains("done"), "{out}");
+        let evs = store.read_all().unwrap();
+        let tool = evs.iter().find(|e| e.kind == "tool").unwrap();
+        let sig = tool.data["result"]["zz_signal"].as_str().unwrap();
+        assert!(sig.starts_with("[turn 1 | ctx: "), "{sig}");
+        assert!(sig.contains(" | cache: 0% | cost: $"), "{sig}");
+        assert!(sig.contains("elapsed: "), "{sig}");
+        assert_eq!(tool.data["result"]["status"].as_str(), Some(sig));
+        let reqs = mock.requests.lock().unwrap();
+        let wire = reqs[1].to_string();
+        assert!(wire.ends_with(&format!("{}\"", sig.replace('"', "\\\""))) || wire.contains(sig), "meter reaches the wire");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn steering_note_injected_at_next_turn_boundary() {
+        let root = tmp();
+        let store = SessionStore::open(&root, "steer").unwrap();
+        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
+            exec_response("text('turn-one')"), text_response("done")]), requests: Mutex::new(vec![]) });
+        let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), crate::profiles::Profiles::empty());
+        let mut runner = full_runner(&root, store.clone(), broker, chain);
+        runner.steering = crate::steering::SteeringQueue::in_memory();
+        runner.steering.submit_text("prefer the smaller patch").unwrap();
+        runner.run_prompt("do work").unwrap();
+        assert!(store.read_all().unwrap().iter().any(|e| e.kind == "steering"));
+        let reqs = mock.requests.lock().unwrap();
+        assert!(reqs[1].to_string().contains("[steering] prefer the smaller patch"), "note injected at boundary");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_handoff_enforced_on_completion() {
+        let root = tmp();
+        let store = SessionStore::open(&root, "handoff").unwrap();
+        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
+            exec_response("handoff({what_changed:['a.rs'],what_checked:['cargo test'],needs_attention:['review diff']}); text('working');"),
+            text_response("should not be reached")]), requests: Mutex::new(vec![]) });
+        let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), crate::profiles::Profiles::empty());
+        let out = full_runner(&root, store.clone(), broker, chain).run_prompt("fix a.rs").unwrap();
+        assert!(out.contains("HANDOFF") && out.contains("- changed: a.rs") && out.contains("- attention: review diff"), "{out}");
+        assert!(!out.contains("should not be reached"), "valid handoff ends the run");
+        assert!(store.read_all().unwrap().iter().any(|e| e.kind == "handoff"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dynamic_effort_dials_only_with_cache_safe_caps() {
+        let root = tmp();
+        let store = SessionStore::open(&root, "effort").unwrap();
+        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
+            exec_response("const r=await tools.fs.read({path:'hello.txt'}); text(r.content);"),
+            exec_response("const r=await tools.fs.read({path:'hello.txt'}); text(r.content);"),
+            text_response("done")]), requests: Mutex::new(vec![]) });
+        std::fs::write(root.join("hello.txt"), "world").unwrap();
+        let chain = seq_chain(mock.clone(), "claude-sonnet-4-7", crate::ir::ProviderCapabilities::claude_frontier(), crate::profiles::Profiles::empty());
+        let mut runner = full_runner(&root, store, broker, chain);
+        runner.routing = crate::routing::RoutingPolicy::new(
+            crate::routing::Tier::Heavy, crate::ir::Speed::Standard, crate::ir::Effort::High, true, true);
+        runner.run_prompt("reads").unwrap();
+        let reqs = mock.requests.lock().unwrap();
+        assert_eq!(reqs[0]["reasoning_effort"], "high");
+        assert_eq!(reqs[1]["reasoning_effort"], "low", "mechanical reads dial down when cache-safe");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_pruning_replaces_stale_turn_with_load_ref() {
+        let root = tmp();
+        let store = SessionStore::open(&root, "prune").unwrap();
+        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
+            exec_response("text('a'.repeat(500));"),
+            exec_response("text('b'.repeat(500));"),
+            exec_response("text('c'.repeat(500));"),
+            exec_response("const r=context.prune(['t0']); text(JSON.stringify(r));"),
+            text_response("done")]), requests: Mutex::new(vec![]) });
+        let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), crate::profiles::Profiles::empty());
+        full_runner(&root, store, broker, chain).run_prompt("prune old").unwrap();
+        let reqs = mock.requests.lock().unwrap();
+        let wire = reqs[4].to_string();
+        assert!(wire.contains("context/t0") && wire.contains("pruned"), "pruned turn became a disk ref: {wire}");
+        assert!(wire.contains("\"role\":\"system\""), "prefix cache breakpoint preserved");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -481,7 +787,7 @@ mod tests {
         let store = SessionStore::open(&root, "sig1").unwrap();
         let broker = Broker::new(root.clone(), StdArc::new(|_| true));
         let chain = ProviderChain::new(vec![]);
-        let r = Runner { root: root.clone(), store, broker: broker.clone(), chain, limits: SandboxLimits::default(), max_turns: 1, deadline_ms: 0, ablation: Ablation::default() };
+        let r = Runner { root: root.clone(), store, broker: broker.clone(), chain, limits: SandboxLimits::default(), max_turns: 1, deadline_ms: 0, ablation: Ablation::default(), routing: Default::default(), steering: Default::default(), boundary: Default::default(), policy: Default::default() };
         assert!(r.signatures_for_prompt().len() <= INLINE_TOOL_LIMIT);
         for i in 0..25 { broker.register(crate::tools::ToolDef::new("x", &format!("t{i}"), "d", json!({"type":"object"}))); }
         let sigs = r.signatures_for_prompt();

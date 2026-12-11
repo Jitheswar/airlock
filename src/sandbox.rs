@@ -54,6 +54,7 @@ struct SharedInner {
     done: Vec<String>,
     aborted: Vec<String>,
     store_writes: Vec<String>,
+    handoff: Option<Value>,
     paused_ms: u128,
     interrupt_reason: Option<String>,
     caught: Option<String>,
@@ -75,6 +76,8 @@ pub struct SandboxOutcome {
     pub plan: Option<String>,
     pub done: Vec<String>,
     pub aborted_orphans: Vec<String>,
+    /// Structured completion handoff emitted via handoff({...}).
+    pub handoff: Option<Value>,
     pub error: Option<String>,      // 1:1 line-mapped, host frames stripped
     pub result_json: Option<Value>, // if script returned a value via text-less completion? (kept for tests)
     /// Effective exec wall time in ms (HITL pause time excluded).
@@ -121,6 +124,11 @@ globalThis.__mkTool = __make;
 globalThis.wait = function(h) {
   if (h && typeof h === "object" && h.__hid !== undefined) return h;
   if (typeof h === "number" && __byId.has(h)) return __byId.get(h);
+  if (typeof h === "string" && h.startsWith("job-")) {
+    const raw = JSON.parse(__host_wait(h));
+    return raw.ok ? Promise.resolve(raw.value)
+                  : Promise.reject(Object.assign(new Error(raw.error.message), raw.error));
+  }
   return Promise.reject(new Error("wait(): unknown handle " + h));
 };
 globalThis.text = function(s) { __host_text(String(s)); };
@@ -129,6 +137,12 @@ globalThis.audio = function(b64, mime) { __host_media("audio", String(b64), Stri
 globalThis.store = function(k, v) { __host_store(String(k), JSON.stringify(v === undefined ? null : v)); };
 globalThis.load = function(k) { const r = __host_load(String(k)); return r === null ? undefined : JSON.parse(r); };
 globalThis.setPlan = function(s) { __host_plan(String(s)); };
+globalThis.context = {
+  list() { return JSON.parse(__host_context_list()); },
+  prune(ids, replacement) { return JSON.parse(__host_context_prune(JSON.stringify(ids || []), replacement === undefined ? null : String(replacement))); }
+};
+globalThis.clarify = function(question, background) { __host_clarify(String(question), JSON.stringify(background || [])); };
+globalThis.handoff = function(o) { __host_handoff(JSON.stringify(o === undefined ? {} : o)); };
 globalThis.tools.search = function(q) { return JSON.parse(__host_search(String(q || ""))); };
 globalThis.tools.describe = function(name) { return __host_describe(String(name)); };
 "#;
@@ -230,6 +244,56 @@ impl Sandbox {
                 let sh = self.shared.clone();
                 g.set("__host_caught", Func::from(move |txt: String| {
                     sh.inner.lock().unwrap().caught = Some(txt);
+                }))?;
+            }
+            {
+                // Blocking wait on a background job is excluded from the
+                // sandbox wall clock, just like a HITL approval pause.
+                let sh = self.shared.clone();
+                let b = broker.clone();
+                g.set("__host_wait", Func::from(move |handle: String| {
+                    let t = Instant::now();
+                    let v = b.wait_handle(&handle);
+                    sh.add_pause(t.elapsed().as_millis());
+                    if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                        sh.inner.lock().unwrap().done.push(format!("[JOB_WAIT] {handle}"));
+                    }
+                    serde_json::to_string(&v).unwrap_or_else(|_| "{\"ok\":false}".into())
+                }))?;
+            }
+            {
+                let b = broker.clone();
+                g.set("__host_context_list", Func::from(move || {
+                    match b.context_manager() {
+                        Some(cm) => serde_json::to_string(&cm.list()).unwrap_or_else(|_| "[]".into()),
+                        None => "[]".into(),
+                    }
+                }))?;
+                let b = broker.clone();
+                g.set("__host_context_prune", Func::from(move |ids_json: String, replacement: Option<String>| {
+                    let ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
+                    match b.context_manager() {
+                        Some(cm) => match cm.prune(&ids, replacement) {
+                            Ok(n) => json!({"ok": true, "pruned": n}).to_string(),
+                            Err(e) => json!({"ok": false, "error": e.to_value()}).to_string(),
+                        },
+                        None => json!({"ok": false, "error": {"code": "context_unavailable"}}).to_string(),
+                    }
+                }))?;
+            }
+            {
+                let b = broker.clone();
+                g.set("__host_clarify", Func::from(move |question: String, bg_json: String| {
+                    let bg: Vec<String> = serde_json::from_str(&bg_json).unwrap_or_default();
+                    b.request_clarification(&question, &bg);
+                    json!({"ok": true, "background": bg}).to_string()
+                }))?;
+            }
+            {
+                let sh = self.shared.clone();
+                g.set("__host_handoff", Func::from(move |json_text: String| {
+                    let v: Value = serde_json::from_str(&json_text).unwrap_or(Value::Null);
+                    sh.inner.lock().unwrap().handoff = Some(v);
                 }))?;
             }
             g.set("__host_namespaces", Func::from({
@@ -380,7 +444,9 @@ impl Sandbox {
                         match res { Ok(_) => return Ok(None), Err(e) => return Ok(Some(map_js_error(&format!("{e:?}")))) }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1));
-                    if start.elapsed().as_millis() as u64 > limits2.wall_ms * 4 + 1000 {
+                    let effective = (start.elapsed().as_millis() as u64)
+                        .saturating_sub(shared2.paused_ms() as u64);
+                    if effective > limits2.wall_ms * 4 + 1000 {
                         return Ok(Some("sandbox stalled (pending promise with no jobs)".into()));
                     }
                 }
@@ -418,23 +484,25 @@ impl Sandbox {
         let media = g.media.clone();
         let plan = g.plan.clone();
         let done = g.done.clone();
+        let handoff = g.handoff.clone();
         drop(g);
         let mut ledger: Vec<String> = Vec::new();
         for d in &done { ledger.push(format!("[DONE] {d}")); }
         for a in &aborted { ledger.push(format!("[ABORTED_ORPHAN] {a}")); }
         if let Some(p) = &plan { ledger.push(format!("[PLAN] {p}")); }
+        if let Some(h) = &handoff { ledger.push(format!("[HANDOFF] {}", crate::tools::truncate(&h.to_string(), 240))); }
         if let Some(e) = &error { ledger.push(format!("[ERROR] {e}")); }
         let status_line = Some(format!("[exec: {:.1}s / {:.1}s]",
             elapsed_ms as f64 / 1000.0, self.limits.wall_ms as f64 / 1000.0));
         SandboxOutcome {
-            ledger, texts, media, plan, done, aborted_orphans: aborted, error, result_json: None,
+            ledger, texts, media, plan, done, aborted_orphans: aborted, handoff, error, result_json: None,
             elapsed_ms, status_line,
         }
     }
     fn fail(&self, msg: &str) -> SandboxOutcome {
         SandboxOutcome {
             ledger: vec![format!("[ERROR] {msg}")], texts: vec![], media: vec![], plan: None,
-            done: vec![], aborted_orphans: vec![], error: Some(msg.to_string()), result_json: None,
+            done: vec![], aborted_orphans: vec![], handoff: None, error: Some(msg.to_string()), result_json: None,
             elapsed_ms: 0,
             status_line: Some(format!("[exec: 0.0s / {:.1}s]", self.limits.wall_ms as f64 / 1000.0)),
         }
@@ -622,6 +690,67 @@ mod tests {
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "took {:?}", t0.elapsed());
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn wait_async_job_across_exec_turns() {
+        let (root, b, kv) = setup();
+        let r = b.call("sh", "run", &json!(["echo job-done", {"async": true}])).unwrap();
+        let handle = r["handle"].as_str().unwrap().to_string();
+        let limits = SandboxLimits::default();
+        // Turn 1 only submits and persists the handle.
+        let out1 = Sandbox::new(b.clone(), kv.clone(), limits.clone())
+            .run(&format!("store('h', {handle:?}); text('submitted');"));
+        assert!(out1.error.is_none(), "{:?}", out1.ledger);
+        // Turn 2 is a fresh sandbox: the job registry lives in the broker.
+        let out2 = Sandbox::new(b, kv, limits)
+            .run("const h = load('h'); const r = await wait(h); text(r.stdout.trim());");
+        assert!(out2.error.is_none(), "{:?}", out2.ledger);
+        assert!(out2.texts.iter().any(|t| t.contains("job-done")), "{:?}", out2.texts);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handoff_and_clarify_primitives() {
+        let (root, b, kv) = setup();
+        let out = Sandbox::new(b.clone(), kv, SandboxLimits::default()).run(
+            "handoff({what_changed:['a.rs'],what_checked:['cargo test'],needs_attention:['review']}); clarify('which db?', ['build']); text('ok');");
+        assert!(out.error.is_none(), "{:?}", out.ledger);
+        let h = out.handoff.expect("handoff recorded");
+        assert_eq!(h["what_changed"][0], "a.rs");
+        let c = b.take_clarification().expect("clarification recorded");
+        assert_eq!(c.question, "which db?");
+        assert_eq!(c.background, vec!["build"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_list_and_prune_from_guest() {
+        let (root, b, kv) = setup();
+        let cm = crate::context::ContextManager::new(kv.clone());
+        cm.record(0, "c0", &json!({"status": "turn 0"}));
+        cm.record(1, "c1", &json!({"status": "turn 1"}));
+        cm.record(2, "c2", &json!({"status": "turn 2"}));
+        b.set_context_manager(cm);
+        let out = Sandbox::new(b, kv, SandboxLimits::default()).run(
+            "const l = context.list(); text('n=' + l.length); const r = context.prune(['t0']); text('p=' + r.pruned);");
+        assert!(out.error.is_none(), "{:?}", out.ledger);
+        assert!(out.texts.iter().any(|t| t == "n=3"), "{:?}", out.texts);
+        assert!(out.texts.iter().any(|t| t == "p=1"), "{:?}", out.texts);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn screenshot_pipes_into_image() {
+        let (root, b, kv) = setup();
+        b.set_visual_provider(Arc::new(|_| Ok(("AQID".into(), "image/png".into()))));
+        let out = Sandbox::new(b, kv, SandboxLimits::default()).run(
+            "const s = await tools.ui.screenshot({}); image(s.b64, s.mime);");
+        assert!(out.error.is_none(), "{:?}", out.ledger);
+        assert_eq!(out.media.len(), 1, "{:?}", out.media);
+        assert_eq!(out.media[0]["mime"], "image/png");
+        assert_eq!(out.media[0]["data_b64"], "AQID");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn wall_clock_excludes_hitl_pause() {
         let (root, b, kv) = setup();

@@ -294,8 +294,30 @@ pub fn config_paths(root: &Path) -> Vec<PathBuf> {
         if !x.is_empty() { v.push(PathBuf::from(x)); }
     }
     v.push(crate::provider::Vault::default_dir().join("config.toml"));
+    v.push(root.join(".harness.toml"));
     v.push(root.join(".airlock").join("config.toml"));
     v
+}
+
+/// Load profiles with the repo-local gate: user-level config is always read,
+/// but `<root>/...` files are skipped until the workspace is trusted.
+pub fn load_profiles_gated(root: &Path, trusted: bool) -> Profiles {
+    if trusted { return load_profiles_or_default(root); }
+    let mut merged = Profiles::empty();
+    let mut first_err: Option<String> = None;
+    let explicit = std::env::var("AIRLOCK_CONFIG").ok().map(PathBuf::from);
+    for path in config_paths(root) {
+        // An explicitly supplied config is always honoured; only implicit
+        // workspace-local files are gated by trust.
+        if path.starts_with(root) && explicit.as_ref() != Some(&path) { continue; }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        match parse_config(&text) {
+            Ok(parsed) => for (k, c) in parsed.by_model { merged.by_model.entry(k).or_default().merge_from(&c); },
+            Err(e) => if first_err.is_none() { first_err = Some(format!("{}: {e}", path.display())); },
+        }
+    }
+    if let Some(e) = first_err { eprintln!("warning: profile config partially invalid ({e}); using parsed entries"); }
+    merged
 }
 
 /// Load and merge all config files that exist (later wins per key).
