@@ -183,7 +183,7 @@ fn update_downloads_and_replaces_binary() {
     let stage = root.join("stage");
     std::fs::create_dir_all(&stage).unwrap();
     let fake = stage.join("airlock");
-    std::fs::write(&fake, "#!/bin/sh\necho airlock 1.2.2\n").unwrap();
+    std::fs::write(&fake, "#!/bin/sh\necho airlock 999.0.0\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -193,17 +193,29 @@ fn update_downloads_and_replaces_binary() {
     let st = std::process::Command::new("tar").args(["-czf", &tarball.to_string_lossy(), "-C", &stage.to_string_lossy(), "airlock"]).status().unwrap();
     assert!(st.success());
     let tar_bytes = std::fs::read(&tarball).unwrap();
-    let addr = mock_release_server(tar_bytes.clone(), "v1.2.2");
-    let out = Command::new(&exe)
-        .args(["update"])
-        .env("AIRLOCK_RELEASE_API_URL", format!("http://{addr}/latest"))
-        .output().unwrap();
+    let addr = mock_release_server(tar_bytes.clone(), "v999.0.0");
+    let mut update = Command::new(&exe);
+    update.arg("update")
+        .env("AIRLOCK_RELEASE_API_URL", format!("http://{addr}/latest"));
+    // A concurrent fork can briefly hold the fixture's write descriptor
+    // before exec closes it. Only retry when the kernel refused to launch it.
+    let retry_until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let out = loop {
+        match update.output() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                && std::time::Instant::now() < retry_until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => break result.unwrap(),
+        }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
     assert!(stdout.contains("updated"), "stdout={stdout} stderr={stderr}");
     let rerun = Command::new(&exe).arg("--version").output().unwrap();
-    assert!(String::from_utf8_lossy(&rerun.stdout).contains("1.2.2"), "{rerun:?}");
+    assert!(String::from_utf8_lossy(&rerun.stdout).contains("999.0.0"), "{rerun:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -237,7 +249,7 @@ fn update_managed_install_flips_current_version() {
     let stage = root.join("stage");
     std::fs::create_dir_all(&stage).unwrap();
     let fake = stage.join("airlock");
-    std::fs::write(&fake, "#!/bin/sh\necho airlock 1.2.2\n").unwrap();
+    std::fs::write(&fake, "#!/bin/sh\necho airlock 999.0.0\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -246,17 +258,17 @@ fn update_managed_install_flips_current_version() {
     let tarball = root.join("asset.tar.gz");
     let st = std::process::Command::new("tar").args(["-czf", &tarball.to_string_lossy(), "-C", &stage.to_string_lossy(), "airlock"]).status().unwrap();
     assert!(st.success());
-    let addr = mock_release_server(std::fs::read(&tarball).unwrap(), "v1.2.2");
+    let addr = mock_release_server(std::fs::read(&tarball).unwrap(), "v999.0.0");
     let bin = root.join("bin").join("airlock");
     let out = Command::new(&bin).args(["update"]).env("AIRLOCK_RELEASE_API_URL", format!("http://{addr}/latest")).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
     assert!(stdout.contains("managed"), "stdout={stdout} stderr={stderr}");
-    assert_eq!(std::fs::read_to_string(install.join("current-version")).unwrap().trim(), "v1.2.2");
+    assert_eq!(std::fs::read_to_string(install.join("current-version")).unwrap().trim(), "v999.0.0");
     assert!(rel.join("airlock").exists(), "old release kept for rollback");
     let rerun = Command::new(&bin).arg("--version").output().unwrap();
-    assert!(String::from_utf8_lossy(&rerun.stdout).contains("1.2.2"), "{rerun:?}");
+    assert!(String::from_utf8_lossy(&rerun.stdout).contains("999.0.0"), "{rerun:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
