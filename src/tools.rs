@@ -199,6 +199,7 @@ impl ReadLedger {
 
 struct Inner {
     root: PathBuf,
+    workspace: TResult<Arc<Workspace>>,
     tools: Mutex<BTreeMap<String, ToolDef>>,
     taint: Mutex<Taint>,
     mcp: Mutex<HashMap<String, Arc<dyn McpClientDyn>>>,
@@ -232,6 +233,7 @@ impl Broker {
             approver, boundary: Boundary::Host, policy: Arc::new(PolicyConfig::default()), deadline: None,
             cancel: Default::default(), subagents_allowed: true, background_allowed: true,
             inner: Arc::new(Inner {
+            workspace: Workspace::open(&root).map(Arc::new),
             root, tools: Mutex::new(BTreeMap::new()),
             taint: Mutex::new(Taint::default()), mcp: Mutex::new(HashMap::new()),
             loaders: Mutex::new(HashMap::new()), agent_runner: Mutex::new(None),
@@ -309,7 +311,7 @@ impl Broker {
     }
     /// Recorded content hash for a workspace-relative path, if read this session.
     pub fn recorded_hash(&self, path: &str) -> Option<String> {
-        let root = Workspace::open(&self.inner.root).ok()?;
+        let root = self.inner.workspace.as_ref().ok()?;
         let rel = root.relative(path).ok()?;
         self.inner.reads.get(&root.root().join(rel))
     }
@@ -552,11 +554,12 @@ impl Broker {
         Ok(())
     }
 
-    fn resolve_file(&self, path: &str, create: bool) -> TResult<(Workspace, PathBuf)> {
+    fn resolve_file(&self, path: &str, create: bool) -> TResult<(Arc<Workspace>, PathBuf)> {
         if self.boundary == Boundary::FullAccess {
-            return Workspace::ambient_file(&self.inner.root, path, create);
+            let (root, name) = Workspace::ambient_file(&self.inner.root, path, create)?;
+            return Ok((Arc::new(root), name));
         }
-        let root = Workspace::open(&self.inner.root)?;
+        let root = self.inner.workspace.clone()?;
         let rel = root.relative(path)?;
         Ok((root, rel))
     }
@@ -633,7 +636,7 @@ impl Broker {
     }
     fn fs_glob(&self, args: &Value) -> TResult<Value> {
         let pattern = req_str(args, "pattern")?;
-        let root = Workspace::open(&self.inner.root)?;
+        let root = self.inner.workspace.clone()?;
         let mut matches = Vec::new();
         root.files(Path::new(""), |relative| {
             let path = slash_path(relative);
@@ -648,14 +651,19 @@ impl Broker {
         let regex = regex::Regex::new(&pattern).map_err(|e| ToolError::new("validation", format!("bad regex: {e}")))?;
         let path = args["path"].as_str().unwrap_or(".");
         let (root, base) = if self.boundary == Boundary::FullAccess && self.inner.root.join(path).is_dir() {
-            (Workspace::open(&self.inner.root.join(path))?, PathBuf::new())
+            (Arc::new(Workspace::open(&self.inner.root.join(path))?), PathBuf::new())
         } else {
             self.resolve_file(path, false)?
         };
         let mut matches = Vec::new();
         root.files(&base, |relative| {
             let file = root.file(relative, false)?;
-            let Some((bytes, _)) = file.read()? else { return Ok(true); };
+            let bytes = match file.read() {
+                Ok(Some((bytes, _))) => bytes,
+                Ok(None) => return Ok(true),
+                Err(error) if error.code == "blocked" => return Ok(true),
+                Err(error) => return Err(error),
+            };
             let Ok(content) = std::str::from_utf8(&bytes) else { return Ok(true); };
             if content.contains('\0') { return Ok(true); }
             let path = slash_path(relative);
@@ -703,7 +711,7 @@ impl Broker {
     }
     fn git_diff(&self, args: &Value) -> TResult<Value> {
         let mut argsv = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"];
-        let workspace = Workspace::open(&self.inner.root)?;
+        let workspace = self.inner.workspace.clone()?;
         let path;
         if let Some(request) = args["path"].as_str() {
             path = format!(":(literal){}", slash_path(&workspace.relative(request)?));
@@ -870,6 +878,34 @@ mod tests {
         let gr = b.call("fs", "grep", &json!({"pattern":"hello"})).unwrap();
         assert_eq!(gr["matches"].as_array().unwrap().len(), 1, "{gr}");
         assert_eq!(gr["matches"][0]["path"], "a.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_workspace_root_cannot_redirect_file_tools() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        let moved = dir.path().join("original");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(root.join("a"), "inside").unwrap();
+        std::fs::write(outside.join("a"), "outside").unwrap();
+        std::fs::write(outside.join("secret"), "outside").unwrap();
+        let b = broker(&root);
+        std::fs::rename(&root, &moved).unwrap();
+        symlink(&outside, &root).unwrap();
+        let result = b.call("fs", "read", &json!({"path":"a"})).unwrap();
+        assert_eq!(result["content"], "inside");
+        assert_eq!(b.call("fs", "glob", &json!({"pattern":"*"})).unwrap()["matches"], json!(["a"]));
+        assert_eq!(b.call("fs", "grep", &json!({"pattern":"outside"})).unwrap()["matches"], json!([]));
+        b.call("fs", "edit", &json!({"path":"a","search":"inside","replace":"changed"})).unwrap();
+        b.call("fs", "write", &json!({"path":"new/file","content":"ok"})).unwrap();
+        assert_eq!(std::fs::read_to_string(outside.join("a")).unwrap(), "outside");
+        assert!(!outside.join("new").exists());
+        assert_eq!(std::fs::read_to_string(moved.join("a")).unwrap(), "changed");
+        assert!(moved.join("new/file").exists());
     }
 
     #[test]

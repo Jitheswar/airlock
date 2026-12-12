@@ -11,11 +11,13 @@ pub(crate) struct Workspace {
     original: PathBuf,
     root: PathBuf,
     dir: Dir,
+    ambient: bool,
 }
 
 pub(crate) struct WorkspaceFile {
     parent: Dir,
     name: PathBuf,
+    ambient: bool,
 }
 
 impl Workspace {
@@ -27,6 +29,7 @@ impl Workspace {
             original: root.to_path_buf(),
             root: canonical,
             dir,
+            ambient: false,
         })
     }
 
@@ -44,7 +47,9 @@ impl Workspace {
         if create {
             std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
         }
-        Ok((Self::open(parent)?, name.into()))
+        let mut workspace = Self::open(parent)?;
+        workspace.ambient = true;
+        Ok((workspace, name.into()))
     }
 
     pub fn root(&self) -> &Path {
@@ -95,6 +100,7 @@ impl Workspace {
         Ok(WorkspaceFile {
             parent,
             name: name.into(),
+            ambient: self.ambient,
         })
     }
 
@@ -184,11 +190,11 @@ impl WorkspaceFile {
             .parent
             .open_with(&self.name, &options)
             .map_err(|e| io_error(&self.name, e))?;
-        if !file
-            .metadata()
-            .map_err(|e| io_error(&self.name, e))?
-            .is_file()
-        {
+        // Check the opened descriptor, including the link count. An
+        // ordinary-looking workspace file may alias a protected inode.
+        use cap_fs_ext::MetadataExt as _;
+        let opened = file.metadata().map_err(|e| io_error(&self.name, e))?;
+        if !opened.is_file() || (!self.ambient && opened.nlink() != 1) {
             return Err(blocked(&self.name));
         }
         Ok(Some(file))

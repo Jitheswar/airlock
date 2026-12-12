@@ -878,12 +878,15 @@ fn confined_file_tools_skip_symlinks() {
     std::fs::write(external.join("external.txt"), "fixture text").unwrap();
     symlink(&external, root.join("external-link")).unwrap();
     symlink(external.join("external.txt"), root.join("external.txt")).unwrap();
+    symlink(external.join("not-yet-created"), root.join("dangling")).unwrap();
     let result = airlock_cli(&root).args(["exec", r#"
         const files = await tools.fs.glob({pattern:"**"});
         const matches = await tools.fs.grep({pattern:"fixture"});
         const rejects = [];
-        for (const path of ["external.txt","external-link/external.txt"]) {
+        for (const path of ["external.txt","external-link/external.txt","dangling","external-link/new/file"]) {
             try { await tools.fs.read({path}); } catch (e) { rejects.push(e.code); }
+            try { await tools.fs.write({path,content:"bad"}); } catch (e) { rejects.push(e.code); }
+            try { await tools.fs.edit({path,search:"fixture",replace:"bad"}); } catch (e) { rejects.push(e.code); }
         }
         text(JSON.stringify({files:files.matches,matches:matches.matches,rejects}));
     "#]).output().unwrap();
@@ -892,7 +895,27 @@ fn confined_file_tools_skip_symlinks() {
     let output: Value = serde_json::from_str(data["texts"][0].as_str().unwrap()).unwrap();
     assert_eq!(output["files"], json!([]));
     assert_eq!(output["matches"], json!([]));
-    assert_eq!(output["rejects"].as_array().unwrap().len(), 2);
+    assert_eq!(output["rejects"].as_array().unwrap().len(), 12);
+    assert_eq!(std::fs::read_to_string(external.join("external.txt")).unwrap(), "fixture text");
+    assert!(!external.join("not-yet-created").exists() && !external.join("new").exists());
+    assert!(root.join("dangling").is_symlink());
+}
+
+#[test]
+fn linked_regular_files_cannot_alias_protected_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join(".env");
+    std::fs::write(&secret, "private fixture").unwrap();
+    std::fs::hard_link(&secret, dir.path().join("innocent")).unwrap();
+    let result = airlock_cli(dir.path()).args(["exec", r#"
+        try { await tools.fs.read({path:"innocent"}); } catch (e) { text(e.code); }
+        try { await tools.fs.write({path:"innocent",content:"bad"}); } catch (e) { text(e.code); }
+        text((await tools.fs.grep({pattern:"fixture"})).matches.length);
+    "#]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let ledger: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(ledger["texts"], json!(["blocked","blocked","0"]));
+    assert_eq!(std::fs::read_to_string(secret).unwrap(), "private fixture");
 }
 
 #[cfg(unix)]
