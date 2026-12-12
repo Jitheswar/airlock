@@ -406,6 +406,9 @@ fn run_child(
     })();
     match kill_process_group(group, Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(rustix::io::Errno::PERM) => {
+            let _ = child.kill();
+        }
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();

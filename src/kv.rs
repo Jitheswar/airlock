@@ -106,6 +106,7 @@ impl DiskKv {
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
     let existed = dir.exists();
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
