@@ -1,9 +1,5 @@
-//! Multi-provider routing over the Canonical IR, 3-lane auth, and the
-//! Subscription CLI Bridge command construction.
-//!
-//! Lane 1 — Direct HTTP API keys (vault-backed, never sent to guest code).
-//! Lane 3 — Subscription CLIs pointed at our one-tool MCP server with their
-//!           built-in tools disabled (see the `bridge` module).
+//! Model backends for the canonical message IR. Subscription CLIs return the
+//! same Completion as HTTP endpoints so all tools go through the same Runner.
 //!
 //! Failover: the IR is recompiled per request, so a 429/5xx cooldown simply
 //! moves to the next endpoint in the chain with no history translation loss.
@@ -257,7 +253,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn parse(kind: WireKind, response: &Value) -> Option<Self> {
+    pub(crate) fn parse(kind: WireKind, response: &Value) -> Option<Self> {
         let data = &response["usage"];
         let (input, output, cached) = match kind {
             WireKind::OpenAiCompat => (data["prompt_tokens"].as_u64()?, data["completion_tokens"].as_u64()?, data["prompt_tokens_details"]["cached_tokens"].as_u64()),
@@ -309,6 +305,7 @@ pub struct CompleteOpts {
 
 pub struct ProviderChain {
     pub endpoints: Vec<Endpoint>,
+    subscription: Option<crate::bridge::Subscription>,
     transport: std::sync::Arc<dyn HttpTransport>,
     cooldown_until: Mutex<HashMap<usize, Instant>>,
     profiles: Profiles,
@@ -316,10 +313,13 @@ pub struct ProviderChain {
 
 impl ProviderChain {
     pub fn new(endpoints: Vec<Endpoint>) -> Self {
-        Self { endpoints, transport: std::sync::Arc::new(ReqwestTransport::default()), cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
+        Self { endpoints, subscription: None, transport: std::sync::Arc::new(ReqwestTransport::default()), cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
     }
     pub fn with_transport(endpoints: Vec<Endpoint>, t: std::sync::Arc<dyn HttpTransport>) -> Self {
-        Self { endpoints, transport: t, cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
+        Self { endpoints, subscription: None, transport: t, cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
+    }
+    pub fn subscription(backend: crate::bridge::Subscription) -> Self {
+        Self { subscription: Some(backend), ..Self::new(vec![]) }
     }
     pub fn with_profiles(mut self, profiles: Profiles) -> Self { self.profiles = profiles; self }
     pub fn profiles(&self) -> &Profiles { &self.profiles }
@@ -327,6 +327,9 @@ impl ProviderChain {
     pub fn profile_for(&self, model: &str) -> ModelProfile { self.profiles.resolve(model) }
     /// Profile of the chain's primary endpoint — drives prompt selection.
     pub fn primary_profile(&self) -> ModelProfile {
+        if let Some(sub) = &self.subscription {
+            return self.profile_for(sub.model.as_deref().unwrap_or_default());
+        }
         match self.endpoints.first() {
             Some(ep) => self.profile_for(&ep.model),
             None => ModelProfile::tier_default(""),
@@ -334,9 +337,13 @@ impl ProviderChain {
     }
     /// Capability matrix of the primary endpoint — drives safe routing dials.
     pub fn primary_caps(&self) -> ProviderCapabilities {
+        if self.subscription.is_some() { return ProviderCapabilities::none(); }
         self.endpoints.first().map(|e| e.caps).unwrap_or_else(ProviderCapabilities::claude_frontier)
     }
     pub fn fast_chain(&self) -> ProviderChain {
+        if let Some(sub) = &self.subscription {
+            return Self::subscription(sub.clone()).with_profiles(self.profiles.clone());
+        }
         ProviderChain::with_transport(self.endpoints.iter().map(|e| e.fast()).collect(), self.transport.clone())
             .with_profiles(self.profiles.clone())
     }
@@ -352,6 +359,10 @@ impl ProviderChain {
     }
 
     pub(crate) fn complete_observed(&self, msgs: &[Msg], signatures: &[String], opts: CompleteOpts, observer: Option<&StreamObserver<'_>>) -> TResult<Completion> {
+        if let Some(sub) = &self.subscription {
+            if let Some(observer) = observer { observer(None); }
+            return sub.complete(msgs, signatures, opts);
+        }
         let mut hits = Vec::new();
         let mut last_err: Option<ToolError> = None;
         for (idx, ep) in self.endpoints.iter().enumerate() {

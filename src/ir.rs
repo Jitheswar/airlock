@@ -371,7 +371,7 @@ fn tool_result_text(value: &Value) -> String {
     }
 }
 
-fn tool_result_with_footer(value: &Value) -> String {
+pub(crate) fn tool_result_with_footer(value: &Value) -> String {
     let mut text = tool_result_text(value);
     if let Some(footer) = tool_result_signal(value) {
         text.push('\n');

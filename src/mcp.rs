@@ -2,7 +2,7 @@
 //! * Client: lazy-loaded external servers over stdio JSON-RPC and Streamable
 //!   HTTP (with SSE-framed responses parsed from the POST body stream).
 //! * Server: airlock exposes exactly one tool — `exec(code)` — as a local
-//!   MCP server used by the Claude Code subscription bridge.
+//!   MCP server for external clients.
 
 use crate::error::{ToolError, TResult};
 use crate::ir::SYSTEM_PROMPT_TOOL_DESC;

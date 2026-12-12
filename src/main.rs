@@ -160,9 +160,9 @@ enum Cmd {
     Trust { #[arg(default_value = ".")] path: PathBuf },
     /// Queue a note for a session's next turn
     Steer { note: String, #[arg(long)] session: Option<String>, #[arg(long)] socket: Option<PathBuf> },
-    /// Run one prompt through Claude Code over MCP using its existing login
+    /// Run one prompt through Claude Code using its existing login
     Bridge { cli: String, prompt: String, #[arg(long)] session: Option<String> },
-    /// Internal: one-tool MCP server over stdio (used by the subscription CLI bridge)
+    /// Internal: one-tool MCP server over stdio (for external MCP clients)
     #[command(name = "__mcp-serve", hide = true)]
     McpServe { #[arg(long)] session: Option<String> },
     /// Internal: Unix-socket daemon (auto-started when needed)
@@ -533,7 +533,7 @@ fn run() -> anyhow::Result<()> {
                 Some(id) => SessionStore::open(&root, id)?,
                 None => open_default_session(&root, cli.new_session)?,
             };
-            outln!("{}", run_subscription_turn(&root, &cfg, &store, prompt, None)?);
+            outln!("{}", run_turns(&root, &cfg, store, prompt, &[format!("sub:{which}")], MAX_TURNS, &vault)?);
             Ok(())
         }
         Some(Cmd::McpServe { session }) => {
@@ -610,6 +610,7 @@ fn subscription_login(spec: &str) -> anyhow::Result<()> {
     let status = airlock::bridge::command().current_dir(dir.path())
         .args(["auth", "login", "--claudeai"]).status()?;
     anyhow::ensure!(status.success(), "{cli} sign-in failed ({status})");
+    airlock::bridge::check_login(dir.path(), std::time::Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -664,11 +665,6 @@ fn print_notice(n: &airlock::session::TurnNotice) {
     }
 }
 
-fn run_subscription_turn(root: &Path, cfg: &RunConfig, store: &SessionStore, prompt: &str, model: Option<&str>) -> anyhow::Result<String> {
-    let deadline = std::time::Duration::from_millis(if cfg.deadline_ms == 0 { 600_000 } else { cfg.deadline_ms });
-    Ok(airlock::bridge::turn(root, store, prompt, &cfg.hitl, cfg.boundary, deadline, model)?)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>) -> anyhow::Result<String> {
     run_turns_with_approval(root, cfg, store, prompt, providers, max_turns, vault, observer,
@@ -677,10 +673,13 @@ fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt:
 
 #[allow(clippy::too_many_arguments)]
 fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver) -> anyhow::Result<String> {
-    if subscription_for(providers, vault).is_some() {
-        return run_subscription_turn(root, cfg, &store, prompt, providers.first().and_then(|s| models::subscription_model(s)));
-    }
-    let chain = chain_for(providers, vault, &cfg.profiles).map_err(|e| anyhow::anyhow!(e))?;
+    let chain = if subscription_for(providers, vault).is_some() {
+        anyhow::ensure!(providers.len() <= 1, "Subscription sessions use one provider. Remove the extra --provider.");
+        let model = providers.first().and_then(|s| models::subscription_model(s));
+        provider::ProviderChain::subscription(airlock::bridge::Subscription::new(model)).with_profiles(cfg.profiles.clone())
+    } else {
+        chain_for(providers, vault, &cfg.profiles).map_err(|e| anyhow::anyhow!(e))?
+    };
     let broker = Broker::new(root.to_path_buf(), approver)
         .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
     install_agent_runner(&broker, chain.fast_chain(), SandboxLimits::default(), store.kv());

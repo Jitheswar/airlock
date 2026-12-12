@@ -519,24 +519,26 @@ break.txt" };
 
 #[cfg(unix)]
 #[test]
-fn bridge_uses_only_configured_mcp_and_propagates_failure() {
+fn bridge_disables_vendor_tools_and_keeps_diagnostics_private() {
     use std::os::unix::fs::PermissionsExt as _;
     let root = tempfile::tempdir().unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let launcher = bin.join("claude");
     std::fs::write(&launcher, r#"#!/bin/sh
-config=
+if [ "$*" = 'auth status --json' ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
 while [ "$#" -ne 0 ]; do
-    if [ "$1" = "--mcp-config" ]; then config=$2; shift; fi
-    if [ "$1" = "--tools" ] && [ -z "$2" ]; then restricted=yes; shift; fi
+    case "$1" in
+        --mcp-config|--allowedTools) exit 10 ;;
+        --strict-mcp-config) strict=yes ;;
+        --tools) test -z "$2" || exit 11; restricted=yes; shift ;;
+        --json-schema) schema=yes; shift ;;
+    esac
     shift
 done
-test "$restricted" = yes || exit 11
-grep -q '"--session","bridge-test"' "$config" || exit 12
-grep -q '"--hitl","deny"' "$config" || exit 13
+test "$strict$restricted$schema" = yesyesyes || exit 12
 grep -q 'fixture prompt' || exit 14
-echo "subscription unavailable" >&2
+echo "private diagnostic: fixture prompt" >&2
 exit 42
 "#).unwrap();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -545,12 +547,13 @@ exit 42
         .env("PATH", path).output().unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(!result.status.success(), "{result:?}");
-    assert!(stderr.contains("code 42: subscription unavailable"), "{stderr}");
+    assert!(stderr.contains("code 42"), "{stderr}");
     assert!(!stderr.contains("fixture prompt"));
     assert!(result.stdout.is_empty());
     let store = airlock::kv::SessionStore::resume(root.path(), "bridge-test").unwrap();
     let events = store.read_all().unwrap();
-    assert_eq!(events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["user", "bridge_error"]);
+    assert_eq!(events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["user", "provider_error"]);
+    assert!(!events[1].data.to_string().contains("fixture prompt"));
 }
 
 #[test]

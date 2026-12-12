@@ -74,7 +74,7 @@ Run `airlock login` to see subscriptions and API providers. Choose `sub:claude` 
 
 Use `/model` or `/models` to choose a model. Type a model name to filter the picker. For example, select `/model sub:claude:opus` or `/model openai:gpt-5-mini`. For an unlisted model, enter `/model provider:model-id` directly. In the shell, `airlock models` lists local presets for configured APIs and installed subscription CLIs. `airlock models --all` also shows unconfigured providers. Opening the picker makes no network requests. Availability depends on your account.
 
-If you already use Claude Code, `airlock --provider sub:claude` starts an interactive bridge session. For one prompt, use `airlock bridge claude "Summarize this project"`. Claude Code uses its own login and Airlock serves the workspace tool over MCP. The stdio bridge denies requests that need an interactive Airlock approval.
+If you already use Claude Code, `airlock --provider sub:claude` starts an interactive bridge session. For one prompt, use `airlock bridge claude "Summarize this project"`. Claude Code runs in a temporary directory with native tools disabled. It can return a reply or request one Airlock `exec` call. Airlock handles approvals, workspace policy, snapshots, context pruning and the turn limit, just as it does for API sessions.
 
 ## Sessions and controls
 
@@ -95,7 +95,7 @@ Page Up pauses following, End returns to the latest output, and F2 toggles tool 
 
 Use `airlock repl` for a line-oriented session or to feed slash commands through redirected input. Run `/help` there for its command list.
 
-From a second terminal in the same workspace, use `airlock steer "Focus on the parser tests"` to queue a note for the latest session. API sessions pick up the note at the next model turn. Use `airlock sessions` to find an ID and `airlock steer --session SESSION_ID "…"` to target a specific conversation. Set `--deadline-secs` to bound a prompt run.
+From a second terminal in the same workspace, use `airlock steer "Focus on the parser tests"` to queue a note for the latest session. Sessions pick up the note at the next model turn. Use `airlock sessions` to find an ID and `airlock steer --session SESSION_ID "…"` to target a specific conversation. Set `--deadline-secs` to bound a prompt run.
 
 ## Full access
 

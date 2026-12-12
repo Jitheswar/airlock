@@ -27,10 +27,11 @@ fn subscription_sign_in_and_turn_ignore_api_credentials() {
         r#"#!/bin/sh
 test -z "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_BASE_URL" || exit 11
 if test "$*" = 'auth login --claudeai'; then exit 0; fi
+if test "$*" = 'auth status --json'; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
 test "$1" = --print || exit 12
 case "$*" in *"--model opus") ;; *) exit 14 ;; esac
 grep -q 'hello fixture' || exit 13
-echo 'Subscription reply'
+echo '{"structured_output":{"action":"reply","content":"Subscription reply"}}'
 "#,
     )
     .unwrap();
@@ -85,4 +86,90 @@ fn model_presets_and_login_targets_are_distinct() {
         .lines()
         .any(|l| l.split_whitespace().eq(["opus", "sub:claude"])));
     assert!(!list.contains("API key"));
+}
+
+#[cfg(unix)]
+#[test]
+fn subscription_exec_obeys_airlock_boundaries_and_records_tools() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(dir.path().join("outside"), "private-123").unwrap();
+    let launcher = dir.path().join("claude");
+    std::fs::write(&launcher, r#"#!/bin/sh
+if [ "$*" = 'auth status --json' ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
+test "$PWD" != "$WORKSPACE" || exit 11
+input=$(cat)
+case "$input" in
+  *'["tool"'*'private-123'*) echo '{"structured_output":{"action":"reply","content":"full"}}' ;;
+  *'["tool"'*'blocked'*) echo '{"structured_output":{"action":"reply","content":"blocked"}}' ;;
+  *'["tool"'*) exit 12 ;;
+  *) echo '{"structured_output":{"action":"exec","content":"try {text((await tools.fs.read({path:\u0027../outside\u0027})).content)} catch (e) {text(e.code)}"}}' ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(dir.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for (id, full, expected) in [
+        ("before", false, "blocked"),
+        ("during", true, "full"),
+        ("after", false, "blocked"),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_airlock"));
+        cmd.current_dir(&project)
+            .env("WORKSPACE", &project)
+            .env("PATH", &path)
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(["--hitl", "deny"]);
+        if full {
+            cmd.arg("--full-access");
+        }
+        let out = cmd
+            .args(["bridge", "claude", "check file", "--session", id])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        let store = airlock::kv::SessionStore::resume(&project, id).unwrap();
+        let events = store.read_all().unwrap();
+        assert_eq!(events.iter().filter(|e| e.kind == "tool").count(), 1);
+        assert_eq!(events.last().unwrap().kind, "completed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn api_only_vendor_login_cannot_charge_a_subscription_turn() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let launcher = root.path().join("claude");
+    std::fs::write(&launcher, r#"#!/bin/sh
+if [ "$*" = 'auth status --json' ]; then echo '{"loggedIn":true,"authMethod":"api_key","email":"private@example.org"}'; exit 0; fi
+touch "$CALLED"
+exit 42
+"#).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let called = root.path().join("called");
+    let out = Command::new(env!("CARGO_BIN_EXE_airlock"))
+        .current_dir(root.path())
+        .env("XDG_CONFIG_HOME", root.path())
+        .env("PATH", path)
+        .env("CALLED", &called)
+        .args(["--provider", "sub:claude", "no charge"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("login sub:claude"), "{out:?}");
+    assert!(!error.contains("private@"));
+    assert!(!called.exists());
 }
