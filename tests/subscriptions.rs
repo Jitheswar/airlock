@@ -130,12 +130,14 @@ fn model_presets_and_login_targets_are_distinct() {
         .lines()
         .any(|l| l.split_whitespace().eq(["gpt-6.3-astra", "openai"])));
     assert!(!list.contains("sub:") && !list.contains("API key") && !list.contains("subscription"));
-    assert_eq!(
-        list.lines()
-            .filter(|l| l.starts_with("gpt-6.3-astra "))
-            .count(),
-        1
-    );
+    // The same model can be offered by multiple providers.
+    let mut pairs = std::collections::HashSet::new();
+    for row in list.lines().skip(1) {
+        let mut columns = row.split_whitespace();
+        let pair = (columns.next().unwrap(), columns.next().unwrap());
+        assert!(pairs.insert(pair), "duplicate model and provider: {row}");
+        assert!(columns.next().is_none());
+    }
     for (model, provider) in [
         ("gemini-4-neon", "gemini"),
         ("claude-sonnet-5-5", "anthropic"),

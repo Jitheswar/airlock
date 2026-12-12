@@ -1,9 +1,10 @@
-//! Public model IDs for local, zero-request pickers. Only an explicit refresh
+//! Public model IDs and input limits for offline use. Only an explicit refresh
 //! contacts Models.dev. Never import endpoints, auth settings or commands.
 mod subscription;
 pub use subscription::{refresh_subscription, subscription_efforts};
 
 use crate::bridge::Vendor;
+use crate::context::DEFAULT_WINDOW;
 use crate::provider::{catalogue, Vault};
 use anyhow::{ensure, Context};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, ETAG, IF_NONE_MATCH};
@@ -22,6 +23,9 @@ const MAX_CACHE: usize = 512 * 1024;
 pub struct Catalog {
     #[serde(rename = "_etag", skip_serializing_if = "Option::is_none")]
     etag: Option<String>,
+    // Only exceptions below Airlock's default window need to be stored.
+    #[serde(rename = "_windows", default)]
+    windows: BTreeMap<String, usize>,
     #[serde(flatten)]
     providers: BTreeMap<String, Vec<String>>,
 }
@@ -80,6 +84,13 @@ fn valid_etag(tag: &str) -> bool {
 }
 
 impl Catalog {
+    pub fn context_window(&self, provider: &str, model: &str) -> usize {
+        self.windows
+            .get(&format!("{provider}:{model}"))
+            .copied()
+            .unwrap_or(DEFAULT_WINDOW)
+    }
+
     pub fn models(&self, id: &str) -> &[String] {
         self.providers.get(id).map_or(&[], Vec::as_slice)
     }
@@ -127,6 +138,15 @@ impl Catalog {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.windows.iter().all(|(key, window)| {
+                (4096..DEFAULT_WINDOW).contains(window)
+                    && key.split_once(':').is_some_and(|(provider, model)| {
+                        self.models(provider).iter().any(|id| id == model)
+                    })
+            }),
+            "Invalid model context limit"
+        );
         for info in catalogue() {
             let models = self.models(info.id);
             ensure!(
@@ -145,6 +165,7 @@ impl Catalog {
         // at a time so the full catalog never needs an in-memory JSON tree.
         let data: BTreeMap<String, &RawValue> = serde_json::from_slice(bytes)?;
         let mut map = BTreeMap::new();
+        let mut windows = BTreeMap::new();
         for info in catalogue() {
             let id = source_id(info.id);
             let provider: Value = serde_json::from_str(
@@ -168,6 +189,15 @@ impl Catalog {
                     {
                         continue;
                     }
+                    let limits = &meta["limit"];
+                    if let Some(window) = ["context", "input"]
+                        .into_iter()
+                        .filter_map(|key| limits[key].as_u64())
+                        .filter(|n| (4096..DEFAULT_WINDOW as u64).contains(n))
+                        .min()
+                    {
+                        windows.insert(format!("{}:{id}", info.id), window as usize);
+                    }
                     let date = meta["release_date"].as_str().unwrap_or_default();
                     entries.push((std::cmp::Reverse(date), id));
                 }
@@ -180,6 +210,7 @@ impl Catalog {
         }
         let catalog = Self {
             providers: map,
+            windows,
             etag: None,
         };
         catalog.validate()?;
@@ -198,10 +229,18 @@ impl Catalog {
     }
 
     pub fn load() -> Self {
-        Self::cached(&Self::cache_path()).unwrap_or_else(|| {
-            serde_json::from_str(include_str!("../data/models.json"))
+        let bundled = || {
+            serde_json::from_str::<Self>(include_str!("../data/models.json"))
                 .expect("bundled model catalog")
-        })
+        };
+        let Some(mut cached) = Self::cached(&Self::cache_path()) else {
+            return bundled();
+        };
+        // A previous release may have cached just the picker IDs.
+        if cached.windows.is_empty() {
+            cached.windows = bundled().windows;
+        }
+        cached
     }
 
     fn count(&self) -> usize {
@@ -390,6 +429,8 @@ mod tests {
             list[id] = model(id);
         }
         list["newer"]["release_date"] = json!("2026-12-01");
+        list["newer"]["limit"] = json!({"context":400000,"input":272000});
+        list["older"]["limit"] = json!({"context":128000,"input":1});
         list["retired"]["status"] = json!("deprecated");
         list["no-tools"]["tool_call"] = json!(false);
         list["media"]["modalities"]["output"] = json!(["image"]);
@@ -400,6 +441,10 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let cached: Catalog = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(cached.models("openai"), ["newer", "older"]);
+        assert_eq!(cached.context_window("openai", "newer"), 272_000);
+        assert_eq!(cached.context_window("openai", "older"), 128_000);
+        assert_eq!(cached.context_window("custom", "older"), DEFAULT_WINDOW);
+        assert_eq!(cached.context_window("openai", "retired"), DEFAULT_WINDOW);
         assert!(cached
             .models("openrouter")
             .iter()

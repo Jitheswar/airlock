@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+pub const DEFAULT_WINDOW: usize = 400_000;
 pub const KEEP_RECENT: usize = 2;
 const KEEP_FAILURES: usize = 8;
 
