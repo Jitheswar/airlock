@@ -116,13 +116,11 @@ pub fn build_chain(specs: &[String], vault: &provider::Vault) -> TResult<provide
 pub fn build_chain_with_profiles(specs: &[String], vault: &provider::Vault, profiles: profiles::Profiles) -> TResult<provider::ProviderChain> {
     let mut eps = Vec::new();
     for spec in specs {
-        // provider[:model[:base]] — base URLs contain ':' so cap the split.
-        let parts: Vec<&str> = spec.splitn(3, ':').collect();
-        let id = parts[0];
+        let (id, model, base) = provider::split_spec(spec);
         let info = provider::provider_info(id)
             .ok_or_else(|| ToolError::new("validation", format!("unknown provider {id:?}; see `airlock providers`")))?;
-        let model = parts.get(1).filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(|| info.default_model.into());
-        let base = parts.get(2).filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(|| info.default_base.into());
+        let model = if model.is_empty() { info.default_model } else { model }.to_owned();
+        let base = base.filter(|base| !base.is_empty()).unwrap_or(info.default_base).to_owned();
         let api_key = match std::env::var(info.env_var) {
             Ok(key) if !key.trim().is_empty() => Some(key),
             _ => vault.get(id)?,

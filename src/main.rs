@@ -692,11 +692,10 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
     // pricing + profile description from the requested (or first) model
     let (pricing, profile_desc) = match &bench_model {
         Some(spec) => {
-            let provider_id = spec.split(':').next().unwrap_or("anthropic");
-            let model = spec.split(':').nth(1).filter(|x| !x.is_empty())
-                .map(|x| x.to_string())
-                .unwrap_or_else(|| provider::provider_info(provider_id)
-                    .map(|i| i.default_model.to_string()).unwrap_or_else(|| provider_id.into()));
+            let (provider_id, requested) = models::split(spec);
+            let model = if requested.is_empty() {
+                provider::provider_info(provider_id).map(|i| i.default_model.to_string()).unwrap_or_else(|| provider_id.into())
+            } else { requested.to_string() };
             let prof = profiles.resolve(&model);
             let pricing = match (prof.input_per_mtok, prof.output_per_mtok) {
                 (Some(a), Some(b)) => Some((a, b)), _ => None,

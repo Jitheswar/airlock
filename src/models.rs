@@ -10,8 +10,8 @@ pub fn split(spec: &str) -> (&str, &str) {
             rest.split_once(':').map_or("", |(_, model)| model),
         );
     }
-    let mut parts = spec.split(':');
-    (parts.next().unwrap_or(""), parts.next().unwrap_or(""))
+    let (id, model, _) = provider::split_spec(spec);
+    (id, model)
 }
 
 pub fn subscription_model(spec: &str) -> Option<&str> {
@@ -104,11 +104,11 @@ pub fn select(input: &str, providers: &[String], vault: &Vault) -> anyhow::Resul
     );
     // Switching models on an existing compatible endpoint must not redirect
     // its key or prompts to the provider's public service.
-    if candidate.splitn(3, ':').nth(2).is_none() {
+    if provider::split_spec(&candidate).2.is_none() {
         if let Some(base) = providers
             .iter()
             .find(|s| split(s).0 == id)
-            .and_then(|s| s.splitn(3, ':').nth(2))
+            .and_then(|s| provider::split_spec(s).2)
         {
             return Ok(format!(
                 "{id}:{}:{base}",

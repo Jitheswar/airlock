@@ -42,6 +42,20 @@ pub fn catalogue() -> Vec<ProviderInfo> {
 }
 pub fn provider_info(id: &str) -> Option<ProviderInfo> { catalogue().into_iter().find(|p| p.id == id) }
 
+/// Parse provider[:model[:base-url]]. OpenRouter's :free and :tee routes
+/// are part of the model ID. Keep all colons in the endpoint intact.
+pub fn split_spec(spec: &str) -> (&str, &str, Option<&str>) {
+    let Some((id, rest)) = spec.split_once(':') else { return (spec, "", None); };
+    let Some((model, tail)) = rest.split_once(':') else { return (id, rest, None); };
+    if id == "openrouter" {
+        let (variant, base) = tail.split_once(':').map_or((tail, None), |(s, b)| (s, Some(b)));
+        if matches!(variant, "free" | "tee") {
+            return (id, &rest[..model.len() + 1 + variant.len()], base);
+        }
+    }
+    (id, model, Some(tail))
+}
+
 pub use crate::ir::ProviderCapabilities;
 
 /// Declarative capability matrix resolved per (provider, model) in the
@@ -593,6 +607,14 @@ fn vault_io(e: std::io::Error) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn openrouter_routes_and_custom_endpoints_are_distinct() {
+        assert_eq!(split_spec("openrouter:vendor/model:free"), ("openrouter", "vendor/model:free", None));
+        assert_eq!(split_spec("openrouter:vendor/model:tee:http://localhost:1234/v1"),
+            ("openrouter", "vendor/model:tee", Some("http://localhost:1234/v1")));
+        assert_eq!(split_spec("openai::http://[::1]:1234/v1"), ("openai", "", Some("http://[::1]:1234/v1")));
+    }
+
     #[test]
     fn active_provider_accepts_only_known_ids_and_never_endpoints() {
         let dir = tempfile::tempdir().unwrap();
