@@ -31,8 +31,11 @@ pub(super) fn timeout() -> ToolError {
 }
 
 // Guest exception strings (including stack and code) are untrusted. Preserve
-// one useful location and broker error codes, never the wrapper or stack.
-pub(super) fn exception(error: CaughtError<'_>) -> ToolError {
+// one useful location and genuine broker errors, never the wrapper or stack.
+pub(super) fn exception(
+    error: CaughtError<'_>,
+    lookup: &dyn Fn(u64) -> Option<ToolError>,
+) -> ToolError {
     let ex = match error {
         CaughtError::Error(rquickjs::Error::Allocation) => return memory(),
         CaughtError::Error(_) => {
@@ -59,6 +62,19 @@ pub(super) fn exception(error: CaughtError<'_>) -> ToolError {
             "stack_limit",
             "JavaScript stack limit reached. Replace deep recursion with a loop.",
         );
+    }
+    if let Ok(raw_id) = ex.get::<_, f64>("__airlock_err_id") {
+        if raw_id.is_finite()
+            && raw_id >= 1.0
+            && raw_id.fract() == 0.0
+            && raw_id <= u64::MAX as f64
+        {
+            if let Some(genuine) = lookup(raw_id as u64) {
+                if ex.get::<_, String>("code").ok().as_deref() == Some(genuine.code.as_str()) {
+                    return genuine;
+                }
+            }
+        }
     }
     let message = brief(&message);
     if let Ok(code) = ex.get::<_, String>("code") {

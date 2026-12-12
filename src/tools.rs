@@ -396,7 +396,7 @@ impl Broker {
     /// Normalize `sh.run("cmd", {timeoutMs, async})` and generic `{ async }`
     /// calls into a validated object plus the async flag (stripped before
     /// dispatch so strict endpoints never see it).
-    fn normalize_call_args(full: &str, args: &Value) -> (Value, bool) {
+    fn normalize_call_args(full: &str, args: &Value, strip_async: bool) -> (Value, bool) {
         let mut out = args.clone();
         let mut want = false;
         if full == "sh.run" {
@@ -408,9 +408,13 @@ impl Broker {
                 out = Value::Object(m);
             }
         }
-        if let Some(m) = out.as_object_mut() {
-            want = m.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
-            m.remove("async");
+        if strip_async {
+            if let Some(m) = out.as_object_mut() {
+                if let Some(b) = m.get("async").and_then(|v| v.as_bool()) {
+                    want = b;
+                    m.remove("async");
+                }
+            }
         }
         (out, want)
     }
@@ -433,11 +437,20 @@ impl Broker {
         }
         let def = self.inner.tools.lock().unwrap().get(&full).cloned()
             .ok_or_else(|| ToolError::new("not_found", format!("unknown tool {full}")))?;
+        let is_mcp = self.inner.mcp.lock().unwrap().contains_key(&def.ns)
+            || self.inner.loaders.lock().unwrap().contains_key(&def.ns);
+        let mcp_declares_async = is_mcp
+            && def
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|props| props.contains_key("async"));
+        let strip_async = full == "sh.run" || (is_mcp && !mcp_declares_async);
         // Validate positional arguments before normalization can discard bad options.
         if full == "sh.run" && (args.is_array() || args.get("async").is_some()) {
             crate::schema::validate(args, &def.input_schema)?;
         }
-        let (call_args, want_async) = Self::normalize_call_args(&full, args);
+        let (call_args, want_async) = Self::normalize_call_args(&full, args, strip_async);
         crate::schema::validate(&call_args, &def.input_schema)?;
         let tainted = self.is_tainted();
         let cmd = call_args["cmd"].as_str().unwrap_or("");
@@ -485,8 +498,6 @@ impl Broker {
                 return Err(err_denied(format!("HITL denied {full}")));
             }
         }
-        let is_mcp = self.inner.mcp.lock().unwrap().contains_key(&def.ns)
-            || self.inner.loaders.lock().unwrap().contains_key(&def.ns);
         if want_async && (!self.background_allowed || (full != "sh.run" && !is_mcp)) {
             return Err(ToolError::new("async_unavailable", "this tool or execution mode does not support background jobs"));
         }
@@ -1482,5 +1493,31 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(e2.code, "blocked");
+    }
+
+    #[test]
+    fn mcp_tool_with_declared_async_property_keeps_async_arg() {
+        struct QueryMcp { seen: Arc<Mutex<Option<Value>>> }
+        impl McpClientDyn for QueryMcp {
+            fn call_tool(&self, _n: &str, a: &Value) -> TResult<Value> {
+                *self.seen.lock().unwrap() = Some(a.clone());
+                Ok(json!({"submitted": true}))
+            }
+            fn list_tools(&self) -> TResult<Vec<ToolDef>> {
+                Ok(vec![ToolDef::new("q", "run", "run query", json!({
+                    "type": "object",
+                    "properties": {"sql": {"type": "string"}, "async": {"type": "boolean"}},
+                    "required": ["sql"],
+                    "additionalProperties": false
+                }))])
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let b = broker(workspace.path());
+        b.register_mcp("q", Arc::new(QueryMcp { seen: seen.clone() })).unwrap();
+        let res = b.call("q", "run", &json!({"sql": "SELECT 1", "async": true})).unwrap();
+        assert_eq!(res["submitted"], true);
+        assert_eq!(seen.lock().unwrap().clone(), Some(json!({"sql": "SELECT 1", "async": true})));
     }
 }

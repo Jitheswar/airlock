@@ -18,7 +18,7 @@ use crate::kv::{DiskKv, TEXT_TURN_CAP};
 use crate::ToolError;
 use crate::tools::Broker;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,8 @@ struct SharedInner {
     command_failure: Option<String>,
     handoff: Option<Value>,
     paused: Duration,
+    host_errors: HashMap<u64, ToolError>,
+    next_err_id: u64,
 }
 
 struct Shared { inner: Mutex<SharedInner> }
@@ -100,7 +102,7 @@ impl Shared {
     // JS may successfully handle a failing build. Keep the exit signal even
     // when the script emits only a selected excerpt or no text at all.
     fn observe_command(&self, value: &Value) {
-        let Some(code) = value["exit_code"].as_i64().filter(|&code| code != 0) else { return; };
+        let Some(code) = value["exit_code"].as_i64() else { return; };
         let mut words = value["cmd"].as_str().unwrap_or("").split_whitespace();
         let label = match (words.next(), words.next()) {
             (Some("cargo"), Some("test")) => "cargo test",
@@ -112,11 +114,30 @@ impl Shared {
             _ => "sh.run",
         };
         let mut state = self.inner.lock().unwrap();
-        if state.command_failure.is_none() || label != "sh.run" {
+        if code == 0 {
+            if state.command_failure.as_ref().is_some_and(|existing| {
+                existing.starts_with(&format!("{label} ")) || existing.starts_with("sh.run ")
+            }) {
+                state.command_failure = None;
+            }
+        } else if state.command_failure.is_none() || label != "sh.run" {
             state.command_failure = Some(format!("{label} exited {code}"));
         }
     }
     fn add_pause(&self, duration: Duration) { self.inner.lock().unwrap().paused += duration; }
+    fn record_host_error(&self, err: &ToolError) -> Option<u64> {
+        let mut state = self.inner.lock().unwrap();
+        if state.host_errors.len() >= 64 {
+            return None;
+        }
+        state.next_err_id += 1;
+        let id = state.next_err_id;
+        state.host_errors.insert(id, err.clone());
+        Some(id)
+    }
+    fn lookup_host_error(&self, id: u64) -> Option<ToolError> {
+        self.inner.lock().unwrap().host_errors.get(&id).cloned()
+    }
 }
 
 #[derive(Clone)]
@@ -150,6 +171,16 @@ const PRELUDE: &str = r#"
 (function(host) {
 "use strict";
 const __byId = new Map();
+function __toError(errObj) {
+  const copy = Object.assign({}, errObj);
+  const errId = copy.__airlock_err_id;
+  delete copy.__airlock_err_id;
+  const err = Object.assign(new Error(copy.message || "Tool error"), copy);
+  if (typeof errId === "number") {
+    Object.defineProperty(err, "__airlock_err_id", { value: errId, enumerable: false });
+  }
+  return err;
+}
 function __make(ns, fn) {
   return function(args) {
     if (ns === "sh" && fn === "run" && (typeof args === "string" || arguments.length > 1)) {
@@ -164,7 +195,7 @@ function __make(ns, fn) {
         if (!p) {
           const raw = JSON.parse(host.exec(id));
           p = raw.ok ? Promise.resolve(raw.value)
-                     : Promise.reject(Object.assign(new Error(raw.error.message), raw.error));
+                     : Promise.reject(__toError(raw.error));
         }
         return p.then(onF, onR);
       },
@@ -182,13 +213,13 @@ globalThis.wait = function(h) {
   if (typeof h === "string" && h.startsWith("job-")) {
     const raw = JSON.parse(host.wait(h));
     return raw.ok ? Promise.resolve(raw.value)
-                  : Promise.reject(Object.assign(new Error(raw.error.message), raw.error));
+                  : Promise.reject(__toError(raw.error));
   }
   return Promise.reject(new Error("wait(): unknown handle " + h));
 };
 function __readResult(encoded) {
   const result = JSON.parse(encoded);
-  if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
+  if (!result.ok) throw __toError(result.error);
   return result.value;
 }
 globalThis.text = function(s) { __readResult(host.text(String(s))); };
@@ -208,19 +239,23 @@ globalThis.clarify = function(question, background) { host.clarify(String(questi
 globalThis.handoff = function(o) { host.handoff(JSON.stringify(o === undefined ? {} : o)); };
 globalThis.tools.search = function(q) { return JSON.parse(host.search(String(q || ""))); };
 globalThis.tools.describe = function(name) { return host.describe(String(name)); };
+function namespace(ns, target) {
+  return new Proxy(target || Object.create(null), {
+    get(t, name) {
+      if (typeof name !== "string" || name === "then") return undefined;
+      return name in t ? t[name] : __make(ns, name);
+    }
+  });
+}
 for (const [ns, names] of Object.entries(JSON.parse(host.toolmap()))) {
+  if (ns === "search" || ns === "describe") continue;
   const group = Object.create(null);
   for (const name of names) group[name] = __make(ns, name);
-  tools[ns] = group;
-}
-function namespace(ns) {
-  return new Proxy(Object.create(null), {
-    get(_, name) { return typeof name === "string" ? __make(ns, name) : undefined; }
-  });
+  tools[ns] = namespace(ns, group);
 }
 globalThis.tools = new Proxy(tools, {
   get(target, ns) {
-    if (typeof ns !== "string") return undefined;
+    if (typeof ns !== "string" || ns === "then") return undefined;
     if (!(ns in target)) target[ns] = namespace(ns);
     return target[ns];
   }
@@ -255,6 +290,19 @@ fn host_result(result: crate::TResult<Value>) -> String {
     }.to_string()
 }
 
+fn host_result_tracked(shared: &Shared, result: crate::TResult<Value>) -> String {
+    match result {
+        Ok(value) => json!({"ok":true,"value":value}).to_string(),
+        Err(error) => {
+            let mut err_val = json!(error);
+            if let (Some(id), Some(obj)) = (shared.record_host_error(&error), err_val.as_object_mut()) {
+                obj.insert("__airlock_err_id".into(), json!(id));
+            }
+            json!({"ok":false,"error":err_val}).to_string()
+        }
+    }
+}
+
 fn host_exec(broker: &Broker, shared: &Shared, id: i64) -> crate::TResult<Value> {
     shared.charge(0, 0)?;
     let call = shared.inner.lock().unwrap().pending.remove(&id)
@@ -262,7 +310,10 @@ fn host_exec(broker: &Broker, shared: &Shared, id: i64) -> crate::TResult<Value>
     let args: Value = serde_json::from_str(&call.args_json)
         .map_err(|e| crate::ToolError::new("validation", format!("tool arguments: {e}")))?;
     shared.inner.lock().unwrap().calls.push(format!("{}.{}", call.namespace, call.name));
-    let result = broker.call(&call.namespace, &call.name, &args)?;
+    let t = Instant::now();
+    let result = broker.call(&call.namespace, &call.name, &args);
+    shared.add_pause(t.elapsed());
+    let result = result?;
     if call.namespace == "sh" && call.name == "run" { shared.observe_command(&result); }
     if broker.is_mutating(&call.namespace, &call.name) {
         shared.inner.lock().unwrap().done.push(format!("{}.{}", call.namespace, call.name));
@@ -327,14 +378,7 @@ impl Sandbox {
         };
         // NOTE: no module loader is installed and no host fs/net/env globals exist.
         let kv = self.kv.clone();
-        let old_approver = self.broker.approver();
-        let pause = shared.clone();
-        let broker = self.broker.clone().with_approver(Arc::new(move |request| {
-            let start = Instant::now();
-            let approved = old_approver(request);
-            pause.add_pause(start.elapsed());
-            approved
-        }));
+        let broker = self.broker.clone();
         let reg_err = ctx.with(|ctx| -> Result<(), rquickjs::Error> {
             // Give the bootstrap private callbacks. Only its public API enters globalThis.
             let g = rquickjs::Object::new(ctx.clone())?;
@@ -359,11 +403,15 @@ impl Sandbox {
                 g.set("wait", Func::from(move |handle: String| {
                     if let Err(e) = sh.charge(handle.len(), 256) { return host_result(Err(e)); }
                     let t = Instant::now();
-                    let v = b.wait_handle(&handle);
+                    let mut v = b.wait_handle(&handle);
                     sh.add_pause(t.elapsed());
                     if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
                         sh.observe_command(&v["value"]);
                         sh.inner.lock().unwrap().done.push(format!("[JOB_WAIT] {handle}"));
+                    } else if let Ok(err) = serde_json::from_value::<ToolError>(v["error"].clone()) {
+                        if let (Some(id), Some(obj)) = (sh.record_host_error(&err), v.get_mut("error").and_then(Value::as_object_mut)) {
+                            obj.insert("__airlock_err_id".into(), json!(id));
+                        }
                     }
                     sh.reply(v.to_string())
                 }))?;
@@ -430,19 +478,19 @@ impl Sandbox {
                 let hb = broker.clone();
                 let hs = shared.clone();
                 g.set("exec", Func::from(move |id: i64| {
-                    hs.reply(host_result(host_exec(&hb, &hs, id)))
+                    hs.reply(host_result_tracked(&hs, host_exec(&hb, &hs, id)))
                 }))?;
             }
             {
                 let sh = shared.clone();
                 let kv2 = kv.clone();
-                g.set("text", Func::from(move |s: String| host_result(emit_text(&sh, &kv2, s))))?;
+                g.set("text", Func::from(move |s: String| host_result_tracked(&sh, emit_text(&sh, &kv2, s))))?;
             }
             {
                 let sh = shared.clone();
                 g.set("media", Func::from(move |kind: String, b64: String, mime: String| {
                     if let Err(e) = sh.charge(kind.len() + mime.len(), 256)
-                        .and_then(|_| sh.charge(b64.len(), 4 * MIB)) { return host_result(Err(e)); }
+                        .and_then(|_| sh.charge(b64.len(), 4 * MIB)) { return host_result_tracked(&sh, Err(e)); }
                     let mut state = sh.inner.lock().unwrap();
                     let result = if b64.len() > (4 * 1024 * 1024_usize).saturating_sub(state.media_bytes) || state.media.len() >= 16 {
                         Err(crate::ToolError::new("output_limit", "media exceeds the per-turn output limit"))
@@ -456,14 +504,15 @@ impl Sandbox {
                             "data_b64": b64}));
                         Ok(Value::Null)
                     };
-                    host_result(result)
+                    drop(state);
+                    host_result_tracked(&sh, result)
                 }))?;
             }
             {
                 let sh = shared.clone();
                 let kv_s = kv.clone();
                 g.set("store", Func::from(move |key: String, value: String| {
-                    host_result((|| {
+                    host_result_tracked(&sh, (|| {
                         sh.charge(key.len(), 1024)?;
                         sh.charge(value.len(), MIB)?;
                         if ["context/", "mask/", "spill/", "history/"].iter().any(|prefix| key.starts_with(prefix)) {
@@ -481,13 +530,13 @@ impl Sandbox {
                 let kv2 = kv.clone();
                 let sh = shared.clone();
                 g.set("load", Func::from(move |key: String| {
-                    if let Err(e) = sh.charge(key.len(), 1024) { return host_result(Err(e)); }
+                    if let Err(e) = sh.charge(key.len(), 1024) { return host_result_tracked(&sh, Err(e)); }
                     let data = if key.starts_with("spill/") {
                         kv2.get_str(&key).map(Value::String)
                     } else {
                         kv2.get(&key)
                     };
-                    sh.reply(host_result(match data {
+                    sh.reply(host_result_tracked(&sh, match data {
                         Ok(mut value) => {
                             crate::security::scrub(&mut value);
                             Ok(json!({"found":true,"value":value}))
@@ -541,18 +590,53 @@ impl Sandbox {
                 None
             }
         };
-        let result = ctx.with(|ctx| -> crate::TResult<()> {
-            let promise: rquickjs::Promise = ctx.eval(wrapped.as_str()).catch(&ctx).map_err(error::exception)?;
-            loop {
-                if let Some(reason) = exceeded() { return Err(reason); }
-                if let Some(result) = promise.result::<rquickjs::Value>() {
-                    return result.catch(&ctx).map(drop).map_err(error::exception);
+        let lookup = |id| shared.lookup_host_error(id);
+        let result = {
+            let saved = ctx.with(|ctx| -> crate::TResult<rquickjs::Persistent<rquickjs::Promise<'static>>> {
+                let promise: rquickjs::Promise = ctx
+                    .eval(wrapped.as_str())
+                    .catch(&ctx)
+                    .map_err(|e| error::exception(e, &lookup))?;
+                Ok(rquickjs::Persistent::save(&ctx, promise))
+            });
+            saved.and_then(|saved| loop {
+                if let Some(reason) = exceeded() {
+                    return Err(reason);
                 }
-                if !ctx.execute_pending_job() {
-                    return Err(ToolError::new("stalled", "Promise cannot settle. Await a tool call or resolve it explicitly."));
+                let settled = ctx.with(|ctx| -> crate::TResult<Option<()>> {
+                    let promise = saved
+                        .clone()
+                        .restore(&ctx)
+                        .catch(&ctx)
+                        .map_err(|e| error::exception(e, &lookup))?;
+                    if let Some(res) = promise.result::<rquickjs::Value>() {
+                        res.catch(&ctx)
+                            .map(drop)
+                            .map_err(|e| error::exception(e, &lookup))?;
+                        return Ok(Some(()));
+                    }
+                    Ok(None)
+                })?;
+                if settled.is_some() {
+                    return Ok(());
                 }
-            }
-        });
+                match runtime.execute_pending_job() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(ToolError::new(
+                            "stalled",
+                            "Promise cannot settle. Await a tool call or resolve it explicitly.",
+                        ));
+                    }
+                    Err(job_err) => {
+                        return Err(job_err.0.with(|c| {
+                            let caught = rquickjs::CaughtError::from_error(&c, rquickjs::Error::Exception);
+                            error::exception(caught, &lookup)
+                        }));
+                    }
+                }
+            })
+        };
         let err = exceeded().or_else(|| result.err());
         self.finish(&shared, err, shared.active_ms(start.elapsed()))
     }
@@ -915,5 +999,68 @@ mod tests {
         assert_eq!(out.media[0]["data_b64"], payload);
         let bad = sb.run("image('not valid base64!!', 'image/png');");
         assert_eq!(bad.error.unwrap().code, "validation");
+    }
+
+    #[test]
+    fn host_call_duration_is_excluded_from_js_wall_clock() {
+        let (_dir, b, kv) = setup();
+        b.set_visual_provider(Arc::new(|_| {
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(("AQID".into(), "image/png".into()))
+        }));
+        let limits = SandboxLimits { wall_ms: 35, ..Default::default() };
+        let sb = Sandbox::new(b, kv, limits);
+        let out = sb.run("const s = await tools.ui.screenshot({}); image(s.b64, s.mime); text('ok');");
+        assert!(out.error.is_none(), "ledger: {:?}", out.ledger);
+        assert_eq!(out.texts, ["ok"]);
+    }
+
+    #[test]
+    fn command_failure_clears_when_same_family_succeeds_but_not_on_unrelated_cmd() {
+        let shared = Shared::new();
+        shared.observe_command(&json!({"cmd": "cargo test", "exit_code": 101}));
+        assert_eq!(shared.inner.lock().unwrap().command_failure.as_deref(), Some("cargo test exited 101"));
+        shared.observe_command(&json!({"cmd": "echo ok", "exit_code": 0}));
+        assert_eq!(shared.inner.lock().unwrap().command_failure.as_deref(), Some("cargo test exited 101"));
+        shared.observe_command(&json!({"cmd": "cargo test --lib", "exit_code": 0}));
+        assert_eq!(shared.inner.lock().unwrap().command_failure, None);
+    }
+
+    #[test]
+    fn uncaught_host_error_preserves_details_and_hides_internal_tracking_key() {
+        let (_dir, b, kv) = setup();
+        let sb = Sandbox::new(b, kv, SandboxLimits::default());
+        let out = sb.run(r#"await tools.fs.read({path:"hello.txt"}); await tools.fs.edit({path:"hello.txt", search:"missing", replace:"x"});"#);
+        let err = out.error.unwrap();
+        assert_eq!(err.code, "edit_no_unique_match");
+        assert!(err.details["details"]["nearest_lines"].is_array(), "expected nearest_lines details, got {:?}", err.details);
+
+        let keys_out = sb.run(r#"await tools.fs.read({path:"hello.txt"}); try { await tools.fs.edit({path:"hello.txt", search:"missing", replace:"x"}); } catch(e) { text(JSON.stringify(Object.keys(e))); }"#);
+        assert!(keys_out.error.is_none(), "{:?}", keys_out.ledger);
+        assert!(!keys_out.texts[0].contains("__airlock_err_id"), "{:?}", keys_out.texts);
+    }
+
+    #[test]
+    fn prelude_proxies_preserve_search_describe_thenable_safety_and_namespace_typos() {
+        let (_dir, b, kv) = setup();
+        let sb = Sandbox::new(b, kv, SandboxLimits::default());
+        let ok = sb.run(r#"const g = await tools.git; const t = await tools; text(typeof g.status + ":" + typeof t.search + ":" + typeof t.describe);"#);
+        assert!(ok.error.is_none(), "{:?}", ok.ledger);
+        assert_eq!(ok.texts, ["function:function:function"]);
+
+        let typo = sb.run(r#"await tools.git.nonexistent({});"#);
+        let err = typo.error.unwrap();
+        assert_eq!(err.code, "not_found");
+        let available = err.details["available"].as_array().unwrap();
+        assert!(available.iter().any(|v| v == "git.status"), "{available:?}");
+    }
+
+    #[test]
+    fn microtask_oom_reports_memory_limit_instead_of_stalled() {
+        let (_dir, b, kv) = setup();
+        let sb = Sandbox::new(b, kv, SandboxLimits::default());
+        let out = sb.run("await Promise.resolve().then(() => 'x'.repeat(50_000_000));");
+        let err = out.error.unwrap();
+        assert_eq!(err.code, "memory_limit", "{err:?}");
     }
 }
