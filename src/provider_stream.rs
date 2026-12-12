@@ -30,7 +30,9 @@ pub(crate) fn read(
         }
         if !data.is_empty() {
             if data == "[DONE]" && kind == WireKind::OpenAiCompat {
-                state.complete = true;
+                if state.blocks.is_empty() && !state.text.is_empty() {
+                    state.complete = true;
+                }
                 break;
             }
             let event = serde_json::from_str(&data)
@@ -57,30 +59,66 @@ pub(crate) fn read(
 #[derive(Default)]
 struct Stream {
     complete: bool,
+    stop_reason: Option<String>,
     usage: Value,
     response: Value,
     text: String,
     blocks: BTreeMap<u64, Value>,
     arguments: BTreeMap<u64, String>,
+    signatures: BTreeMap<u64, String>,
     parts: Vec<Value>,
+}
+
+fn stream_error(event: &Value) -> ToolError {
+    let err = if event.get("error").is_some_and(|e| !e.is_null()) {
+        &event["error"]
+    } else {
+        &event["response"]["error"]
+    };
+    let reason = err["type"]
+        .as_str()
+        .or_else(|| err["code"].as_str())
+        .or_else(|| event["response"]["incomplete_details"]["reason"].as_str())
+        .unwrap_or("");
+    let raw_msg = err["message"]
+        .as_str()
+        .or_else(|| err.as_str())
+        .unwrap_or("provider reported an incomplete response");
+    let redacted = crate::security::redact(raw_msg);
+    let msg = crate::tools::truncate(&redacted, 300);
+    if matches!(
+        reason,
+        "invalid_request_error"
+            | "authentication_error"
+            | "permission_error"
+            | "not_found_error"
+            | "invalid_api_key"
+            | "context_length_exceeded"
+            | "content_filter"
+    ) {
+        ToolError::new("provider_stream", msg)
+    } else {
+        ToolError::retry("provider_stream", msg)
+    }
 }
 
 impl Stream {
     fn accept(&mut self, kind: WireKind, event: Value, on_text: &dyn Fn(&str)) -> TResult<()> {
+        if event["type"].as_str() == Some("response.incomplete")
+            && event["response"].is_object()
+            && event["response"]["incomplete_details"]["reason"].as_str() == Some("max_output_tokens")
+        {
+            self.response = event["response"].clone();
+            self.complete = true;
+            return Ok(());
+        }
         if event.get("error").is_some_and(|error| !error.is_null())
             || matches!(
                 event["type"].as_str(),
                 Some("error" | "response.failed" | "response.incomplete")
             )
         {
-            let message = event["error"]["message"]
-                .as_str()
-                .or_else(|| event["response"]["error"]["message"].as_str())
-                .unwrap_or("provider reported an incomplete response");
-            return Err(ToolError::retry(
-                "provider_stream",
-                crate::tools::truncate(message, 300),
-            ));
+            return Err(stream_error(&event));
         }
         match kind {
             WireKind::OpenAiCompat => {
@@ -98,24 +136,31 @@ impl Stream {
                     on_text(text);
                     self.text.push_str(text);
                 }
+                if let Some(refusal) = delta["refusal"].as_str() {
+                    on_text(refusal);
+                    self.text.push_str(refusal);
+                }
                 for call in delta["tool_calls"].as_array().into_iter().flatten() {
                     let index = call["index"].as_u64().unwrap_or(0);
                     let block = self
                         .blocks
                         .entry(index)
                         .or_insert_with(|| json!({"function":{}}));
-                    if call["id"].is_string() {
+                    if call["id"].as_str().is_some_and(|s| !s.is_empty()) {
                         block["id"] = call["id"].clone();
                     }
                     let function = &call["function"];
-                    if function["name"].is_string() {
+                    if function["name"].as_str().is_some_and(|s| !s.is_empty()) {
                         block["function"]["name"] = function["name"].clone();
                     }
                     if let Some(args) = function["arguments"].as_str() {
                         self.arguments.entry(index).or_default().push_str(args);
                     }
                 }
-                self.complete |= choice["finish_reason"].is_string();
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    self.stop_reason = Some(reason.to_owned());
+                    self.complete = true;
+                }
             }
             WireKind::OpenAiResponses => match event["type"].as_str() {
                 Some("response.output_text.delta" | "response.refusal.delta") => {
@@ -158,6 +203,23 @@ impl Stream {
                                     on_text(text);
                                 }
                             }
+                            Some("thinking_delta") => {
+                                if let (Some(block), Some(text)) =
+                                    (self.blocks.get_mut(&index), delta["thinking"].as_str())
+                                {
+                                    self.arguments
+                                        .entry(index)
+                                        .or_insert_with(|| {
+                                            block["thinking"].as_str().unwrap_or("").to_owned()
+                                        })
+                                        .push_str(text);
+                                }
+                            }
+                            Some("signature_delta") => {
+                                if let Some(sig) = delta["signature"].as_str() {
+                                    self.signatures.entry(index).or_default().push_str(sig);
+                                }
+                            }
                             Some("input_json_delta") => {
                                 if let Some(text) = delta["partial_json"].as_str() {
                                     self.arguments.entry(index).or_default().push_str(text);
@@ -167,11 +229,19 @@ impl Stream {
                         }
                     }
                     Some("message_delta") => {
+                        if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                            self.stop_reason = Some(reason.to_owned());
+                        }
                         if let Some(update) = event["usage"].as_object() {
-                            self.usage
-                                .as_object_mut()
-                                .map(|usage| usage.extend(update.clone()))
-                                .unwrap_or_else(|| self.usage = event["usage"].clone());
+                            if let Some(usage) = self.usage.as_object_mut() {
+                                for (k, v) in update {
+                                    if !v.is_null() {
+                                        usage.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            } else {
+                                self.usage = event["usage"].clone();
+                            }
                         }
                     }
                     Some("message_stop") => self.complete = true,
@@ -188,7 +258,10 @@ impl Stream {
                 else {
                     return Ok(());
                 };
-                self.complete |= candidate["finishReason"].is_string();
+                if let Some(reason) = candidate["finishReason"].as_str() {
+                    self.stop_reason = Some(reason.to_owned());
+                    self.complete = true;
+                }
                 for part in candidate["content"]["parts"]
                     .as_array()
                     .into_iter()
@@ -199,7 +272,12 @@ impl Stream {
                     }
                     if let Some(text) = part["text"].as_str() {
                         on_text(text);
-                        self.text.push_str(text);
+                        if part.get("thoughtSignature").is_some() {
+                            self.flush_parts();
+                            self.parts.push(part.clone());
+                        } else {
+                            self.text.push_str(text);
+                        }
                     } else {
                         self.flush_parts();
                         self.parts.push(part.clone());
@@ -226,30 +304,54 @@ impl Stream {
                     }
                 }
                 let calls: Vec<_> = self.blocks.into_values().collect();
-                json!({"choices":[{"message":{"content":self.text,"tool_calls":calls}}],"usage":self.usage})
+                let mut choice = json!({"message":{"content":self.text,"tool_calls":calls}});
+                if let Some(reason) = self.stop_reason {
+                    choice["finish_reason"] = reason.into();
+                }
+                json!({"choices":[choice],"usage":self.usage})
             }
             WireKind::OpenAiResponses => self.response,
             WireKind::Anthropic => {
                 for (index, value) in self.arguments {
                     if let Some(block) = self.blocks.get_mut(&index) {
-                        if block["type"] == "text" {
-                            block["text"] = value.into();
-                        } else {
-                            block["input"] = serde_json::from_str(&value).map_err(|_| {
-                                ToolError::retry(
-                                    "provider_stream",
-                                    "invalid streamed tool arguments",
-                                )
-                            })?;
+                        match block["type"].as_str() {
+                            Some("text") => block["text"] = value.into(),
+                            Some("thinking") => block["thinking"] = value.into(),
+                            _ => {
+                                block["input"] = if value.is_empty() {
+                                    json!({})
+                                } else {
+                                    serde_json::from_str(&value).map_err(|_| {
+                                        ToolError::retry(
+                                            "provider_stream",
+                                            "invalid streamed tool arguments",
+                                        )
+                                    })?
+                                };
+                            }
                         }
                     }
                 }
+                for (index, sig) in self.signatures {
+                    if let Some(block) = self.blocks.get_mut(&index) {
+                        let existing = block["signature"].as_str().unwrap_or("");
+                        block["signature"] = format!("{existing}{sig}").into();
+                    }
+                }
                 let blocks: Vec<_> = self.blocks.into_values().collect();
-                json!({"content":blocks,"usage":self.usage})
+                let mut out = json!({"content":blocks,"usage":self.usage});
+                if let Some(reason) = self.stop_reason {
+                    out["stop_reason"] = reason.into();
+                }
+                out
             }
             WireKind::Gemini => {
                 self.flush_parts();
-                json!({"candidates":[{"content":{"parts":self.parts}}],"usageMetadata":self.usage})
+                let mut candidate = json!({"content":{"parts":self.parts}});
+                if let Some(reason) = self.stop_reason {
+                    candidate["finishReason"] = reason.into();
+                }
+                json!({"candidates":[candidate],"usageMetadata":self.usage})
             }
         })
     }
@@ -354,5 +456,61 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn anthropic_stream_preserves_usage_thinking_empty_input_and_truncation() {
+        let (body, visible) = stream(
+            WireKind::Anthropic,
+            vec![
+                json!({"type":"message_start","message":{"usage":{"input_tokens":42,"cache_read_input_tokens":30}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step "}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"1"}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_a"}}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}),
+                json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"exec","input":{}}}),
+                json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"output_tokens":9}}),
+                json!({"type":"message_stop"}),
+            ],
+        );
+        assert_eq!(visible, "hi");
+        assert_eq!(body["usage"], json!({"input_tokens":42,"cache_read_input_tokens":30,"output_tokens":9}));
+        assert_eq!(body["content"][0]["thinking"], "step 1");
+        assert_eq!(body["content"][0]["signature"], "sig_a");
+        assert_eq!(body["content"][2]["input"], json!({}));
+        assert!(crate::ir::is_truncated(WireKind::Anthropic, &body));
+    }
+
+    #[test]
+    fn openai_gemini_and_sse_error_edge_cases_are_handled() {
+        let (chat, _) = stream(
+            WireKind::OpenAiCompat,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"exec","arguments":"{\"code\":\"text(1)\"}"}}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":""}}]},"finish_reason":"length"}]}),
+            ],
+        );
+        assert_eq!(chat["choices"][0]["message"]["tool_calls"][0]["id"], "c1");
+        assert_eq!(chat["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "exec");
+        assert!(crate::ir::is_truncated(WireKind::OpenAiCompat, &chat));
+
+        let partial_call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\"}}]}}]}\n\ndata: [DONE]\n\n";
+        assert!(read(partial_call.as_bytes(), WireKind::OpenAiCompat, &|_| {}).is_err());
+
+        let (gemini, visible) = stream(
+            WireKind::Gemini,
+            vec![json!({"candidates":[{"content":{"parts":[{"text":"signed","thoughtSignature":"sig_g"}]},"finishReason":"MAX_TOKENS"}]})],
+        );
+        assert_eq!(visible, "signed");
+        assert_eq!(gemini["candidates"][0]["content"]["parts"][0]["thoughtSignature"], "sig_g");
+        assert!(crate::ir::is_truncated(WireKind::Gemini, &gemini));
+
+        let err_sse = "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad key sk-ant-secret1234567890abcd\"}}\n\n";
+        let err = read(err_sse.as_bytes(), WireKind::Anthropic, &|_| {}).unwrap_err();
+        assert!(!err.retryable);
+        assert!(!err.message.contains("sk-ant-secret"), "{err}");
     }
 }

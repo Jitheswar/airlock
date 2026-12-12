@@ -27,6 +27,13 @@ pub enum Role { System, User, Assistant, Tool }
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Block {
     Text { text: String },
+    Thinking {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    RedactedThinking { data: String },
+    Reasoning { item: Value },
     Image { data_b64: String, mime: String },
     Audio { data_b64: String, mime: String },
     ToolCall {
@@ -63,6 +70,9 @@ impl Msg {
     pub fn from_value(v: &Value) -> Option<Self> { serde_json::from_value(v.clone()).ok() }
     pub fn text_only(&self) -> String {
         self.content.iter().filter_map(|b| match b { Block::Text { text } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n")
+    }
+    pub fn has_actionable_content(&self) -> bool {
+        self.content.iter().any(|b| matches!(b, Block::Text { text } if !text.is_empty()) || matches!(b, Block::ToolCall { .. }))
     }
 }
 
@@ -285,17 +295,26 @@ pub const SYSTEM_PROMPT_TOOL_DESC: &str = "Run ES2023 JavaScript in the sandbox.
 fn compile_anthropic(msgs: &[Msg], opts: &CompileOpts) -> Value {
     let (sys, rest) = system_and_rest(msgs);
     let prefix = static_prefix(&opts.tool_signatures);
-    let system = vec![
-        json!({"type":"text","text":sys,"cache_control":{"type":"ephemeral"}}),
-        json!({"type":"text","text":prefix,"cache_control":{"type":"ephemeral"}}),
-    ];
-    let mut out_msgs = Vec::new();
+    let mut system = Vec::new();
+    if !sys.is_empty() {
+        system.push(json!({"type":"text","text":sys,"cache_control":{"type":"ephemeral"}}));
+    }
+    if !prefix.is_empty() {
+        system.push(json!({"type":"text","text":prefix,"cache_control":{"type":"ephemeral"}}));
+    }
+    let mut out_msgs: Vec<Value> = Vec::new();
     for m in rest {
         let role = match m.role { Role::User | Role::Tool => "user", Role::Assistant => "assistant", Role::System => "user" };
         let mut content: Vec<Value> = Vec::new();
         for b in &m.content {
             match b {
-                Block::Text { text } => content.push(json!({"type":"text","text":text})),
+                Block::Text { text } if !text.is_empty() => content.push(json!({"type":"text","text":text})),
+                Block::Thinking { text, signature: Some(sig) } => {
+                    content.push(json!({"type":"thinking","thinking":text,"signature":sig}));
+                }
+                Block::RedactedThinking { data } => {
+                    content.push(json!({"type":"redacted_thinking","data":data}));
+                }
                 Block::Image { data_b64, mime } => content.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data_b64}})),
                 Block::Audio { .. } => content.push(json!({"type":"text","text":"[audio omitted: Anthropic wire format]"})),
                 Block::ToolCall { id, name, args, .. } => content.push(json!({"type":"tool_use","id":id,"name":name,"input":args})),
@@ -311,17 +330,45 @@ fn compile_anthropic(msgs: &[Msg], opts: &CompileOpts) -> Value {
                         "type":"tool_result","tool_use_id":tool_call_id,
                         "content": parts, "is_error": is_error}));
                 }
+                Block::Text { .. } | Block::Thinking { .. } | Block::Reasoning { .. } => {}
+            }
+        }
+        if content.is_empty() {
+            continue;
+        }
+        if let Some(prev) = out_msgs.last_mut().filter(|prev| prev["role"] == role) {
+            if let Some(arr) = prev["content"].as_array_mut() {
+                arr.extend(content);
+                continue;
             }
         }
         out_msgs.push(json!({"role":role,"content":content}));
     }
+    if out_msgs.first().is_some_and(|m| m["role"] == "assistant") {
+        out_msgs.insert(0, json!({"role":"user","content":[{"type":"text","text":"Continue."}]}));
+    }
+    if let Some(last_user) = out_msgs.iter_mut().rev().find(|m| m["role"] == "user") {
+        if let Some(block) = last_user["content"].as_array_mut().and_then(|arr| arr.last_mut()) {
+            let cacheable = match block["type"].as_str() {
+                Some("text") => block["text"].as_str().is_some_and(|s| !s.is_empty()),
+                Some("tool_result" | "image") => true,
+                _ => false,
+            };
+            if cacheable {
+                block["cache_control"] = json!({"type":"ephemeral"});
+            }
+        }
+    }
     let mut out = json!({
         "model": opts.model,
-        "system": system,
         "messages": out_msgs,
         "max_tokens": opts.max_tokens,
         "tools": [{"name":"exec","description":SYSTEM_PROMPT_TOOL_DESC,"input_schema":crate::schema::exec_tool_schema()}],
+        "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
     });
+    if !system.is_empty() {
+        out["system"] = Value::Array(system);
+    }
     // Capability-aware translation: only supported fields reach the wire.
     if let Some(mode) = opts.caps.safe_thinking(opts.thinking_mode) {
         let effort = opts.caps.safe_effort(mode, opts.effort);
@@ -334,7 +381,13 @@ fn compile_anthropic(msgs: &[Msg], opts: &CompileOpts) -> Value {
                 }
             }
             ThinkingMode::Off => { out["thinking"] = json!({"type": "disabled"}); }
-            ThinkingMode::BetweenTools => { out["thinking"] = json!({"type": "between_tools"}); }
+            ThinkingMode::BetweenTools => {
+                out["thinking"] = json!({"type": "between_tools"});
+                if opts.caps.supports_per_message_effort {
+                    let level = crate::effort::supported("anthropic", &opts.model, effort, Effort::Max);
+                    out["output_config"] = json!({"effort": level.as_str()});
+                }
+            }
         }
     }
     out
@@ -405,13 +458,19 @@ fn compile_openai(msgs: &[Msg], opts: &CompileOpts) -> Value {
     for m in rest {
         match m.role {
             Role::Assistant => {
-                let mut msg = json!({"role":"assistant","content": m.text_only()});
                 let calls: Vec<Value> = m.content.iter().filter_map(|b| match b {
                     Block::ToolCall { id, name, args, .. } => Some(json!({
                         "id": id, "type":"function",
                         "function": {"name": name, "arguments": deterministic_json(args)}})),
                     _ => None,
                 }).collect();
+                let text = m.text_only();
+                let content = if !calls.is_empty() && text.is_empty() {
+                    Value::Null
+                } else {
+                    json!(text)
+                };
+                let mut msg = json!({"role":"assistant","content": content});
                 if !calls.is_empty() { msg["tool_calls"] = Value::Array(calls); }
                 out.push(msg);
             }
@@ -451,12 +510,22 @@ fn compile_openai(msgs: &[Msg], opts: &CompileOpts) -> Value {
         "max_tokens": opts.max_tokens,
         "tools": [exec_tool_openai()],
     });
+    let m_lc = opts.model.to_ascii_lowercase();
+    if opts.caps.supports_adaptive_thinking || m_lc.starts_with("gpt-4") {
+        body["parallel_tool_calls"] = json!(false);
+    }
     if opts.caps.supports_adaptive_thinking {
         let effort = opts.caps.safe_effort(opts.thinking_mode, opts.effort).min(Effort::High);
-        body["reasoning_effort"] = json!(if opts.thinking_mode == ThinkingMode::Off { "minimal" } else { effort.as_str() });
+        let is_o_series = m_lc.starts_with("o1") || m_lc.starts_with("o3") || m_lc.starts_with("o4");
+        if opts.thinking_mode == ThinkingMode::Off {
+            if !is_o_series {
+                body["reasoning_effort"] = json!("minimal");
+            }
+        } else {
+            body["reasoning_effort"] = json!(effort.as_str());
+        }
         body.as_object_mut().expect("request body is an object").remove("max_tokens");
         body["max_completion_tokens"] = json!(opts.max_tokens);
-        body["parallel_tool_calls"] = json!(false);
     }
     body
 }
@@ -469,6 +538,7 @@ fn compile_responses(msgs: &[Msg], opts: &CompileOpts) -> Value {
         for block in &msg.content {
             match block {
                 Block::Text { text } if !text.is_empty() => input.push(json!({"role":role,"content":text})),
+                Block::Reasoning { item } => input.push(item.clone()),
                 Block::Image { data_b64, mime } if role == "user" => input.push(json!({
                     "role":"user", "content":[{"type":"input_image","image_url":format!("data:{mime};base64,{data_b64}"),"detail":"auto"}]
                 })),
@@ -505,6 +575,9 @@ fn compile_responses(msgs: &[Msg], opts: &CompileOpts) -> Value {
     if opts.caps.supports_adaptive_thinking {
         let effort = crate::effort::supported("openai", &opts.model, opts.caps.safe_effort(opts.thinking_mode, opts.effort), Effort::XHigh);
         body["reasoning"] = json!({"effort": if opts.thinking_mode == ThinkingMode::Off { "low" } else { effort.as_str() }});
+        if opts.thinking_mode != ThinkingMode::Off {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
     }
     if opts.caps.supports_speed && opts.speed == Speed::Fast {
         body["service_tier"] = json!("priority");
@@ -515,20 +588,23 @@ fn compile_responses(msgs: &[Msg], opts: &CompileOpts) -> Value {
 fn compile_gemini(msgs: &[Msg], opts: &CompileOpts) -> Value {
     let (sys, rest) = system_and_rest(msgs);
     let prefix = static_prefix(&opts.tool_signatures);
-    let mut contents = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
     let mut local_id = None;
     for m in rest {
         let role = match m.role { Role::Assistant => "model", _ => "user" };
         let mut parts: Vec<Value> = Vec::new();
         for b in &m.content {
             match b {
-                Block::Text { text } => parts.push(json!({"text": text})),
+                Block::Text { text } if !text.is_empty() => parts.push(json!({"text": text})),
                 Block::Image { data_b64, mime } => parts.push(json!({"inlineData":{"mimeType":mime,"data":data_b64}})),
                 Block::Audio { data_b64, mime } => parts.push(json!({"inlineData":{"mimeType":mime,"data":data_b64}})),
                 Block::ToolCall { id, name, args, gemini } => {
                     let mut part = json!({"functionCall":{"name":name,"args":args}});
-                    local_id = gemini.as_ref().filter(|call| !call.has_id).map(|_| id);
-                    if local_id.is_none() { part["functionCall"]["id"] = json!(id); }
+                    if gemini.as_ref().is_some_and(|call| call.has_id) {
+                        part["functionCall"]["id"] = json!(id);
+                    } else {
+                        local_id = Some(id);
+                    }
                     if let Some(sig) = gemini.as_ref().and_then(|call| call.signature.as_ref()) {
                         part["thoughtSignature"] = json!(sig);
                     }
@@ -546,35 +622,71 @@ fn compile_gemini(msgs: &[Msg], opts: &CompileOpts) -> Value {
                         }
                     }
                 }
+                Block::Text { .. } | Block::Thinking { .. } | Block::RedactedThinking { .. } | Block::Reasoning { .. } => {}
+            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        if let Some(prev) = contents.last_mut().filter(|prev| prev["role"] == role) {
+            if let Some(arr) = prev["parts"].as_array_mut() {
+                arr.extend(parts);
+                continue;
             }
         }
         contents.push(json!({"role":role,"parts":parts}));
     }
-    let level = crate::effort::supported("gemini", &opts.model, opts.effort, Effort::High);
-    let off = opts.caps.safe_thinking(opts.thinking_mode) == Some(ThinkingMode::Off);
-    let thinking = if opts.model.starts_with("gemini-3") || opts.model.starts_with("gemini-4") {
-        let level = if off { Effort::Low } else { level };
-        json!({"thinkingLevel": level.as_str().to_ascii_uppercase()})
-    } else if opts.model.starts_with("gemini-2.5-") {
-        // Stay below maxOutputTokens to leave room for the answer. Pro
-        // requires at least 128 thinking tokens even at its minimum setting.
-        let budget = match (off, level) {
-            (true, _) if opts.model.starts_with("gemini-2.5-pro") => 128,
-            (true, _) => 0,
-            (_, Effort::Low) => 512,
-            (_, Effort::Medium) => 2048,
-            _ => 6144,
+    if contents.first().is_some_and(|c| c["role"] == "model") {
+        contents.insert(0, json!({"role":"user","parts":[{"text":"Continue."}]}));
+    }
+    let m_lc = opts.model.to_ascii_lowercase();
+    let mut gen_cfg = json!({"maxOutputTokens": opts.max_tokens});
+    if opts.caps.supports_adaptive_thinking
+        && !m_lc.starts_with("gemma-")
+        && !m_lc.starts_with("gemini-1.5-")
+    {
+        let level = crate::effort::supported("gemini", &opts.model, opts.effort, Effort::High);
+        let off = opts.caps.safe_thinking(opts.thinking_mode) == Some(ThinkingMode::Off);
+        let thinking = if m_lc.starts_with("gemini-3") || m_lc.starts_with("gemini-4") {
+            let level = if off { Effort::Low } else { level };
+            json!({"thinkingLevel": level.as_str().to_ascii_uppercase()})
+        } else if m_lc.starts_with("gemini-2.5-") {
+            // Stay below maxOutputTokens to leave room for the answer. Pro
+            // requires at least 128 thinking tokens even at its minimum setting.
+            let budget: u32 = match (off, level) {
+                (true, _) if m_lc.starts_with("gemini-2.5-pro") => 128,
+                (true, _) => 0,
+                (_, Effort::Low) => 512,
+                (_, Effort::Medium) => 2048,
+                _ => 6144,
+            };
+            let cap = opts.max_tokens.saturating_sub(1);
+            let budget = if cap == 0 { 0 } else { budget.min(cap) };
+            json!({"thinkingBudget": budget})
+        } else {
+            json!({"thinkingBudget": if off { 0 } else { -1 }})
         };
-        json!({"thinkingBudget": budget})
-    } else {
-        json!({"thinkingBudget": if off { 0 } else { -1 }})
-    };
+        gen_cfg["thinkingConfig"] = thinking;
+    }
+    let sys_text = if prefix.is_empty() { sys } else if sys.is_empty() { prefix } else { format!("{sys}\n{prefix}") };
     json!({
-        "systemInstruction": {"parts":[{"text": format!("{sys}\n{prefix}")}]},
+        "systemInstruction": {"parts":[{"text": sys_text}]},
         "contents": contents,
         "tools": [{"functionDeclarations":[{"name":"exec","description":SYSTEM_PROMPT_TOOL_DESC,"parametersJsonSchema":crate::schema::exec_tool_schema()}]}],
-        "generationConfig": {"maxOutputTokens": opts.max_tokens, "thinkingConfig": thinking},
+        "generationConfig": gen_cfg,
     })
+}
+
+pub fn is_truncated(kind: WireKind, body: &Value) -> bool {
+    match kind {
+        WireKind::Anthropic => body["stop_reason"].as_str() == Some("max_tokens"),
+        WireKind::OpenAiCompat => body["choices"][0]["finish_reason"].as_str() == Some("length"),
+        WireKind::OpenAiResponses => {
+            body["status"].as_str() == Some("incomplete")
+                && body["incomplete_details"]["reason"].as_str() == Some("max_output_tokens")
+        }
+        WireKind::Gemini => body["candidates"][0]["finishReason"].as_str() == Some("MAX_TOKENS"),
+    }
 }
 
 /// Parse a provider response body back into an assistant IR message.
@@ -585,7 +697,22 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
             let mut blocks = Vec::new();
             for b in content {
                 match b.get("type").and_then(|t| t.as_str()) {
-                    Some("text") => blocks.push(Block::Text { text: b.get("text").and_then(|t| t.as_str()).unwrap_or("").into() }),
+                    Some("text") => {
+                        let text = b.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                        if !text.is_empty() {
+                            blocks.push(Block::Text { text: text.into() });
+                        }
+                    }
+                    Some("thinking") => {
+                        let text = b.get("thinking").and_then(|t| t.as_str()).unwrap_or("").into();
+                        let signature = b.get("signature").and_then(|s| s.as_str()).map(str::to_owned);
+                        blocks.push(Block::Thinking { text, signature });
+                    }
+                    Some("redacted_thinking") => {
+                        if let Some(data) = b.get("data").and_then(|d| d.as_str()) {
+                            blocks.push(Block::RedactedThinking { data: data.into() });
+                        }
+                    }
                     Some("tool_use") => blocks.push(Block::ToolCall {
                         gemini: None,
                         id: b.get("id").and_then(|t| t.as_str()).unwrap_or("call_0").into(),
@@ -595,7 +722,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                     _ => {}
                 }
             }
-            Some(Msg { role: Role::Assistant, content: blocks })
+            (!blocks.is_empty()).then_some(Msg { role: Role::Assistant, content: blocks })
         }
         WireKind::OpenAiCompat => {
             let choice = body.get("choices")?.as_array()?.first()?;
@@ -603,6 +730,9 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
             let mut blocks = Vec::new();
             if let Some(t) = msg.get("content").and_then(|c| c.as_str()) {
                 if !t.is_empty() { blocks.push(Block::Text { text: t.into() }); }
+            }
+            if let Some(r) = msg.get("refusal").and_then(|c| c.as_str()) {
+                if !r.is_empty() { blocks.push(Block::Text { text: r.into() }); }
             }
             if let Some(calls) = msg.get("tool_calls").and_then(|c| c.as_array()) {
                 for (i, c) in calls.iter().enumerate() {
@@ -620,25 +750,35 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
         }
         WireKind::OpenAiResponses => {
             let mut blocks = Vec::new();
+            let mut actionable = false;
             for item in body["output"].as_array()? {
                 match item["type"].as_str() {
+                    Some("reasoning") if !item["encrypted_content"].is_null() => {
+                        blocks.push(Block::Reasoning { item: item.clone() });
+                    }
                     Some("message") => {
                         for part in item["content"].as_array().into_iter().flatten() {
                             if let Some(text) = part["text"].as_str().or_else(|| part["refusal"].as_str()) {
-                                blocks.push(Block::Text { text: text.into() });
+                                if !text.is_empty() {
+                                    actionable = true;
+                                    blocks.push(Block::Text { text: text.into() });
+                                }
                             }
                         }
                     }
-                    Some("function_call") => blocks.push(Block::ToolCall {
-                        gemini: None,
-                        id: item["call_id"].as_str()?.to_owned(),
-                        name: item["name"].as_str()?.to_owned(),
-                        args: serde_json::from_str(item["arguments"].as_str()?).ok()?,
-                    }),
+                    Some("function_call") => {
+                        actionable = true;
+                        blocks.push(Block::ToolCall {
+                            gemini: None,
+                            id: item["call_id"].as_str()?.to_owned(),
+                            name: item["name"].as_str()?.to_owned(),
+                            args: serde_json::from_str(item["arguments"].as_str()?).ok()?,
+                        });
+                    }
                     _ => {}
                 }
             }
-            (!blocks.is_empty()).then_some(Msg { role: Role::Assistant, content: blocks })
+            actionable.then_some(Msg { role: Role::Assistant, content: blocks })
         }
         WireKind::Gemini => {
             let parts = body.get("candidates")?.as_array()?.first()?.get("content")?.get("parts")?.as_array()?;
@@ -851,7 +991,11 @@ mod tests {
         let sig = "[turn 2 | ctx: 3k/64k | cache: 80% | cost: $0.01 | elapsed: 2.0s/60.0s]";
         let content = json!({"status": sig, "zz_signal": sig, "texts": ["x"],
             "ledger": ["[DONE] write", sig], "error": null, "media": [], "calls": []});
-        let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi"), Msg::tool_result("c1", content, false)];
+        let call = Msg {
+            role: Role::Assistant,
+            content: vec![Block::ToolCall { id: "c1".into(), name: "exec".into(), args: json!({"code":"text('x')"}), gemini: None }],
+        };
+        let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi"), call, Msg::tool_result("c1", content, false)];
         let opts = CompileOpts { tool_signatures: vec!["tools.fs.read({path:string}):Promise<unknown>".into()], ..Default::default() };
         for kind in [WireKind::Anthropic, WireKind::OpenAiCompat, WireKind::OpenAiResponses, WireKind::Gemini] {
             let wire = compile(kind, &msgs, &opts).to_string();
@@ -860,11 +1004,105 @@ mod tests {
             assert!(!wire.contains("aborted_orphans"));
         }
         let a = compile(WireKind::Anthropic, &msgs, &opts);
-        let parts = a["messages"][1]["content"][0]["content"].as_array().unwrap();
+        let parts = a["messages"][2]["content"][0]["content"].as_array().unwrap();
         assert_eq!(parts.last().unwrap()["text"], sig, "meter must be last tool-result text block");
         let o = compile(WireKind::OpenAiCompat, &msgs, &opts);
-        assert!(o["messages"][2]["content"].as_str().unwrap().ends_with(sig), "wire={o}");
+        assert!(o["messages"][3]["content"].as_str().unwrap().ends_with(sig), "wire={o}");
         let prefix = static_prefix(&opts.tool_signatures);
         assert!(!prefix.contains("elapsed:") && !SYSTEM_PROMPT.contains("ctx:"));
+    }
+
+    #[test]
+    fn anthropic_omits_empty_system_merges_roles_adds_breakpoint_and_roundtrips_thinking() {
+        let msgs = vec![
+            Msg::system(SYSTEM_PROMPT),
+            Msg::user("first"),
+            Msg::user("second"),
+            Msg {
+                role: Role::Assistant,
+                content: vec![
+                    Block::Thinking { text: "internal".into(), signature: Some("sig123".into()) },
+                    Block::Thinking { text: "unsigned".into(), signature: None },
+                    Block::RedactedThinking { data: "enc_blob".into() },
+                    Block::Text { text: "hello".into() },
+                ],
+            },
+            Msg::user("follow-up"),
+        ];
+        let opts = CompileOpts {
+            model: "claude-sonnet-5-5".into(),
+            effort: Effort::High,
+            thinking_mode: ThinkingMode::BetweenTools,
+            tool_signatures: vec![],
+            max_tokens: 1024,
+            caps: ProviderCapabilities::claude_frontier(),
+            speed: Speed::Standard,
+        };
+        let wire = compile(WireKind::Anthropic, &msgs, &opts);
+        assert_eq!(wire["system"].as_array().unwrap().len(), 1);
+        assert_eq!(wire["tool_choice"], json!({"type": "auto", "disable_parallel_tool_use": true}));
+        assert_eq!(wire["output_config"]["effort"], "high");
+        let messages = wire["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["content"].as_array().unwrap().len(), 2);
+        let assistant_blocks = messages[1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks.len(), 3);
+        assert_eq!(assistant_blocks[0]["signature"], "sig123");
+        assert_eq!(assistant_blocks[1]["type"], "redacted_thinking");
+        assert_eq!(messages[2]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
+
+        let parsed = parse_response(WireKind::Anthropic, &json!({
+            "stop_reason": "max_tokens",
+            "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "sigA"},
+                {"type": "redacted_thinking", "data": "blobB"},
+                {"type": "text", "text": "partial"}
+            ]
+        })).unwrap();
+        assert_eq!(parsed.text_only(), "partial");
+        assert!(parsed.content.iter().any(|b| matches!(b, Block::Thinking { signature: Some(s), .. } if s == "sigA")));
+    }
+
+    #[test]
+    fn responses_and_gemini_and_o3_off_compile_safely() {
+        let msgs = vec![Msg::system(SYSTEM_PROMPT), Msg::user("hi")];
+        let o3 = compile(WireKind::OpenAiCompat, &msgs, &CompileOpts {
+            model: "o3".into(), thinking_mode: ThinkingMode::Off, caps: ProviderCapabilities::openai_chat(), ..Default::default()
+        });
+        assert!(o3.get("reasoning_effort").is_none());
+
+        let resp_body = json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [
+                {"type": "reasoning", "encrypted_content": "enc_r1"},
+                {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}
+            ]
+        });
+        assert!(is_truncated(WireKind::OpenAiResponses, &resp_body));
+        let parsed = parse_response(WireKind::OpenAiResponses, &resp_body).unwrap();
+        let req = compile(WireKind::OpenAiResponses, &[Msg::user("hi"), parsed], &CompileOpts {
+            model: "gpt-6".into(), caps: ProviderCapabilities::openai_responses(), ..Default::default()
+        });
+        assert_eq!(req["include"], json!(["reasoning.encrypted_content"]));
+        assert!(req["input"].as_array().unwrap().iter().any(|item| item["encrypted_content"] == "enc_r1"));
+
+        let gemma = compile(WireKind::Gemini, &msgs, &CompileOpts {
+            model: "gemma-3-27b-it".into(), caps: ProviderCapabilities::gemini(), ..Default::default()
+        });
+        assert!(gemma["generationConfig"].get("thinkingConfig").is_none());
+
+        let gem_cap = compile(WireKind::Gemini, &msgs, &CompileOpts {
+            model: "gemini-2.5-flash".into(), effort: Effort::High, max_tokens: 1000, caps: ProviderCapabilities::gemini(), ..Default::default()
+        });
+        assert_eq!(gem_cap["generationConfig"]["thinkingConfig"]["thinkingBudget"], 999);
+
+        let foreign_call = Msg {
+            role: Role::Assistant,
+            content: vec![Block::ToolCall { id: "toolu_foreign".into(), name: "exec".into(), args: json!({"code":"1"}), gemini: None }],
+        };
+        let gem_failover = compile(WireKind::Gemini, &[Msg::user("hi"), foreign_call, Msg::tool_result("toolu_foreign", json!("1"), false)], &CompileOpts::default());
+        assert!(gem_failover["contents"][1]["parts"][0]["functionCall"].get("id").is_none());
+        assert!(gem_failover["contents"][2]["parts"][0]["functionResponse"].get("id").is_none());
     }
 }

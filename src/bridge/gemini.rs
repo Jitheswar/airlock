@@ -103,6 +103,7 @@ pub(super) fn parse(output: &str) -> TResult<Completion> {
                     usage: usage(&msg["usage"]),
                     estimated_cost: None,
                     failover: vec![],
+                    truncated: false,
                 });
             }
             _ => return Err(invalid()),

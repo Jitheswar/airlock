@@ -439,7 +439,17 @@ impl Runner {
                 "model": profile.model, "prompt_bytes": prompt_bytes,
             }))?;
             history.push(assistant);
-            let Some((call_id, code)) = exec else { completed = true; break; };
+            let Some((call_id, code)) = exec else {
+                if response.truncated {
+                    self.store.append("truncated", json!({"turn": turn}))?;
+                    return Err(ToolError::retry(
+                        "output_truncated",
+                        "response truncated at max output tokens; resume to continue",
+                    ));
+                }
+                completed = true;
+                break;
+            };
             if let Some(obs) = &observer { obs(&TurnNotice::Message(final_text.clone())); }
             let checkpoint = crate::snapshots::Checkpoint::new(&self.store, Some(turn));
             let step = broker.clone().with_deadline(clock.deadline()).with_checkpoint(std::sync::Arc::new(checkpoint));

@@ -174,6 +174,9 @@ fn transcript(msgs: &[Msg], signatures: &[String]) -> String {
                 Block::Image { .. } | Block::Audio { .. } => {
                     json!([msg.role, "[media unavailable in text mode]"])
                 }
+                Block::Thinking { .. } | Block::RedactedThinking { .. } | Block::Reasoning { .. } => {
+                    continue
+                }
             };
             let _ = writeln!(input, "{record}");
         }
@@ -487,6 +490,7 @@ impl Vendor {
             usage,
             estimated_cost: None,
             failover: vec![],
+            truncated: false,
         })
     }
 }

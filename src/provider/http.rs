@@ -200,18 +200,41 @@ impl HttpTransport for ReqwestTransport {
         if cancel.is_cancelled() {
             return Err(ToolError::cancelled());
         }
-        let mut url = std::borrow::Cow::Borrowed(url);
+        let (parsed_url, local) = crate::security::service_url(url)?;
+        let mut target_url = std::borrow::Cow::Borrowed(url);
         let mut body = std::borrow::Cow::Borrowed(body);
         if let Some((kind, _)) = stream {
             if kind == WireKind::Gemini {
-                url = url
-                    .replace(":generateContent", ":streamGenerateContent?alt=sse")
-                    .into();
+                let mut replaced = url.replace(":generateContent", ":streamGenerateContent");
+                if !replaced.contains("alt=sse") {
+                    replaced.push_str(if replaced.contains('?') { "&alt=sse" } else { "?alt=sse" });
+                }
+                target_url = replaced.into();
             } else {
-                body.to_mut()["stream"] = true.into();
+                let b = body.to_mut();
+                b["stream"] = true.into();
+                if kind == WireKind::OpenAiCompat
+                    && (local
+                        || matches!(
+                            parsed_url.host_str(),
+                            Some(
+                                "api.openai.com"
+                                    | "openrouter.ai"
+                                    | "api.x.ai"
+                                    | "api.z.ai"
+                                    | "api.githubcopilot.com"
+                            )
+                        ))
+                {
+                    b["stream_options"] = serde_json::json!({"include_usage": true});
+                }
             }
         }
-        let (url, local) = crate::security::service_url(&url)?;
+        let (url, local) = if matches!(target_url, std::borrow::Cow::Owned(_)) {
+            crate::security::service_url(&target_url)?
+        } else {
+            (parsed_url, local)
+        };
         let runtime = self
             .runtime
             .get_or_init(Self::new_runtime)
@@ -241,7 +264,7 @@ impl HttpTransport for ReqwestTransport {
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("text/event-stream"));
+                .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("text/event-stream"));
         let body = Body {
             response,
             chunk: Default::default(),

@@ -228,6 +228,7 @@ pub struct Completion {
     pub usage: Option<Usage>,
     pub estimated_cost: Option<f64>,
     pub failover: Vec<FailoverHit>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -363,13 +364,14 @@ impl ProviderChain {
                 Ok((status, parsed, raw)) => {
                     if (200..300).contains(&status) {
                         match parse_response(ep.kind, &parsed) {
-                            Some(message) if !message.content.is_empty() => {
+                            Some(message) if message.has_actionable_content() => {
+                                let truncated = crate::ir::is_truncated(ep.kind, &parsed);
                                 let usage = Usage::parse(ep.kind, &parsed);
                                 let estimated_cost = usage.as_ref().and_then(|u| u.estimate_price(&prof));
                                 if let Some((idle, sent)) = cache {
                                     idle.remember(sent, self, body, &parsed, &message);
                                 }
-                                return Ok(Completion { message, usage, estimated_cost, failover: hits });
+                                return Ok(Completion { message, usage, estimated_cost, failover: hits, truncated });
                             }
                             _ => {
                                 last_err = Some(ToolError::retry("provider_parse", format!("empty or invalid response from {}", ep.provider)));
