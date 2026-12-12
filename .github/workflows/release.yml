@@ -1,21 +1,19 @@
 name: release
 
-# Push a tag like v1.1.0 (or run manually with a tag input) and this builds
-# prebuilt binaries for Linux/macOS/Windows and attaches them to the release.
-# install.sh / install.ps1 / `airlock update` download these assets.
-
 on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.1.0)"
+        description: "Existing version tag to publish"
         required: true
-        default: "v1.1.0"
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -48,20 +46,25 @@ jobs:
             asset: airlock-windows-x86_64.zip
             bin: airlock.exe
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Check tag matches the package
+        shell: bash
+        run: |
+          version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          test "$TAG" = "v$version" || { echo "Expected v$version, got $TAG"; exit 1; }
       - name: Install cross linker (aarch64 Linux)
         if: matrix.apt
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ${{ matrix.apt }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} --no-self-update
       - name: Build
         shell: bash
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo +stable build --release --locked --target ${{ matrix.target }}
       - name: Package (tar.gz)
         if: matrix.bin == 'airlock'
         shell: bash
@@ -76,30 +79,34 @@ jobs:
           New-Item -ItemType Directory -Force stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/airlock.exe" stage/airlock.exe
           Compress-Archive -Path stage/airlock.exe -DestinationPath "${{ matrix.asset }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
           if-no-files-found: error
+          compression-level: 0
 
   release:
     name: publish release
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           merge-multiple: true
-      - name: Checksums
+      - name: Check and publish all five archives
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
+        working-directory: artifacts
         run: |
-          cd artifacts
-          sha256sum airlock-* > SHA256SUMS
-          cat SHA256SUMS
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          files: artifacts/*
+          shopt -s nullglob
+          archives=(airlock-*.tar.gz airlock-*.zip)
+          test "${#archives[@]}" -eq 5
+          for archive in "${archives[@]}"; do test -s "$archive"; done
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Airlock ${TAG#v}" --generate-notes "${archives[@]}" SHA256SUMS
