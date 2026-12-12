@@ -73,6 +73,15 @@ git diff | airlock
 airlock --provider sub:claude:opus --effort medium "Review this diff"
 ```
 
+## Context
+
+Airlock budgets up to 400,000 tokens, using smaller input or context limits from the selected models. The meter uses provider counts when available and estimates new text locally.
+
+1. Old reads and searches shrink first. Each marker shows what ran, how large it was and how to recall it with `load()`. Recent failures stay visible longer.
+2. If that is insufficient, Airlock archives older messages locally. It reserves at least one twelfth of the window or space for a reply and overhead. On a 400k window the trigger is about 367k. The current request, steering notes, active plan and recent tool pairs stay together. Compaction makes no model call.
+
+Use `context_window = 128000` in a model profile to lower the limit. Set `auto_compact = false` to turn off both automatic passes for that profile. Earlier archives remain available. Airlock disables Claude Code’s automatic compaction and Codex’s post-turn compaction only for the requests it manages.
+
 ## Usage limits
 
 When your provider reports a limit, Airlock pauses the turn. The screen shows the local reset time and a countdown. If the provider omits the reset time, type a delay like `30m`, `5h` or `2d` and press **Enter**.

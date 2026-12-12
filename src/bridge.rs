@@ -447,7 +447,7 @@ impl Vendor {
 
 #[derive(Clone)]
 pub struct Subscription {
-    vendor: Vendor,
+    pub(crate) vendor: Vendor,
     pub model: Option<String>,
     verified: std::sync::Arc<std::sync::OnceLock<()>>,
 }
@@ -487,6 +487,19 @@ impl Subscription {
         stdin.rewind().map_err(io_error)?;
 
         let mut cmd = self.vendor.inference(dir.path())?;
+        // Only the inference process receives a managed transcript. Leave
+        // login, discovery and the user's normal CLI settings untouched.
+        if opts.managed_context {
+            match self.vendor {
+                Vendor::Claude => {
+                    cmd.env("DISABLE_AUTO_COMPACT", "1");
+                }
+                Vendor::Codex => {
+                    cmd.args(["-c", "model_post_turn_compact_threshold_percent=0"]);
+                }
+                Vendor::Gemini => {} // One isolated turn with no session continuation.
+            }
+        }
         cmd.stdin(stdin);
         if let Some(model) = &self.model {
             if self.vendor == Vendor::Gemini {

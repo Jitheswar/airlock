@@ -66,6 +66,8 @@ pub struct ModelProfile {
     pub effort_configured: bool,
     pub prompt_profile: PromptProfile,
     pub allow_subagents: bool,
+    pub context_window: Option<usize>,
+    pub auto_compact: bool,
     pub input_per_mtok: Option<f64>,
     pub output_per_mtok: Option<f64>,
     /// True when any field came from explicit config (vs tier default).
@@ -99,6 +101,8 @@ impl ModelProfile {
             effort_configured: false,
             prompt_profile,
             allow_subagents: true,
+            context_window: None,
+            auto_compact: true,
             input_per_mtok: None,
             output_per_mtok: None,
             explicit: false,
@@ -146,6 +150,8 @@ pub struct ProfileConfig {
     pub default_effort: Option<Effort>,
     pub prompt_profile: Option<PromptProfile>,
     pub allow_subagents: Option<bool>,
+    pub context_window: Option<usize>,
+    pub auto_compact: Option<bool>,
     pub input_per_mtok: Option<f64>,
     pub output_per_mtok: Option<f64>,
 }
@@ -156,6 +162,8 @@ impl ProfileConfig {
         if let Some(v) = self.default_effort { p.default_effort = v; p.effort_configured = true; }
         if let Some(v) = self.prompt_profile { p.prompt_profile = v; }
         if let Some(v) = self.allow_subagents { p.allow_subagents = v; }
+        if let Some(v) = self.context_window { p.context_window = Some(v); }
+        if let Some(v) = self.auto_compact { p.auto_compact = v; }
         if let Some(v) = self.input_per_mtok { p.input_per_mtok = Some(v); }
         if let Some(v) = self.output_per_mtok { p.output_per_mtok = Some(v); }
     }
@@ -164,11 +172,14 @@ impl ProfileConfig {
         if o.default_effort.is_some() { self.default_effort = o.default_effort; }
         if o.prompt_profile.is_some() { self.prompt_profile = o.prompt_profile; }
         if o.allow_subagents.is_some() { self.allow_subagents = o.allow_subagents; }
+        if o.context_window.is_some() { self.context_window = o.context_window; }
+        if o.auto_compact.is_some() { self.auto_compact = o.auto_compact; }
         if o.input_per_mtok.is_some() { self.input_per_mtok = o.input_per_mtok; }
         if o.output_per_mtok.is_some() { self.output_per_mtok = o.output_per_mtok; }
     }
     pub fn is_empty(&self) -> bool {
         self.thinking_mode.is_none() && self.default_effort.is_none() && self.prompt_profile.is_none()
+            && self.context_window.is_none() && self.auto_compact.is_none()
             && self.allow_subagents.is_none() && self.input_per_mtok.is_none() && self.output_per_mtok.is_none()
     }
 }
@@ -228,6 +239,11 @@ fn read_models(table: &toml::Table, model: &str, profiles: &mut Profiles) -> Res
             "default_effort" | "effort" => config.default_effort = Some(Effort::parse(string()?).ok_or_else(error)?),
             "prompt_profile" => config.prompt_profile = Some(PromptProfile::parse(string()?).ok_or_else(error)?),
             "allow_subagents" => config.allow_subagents = Some(value.as_bool().ok_or_else(error)?),
+            "auto_compact" => config.auto_compact = Some(value.as_bool().ok_or_else(error)?),
+            "context_window" => {
+                config.context_window = Some(value.as_integer().and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| (4096..=crate::context::DEFAULT_WINDOW).contains(n)).ok_or_else(error)?);
+            }
             "input_per_mtok" | "output_per_mtok" => {
                 let price = value.as_float().or_else(|| value.as_integer().map(|n| n as f64))
                     .filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(error)?;
@@ -319,6 +335,8 @@ mod tests {
             prompt_profile = "minimal"
             thinking_mode = "off"
             allow_subagents = false
+            context_window = 128000
+            auto_compact = false
             input_per_mtok = 1.25
             output_per_mtok = 10.0
             future_key = "ignored"
@@ -328,6 +346,9 @@ mod tests {
         assert_eq!(gpt5.prompt_profile, PromptProfile::Minimal);
         assert_eq!(gpt5.thinking_mode, ThinkingMode::Off);
         assert!(!gpt5.allow_subagents);
+        assert!(!gpt5.auto_compact);
+        assert_eq!(gpt5.context_window, Some(128_000));
+        assert!(ps.resolve("another-model").auto_compact);
         assert_eq!(gpt5.input_per_mtok, Some(1.25));
         assert!(gpt5.explicit);
         // family prefix: gpt-5 config covers gpt-5.2
@@ -346,6 +367,9 @@ mod tests {
 
     #[test]
     fn parse_rejects_bad_values() {
+        for field in ["context_window = -1", "context_window = 400001", "auto_compact = 1"] {
+            assert!(parse_config(&format!("[models.x]\n{field}")).is_err());
+        }
         assert!(parse_config("[models.x]\ndefault_effort = \"turbo\"").is_err());
         assert!(parse_config("[models.x]\nthinking_mode = \"sometimes\"").is_err());
         assert!(parse_config("[models.x]\nallow_subagents = \"yes\"").is_err());

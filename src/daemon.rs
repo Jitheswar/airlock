@@ -114,7 +114,7 @@ impl DaemonState {
                 let deadline = params["deadline_ms"].as_u64().unwrap_or(0);
                 let instant = if deadline == 0 { None } else { std::time::Instant::now().checked_add(Duration::from_millis(deadline)) };
                 let mut outcome = Sandbox::run_in_session(self.broker(&store)?.with_deadline(instant), &store, SandboxLimits::default(), code)?;
-                apply_exec_meter(&mut outcome, 1, deadline, crate::kv::CONTEXT_HIGH_WATER_CHARS);
+                apply_exec_meter(&mut outcome, 1, deadline, crate::context::DEFAULT_WINDOW);
                 let notes = steering.drain()?;
                 for note in &notes {
                     outcome.ledger.insert(0, format!("[STEERING] {}", note.text));

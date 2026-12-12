@@ -505,7 +505,7 @@ impl Screen {
         let numbers = self.meter.as_ref().map_or_else(
             || "ctx — · cache — · cost —".to_owned(),
             |meter| {
-                let ctx = meter.ctx_chars.saturating_mul(100) / meter.ctx_limit.max(1);
+                let ctx = meter.ctx_tokens.saturating_mul(100) / meter.ctx_limit.max(1);
                 let cache = meter
                     .cache_hit_rate
                     .map_or_else(|| "—".to_owned(), |rate| format!("{:.0}%", rate * 100.0));

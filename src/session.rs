@@ -1,11 +1,13 @@
 //! Session runner: Canonical-IR loop around the single `exec` tool, git
 //! `write-tree` snapshots before mutating turns, subagents, and resume.
 
-use crate::context::ContextManager;
+mod budget;
+
+use crate::context::{ContextManager, DEFAULT_WINDOW};
 use crate::error::{ToolError, TResult};
 use crate::handoff::Handoff;
 use crate::ir::{extract_exec_code, Block, Msg, Role};
-use crate::kv::{DiskKv, SessionStore, CONTEXT_HIGH_WATER_CHARS};
+use crate::kv::{DiskKv, SessionStore};
 use crate::profiles::{Ablation, ModelProfile};
 use crate::provider::{CompleteOpts, ProviderChain};
 use crate::routing::{Route, RoutingPolicy, TurnSignal};
@@ -25,8 +27,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const INLINE_TOOL_LIMIT: usize = 20;
-/// Edge-of-window fallback threshold for self-managing (frontier) profiles.
-pub const CONTEXT_HARD_LIMIT_CHARS: usize = 240_000;
 
 pub use crate::snapshots::{git_rewind, git_snapshot};
 
@@ -66,9 +66,8 @@ pub fn render_ledger_value(out: &SandboxOutcome) -> Value {
 /// `exec`, daemon `exec`) so every exec() return carries the same footer as
 /// an agent turn.
 pub fn apply_exec_meter(out: &mut SandboxOutcome, turn: usize, deadline_ms: u64, ctx_limit: usize) {
-    let ctx_chars = out.status_line.as_deref().unwrap_or("").len()
-        + out.texts.iter().map(|t| t.len()).sum::<usize>();
-    let meter = ResourceMeter { ctx_chars, ctx_limit, cache_hit_rate: None, cost_usd: None };
+    let ctx_tokens = out.texts.iter().map(|t| crate::kv::est_tokens(t)).sum();
+    let meter = ResourceMeter { ctx_tokens, ctx_limit, cache_hit_rate: None, cost_usd: None };
     let status = meter.render(turn, out.elapsed_ms, deadline_ms);
     out.status_line = Some(status.clone());
     out.ledger.push(status);
@@ -109,12 +108,14 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
                 prompt_start = Some(out.len());
                 if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) { out.push(Msg::user(t)); }
             }
-            kind if kind == "cancelled" || abandoned || (kind == "provider_error" && ev.data["code"] == "usage_limit") => {
+            kind if kind == "cancelled" || kind == "context_limit" || abandoned || (kind == "provider_error" && ev.data["code"] == "usage_limit") => {
                 if let Some(start) = prompt_start.take() {
                     // Unanswered prompts must not become instructions on resume.
                     // Retain executed tools and their results as a complete pair.
                     if out[start..].iter().any(|m| m.role == Role::Tool) {
-                        let message = if kind == "cancelled" {
+                        let message = if kind == "context_limit" {
+                            "[Turn stopped at the context limit. Check current files before continuing.]"
+                        } else if kind == "cancelled" {
                             "[Turn cancelled by user. Do not resume unless asked.]"
                         } else {
                             "[Turn stopped at a usage limit. Do not resume unless asked.]"
@@ -125,6 +126,7 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
                     }
                 }
             }
+            "compaction" => { prompt_start = Some(budget::replay(&mut out, &ev.data)); }
             "rewind" => {
                 if let Some(turn) = ev.data["turn"].as_u64() {
                     out.push(Msg::assistant_text(&format!("[Workspace rewound to before turn {turn}. Recheck files before editing.]")));
@@ -178,20 +180,20 @@ fn close_unfinished_tool_call(history: &mut Vec<Msg>) {
 /// provider KV caches over the static system+tool prefix stay intact.
 #[derive(Debug, Clone)]
 pub struct ResourceMeter {
-    pub ctx_chars: usize,
+    pub ctx_tokens: usize,
     pub ctx_limit: usize,
     pub cache_hit_rate: Option<f64>,
     pub cost_usd: Option<f64>,
 }
 
 impl Default for ResourceMeter {
-    fn default() -> Self { Self { ctx_chars: 0, ctx_limit: CONTEXT_HIGH_WATER_CHARS, cache_hit_rate: None, cost_usd: None } }
+    fn default() -> Self { Self { ctx_tokens: 0, ctx_limit: DEFAULT_WINDOW, cache_hit_rate: None, cost_usd: None } }
 }
 
 impl ResourceMeter {
     pub fn render(&self, turn: usize, elapsed_ms: u64, deadline_ms: u64) -> String {
-        let ctx_k = self.ctx_chars / 1024;
-        let limit_k = self.ctx_limit / 1024;
+        let ctx_k = self.ctx_tokens / 1000;
+        let limit_k = self.ctx_limit / 1000;
         let cost = match self.cost_usd { Some(c) => format!("${c:.4}"), None => "n/a".into() };
         let elapsed = elapsed_ms as f64 / 1000.0;
         let deadline = if deadline_ms > 0 { format!("{:.1}s", deadline_ms as f64 / 1000.0) } else { "no deadline".into() };
@@ -303,6 +305,7 @@ impl Runner {
         let prompt = crate::security::redact(prompt);
         self.store.append("user", json!({"text": prompt}))?;
         let mut history = events_to_history(&events);
+        let mut active = history.len();
         history.push(Msg::user(&prompt));
         let mut signatures = self.signatures_for_prompt();
         if self.boundary == Boundary::FullAccess {
@@ -316,9 +319,11 @@ impl Runner {
         let mut session_cost = events.iter().filter(|e| e.kind == "assistant").try_fold(0.0, |sum, event| {
             event.data["estimated_cost"].as_f64().map(|cost| sum + cost)
         });
+        let mut budget = budget::Budget::new(self.chain.context_window(), profile.auto_compact,
+            routing.self_manage_context, sys_prompt, &signatures);
+        budget.resume(&events, &profile.model);
         drop(events);
         let mut completed = false;
-        let threshold = if routing.self_manage_context { CONTEXT_HARD_LIMIT_CHARS } else { CONTEXT_HIGH_WATER_CHARS };
 
         let check_turn = |turn: u64, clock: &TurnClock| -> TResult<()> {
             if broker.cancellation().is_cancelled() {
@@ -347,20 +352,7 @@ impl Runner {
         for turn in start_turn..start_turn.saturating_add(self.max_turns as u64) {
             check_turn(turn, &clock)?;
             drain_notes(&mut history)?;
-            // Reuse the copy already stored for load("context/tN"). Apply
-            // replacements before cloning history, including on resume.
-            cm.apply(&mut history);
-            let mut ctx_chars = history_size(&history) + sys_prompt.len();
-            if ctx_chars > threshold {
-                let count = cm.reclaim(ctx_chars - threshold * 3 / 4);
-                if count > 0 {
-                    cm.apply(&mut history);
-                    self.store.append("masking", json!({"masked": count, "pruned": cm.take_changes()}))?;
-                    ctx_chars = history_size(&history) + sys_prompt.len();
-                }
-            }
-            let mut msgs = vec![Msg::system(sys_prompt)];
-            msgs.extend(history.iter().cloned());
+
             let turn_no = (turn - start_turn + 1) as usize;
             let route: Route = routing.decide(signal);
             let observe_text = |text: Option<&str>| {
@@ -371,12 +363,24 @@ impl Runner {
                     }
                 }
             };
-            let response = loop {
+            let (response, prompt_bytes) = loop {
+                let prompt_bytes = match budget.prepare(&self.store, &cm, &mut history, &mut active) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.store.append("context_limit", json!(error))?;
+                        return Err(error);
+                    }
+                };
+                check_turn(turn, &clock)?;
+                let mut msgs = vec![Msg::system(sys_prompt)];
+                msgs.extend(history.iter().cloned());
                 let opts = CompleteOpts {
                     effort_override: self.ablation.effort,
                     thinking_override: self.ablation.thinking_mode,
                     speed: Some(route.speed),
                     routed_effort: Some(route.effort),
+                    managed_context: budget.automatic,
+                    max_output_tokens: Some(budget.output),
                     cancel: broker.cancellation().clone(),
                     deadline: clock.deadline(),
                 };
@@ -384,7 +388,7 @@ impl Runner {
                     &msgs, &signatures, opts,
                     (stream && observer.is_some()).then_some(&observe_text),
                 ) {
-                    Ok(response) => break response,
+                    Ok(response) => break (response, prompt_bytes),
                     Err(error) => error,
                 };
                 check_turn(turn, &clock)?;
@@ -401,17 +405,15 @@ impl Runner {
                 check_turn(turn, &clock)?;
                 self.store.append("usage_resumed", json!({"turn": turn}))?;
                 // A second terminal may have sent instructions during the wait.
-                let previous = history.len();
                 drain_notes(&mut history)?;
-                if history.len() != previous {
-                    msgs.extend_from_slice(&history[previous..]);
-                    ctx_chars = history_size(&msgs);
-                }
             };
             estimated_cost = estimated_cost.zip(response.estimated_cost).map(|(total, next)| total + next);
+            if let Some(usage) = &response.usage {
+                budget.observe(prompt_bytes, usage.input_tokens);
+            }
             clock.meter = ResourceMeter {
-                ctx_chars,
-                ctx_limit: threshold,
+                ctx_tokens: budget.estimate(prompt_bytes),
+                ctx_limit: budget.window,
                 cache_hit_rate: response.usage.as_ref().and_then(|u| u.cache_rate()),
                 cost_usd: estimated_cost,
             };
@@ -434,6 +436,7 @@ impl Runner {
             check_turn(turn, &clock)?;
             self.store.append("assistant", json!({
                 "msg": assistant.to_value(), "usage": response.usage, "estimated_cost": response.estimated_cost,
+                "model": profile.model, "prompt_bytes": prompt_bytes,
             }))?;
             history.push(assistant);
             let Some((call_id, code)) = exec else { completed = true; break; };
@@ -447,6 +450,7 @@ impl Runner {
             if let Some(obs) = &observer {
                 obs(&TurnNotice::Exec { code: code.clone(), outcome: Box::new(outcome.clone()) });
             }
+            if let Some(plan) = &outcome.plan { budget.plan = Some(plan.clone()); }
             let result = render_ledger_value(&outcome);
             let is_err = outcome.error.is_some();
             let result_bytes = cm.record_size(turn, &call_id, &result)?;

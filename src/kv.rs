@@ -28,7 +28,6 @@ fn check_entry_size(bytes: usize) -> TResult<()> {
 }
 
 pub const TEXT_TURN_CAP: usize = 8 * 1024;
-pub const CONTEXT_HIGH_WATER_CHARS: usize = 120_000;
 
 pub fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)

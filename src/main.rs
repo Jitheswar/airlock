@@ -485,7 +485,7 @@ fn run() -> anyhow::Result<()> {
                 .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
             let deadline = airlock::session::TurnClock::new(cfg.deadline_ms).deadline();
             let mut out = Sandbox::run_in_session(broker.without_background().with_deadline(deadline), &store, SandboxLimits::default(), code)?;
-            apply_exec_meter(&mut out, 1, cfg.deadline_ms, airlock::kv::CONTEXT_HIGH_WATER_CHARS);
+            apply_exec_meter(&mut out, 1, cfg.deadline_ms, airlock::context::DEFAULT_WINDOW);
             outln!("{}", serde_json::to_string_pretty(&airlock::session::render_ledger_value(&out))?);
             if out.error.is_some() { std::process::exit(2); }
             Ok(())

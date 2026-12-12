@@ -25,6 +25,8 @@ pub struct ContextEntry {
     #[serde(default)]
     pub replacement: Option<String>,
     pub kv_key: String,
+    #[serde(skip)]
+    has_plan: bool,
 }
 
 fn brief(text: &str) -> String {
@@ -94,9 +96,14 @@ impl ContextManager {
         let mut replacements = BTreeMap::new();
         for event in events
             .iter()
-            .filter(|e| matches!(e.kind.as_str(), "tool" | "masking"))
+            .filter(|e| matches!(e.kind.as_str(), "tool" | "masking" | "compaction"))
         {
             let data = &event.data;
+            if event.kind == "compaction" {
+                let count = data["tools"].as_u64().unwrap_or(0) as usize;
+                entries.drain(..count.min(entries.len()));
+                continue;
+            }
             if let Some(changes) = data["pruned"].as_object() {
                 for (id, replacement) in changes {
                     if let Some(text) = replacement.as_str() {
@@ -149,6 +156,12 @@ impl ContextManager {
         })
     }
 
+    pub(crate) fn retire(&self, count: usize) {
+        let mut state = self.state.lock().unwrap();
+        let count = count.min(state.entries.len());
+        state.entries.drain(..count);
+    }
+
     pub(crate) fn take_changes(&self) -> BTreeMap<String, String> {
         std::mem::take(&mut self.state.lock().unwrap().pending)
     }
@@ -199,6 +212,7 @@ impl ContextManager {
             pruned: false,
             replacement: None,
             kv_key: format!("context/t{turn}"),
+            has_plan: result["plan"].is_string(),
         }
     }
 
@@ -250,7 +264,11 @@ impl ContextManager {
         let mut state = self.state.lock().unwrap();
         let State { entries, pending } = &mut *state;
         let mut candidates = Vec::new();
+        let plan = entries.iter().rposition(|e| e.has_plan);
         for (i, entry) in entries.iter().enumerate() {
+            if Some(i) == plan {
+                continue;
+            }
             if !entry.eligible(entries.len() - i - 1)
                 || ids.is_some_and(|set| !set.contains(entry.id.as_str()))
             {

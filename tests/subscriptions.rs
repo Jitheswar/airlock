@@ -71,9 +71,10 @@ fn subscription_sign_in_and_turn_ignore_api_credentials() {
         &launcher,
         r#"#!/bin/sh
 test -z "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_BASE_URL" || exit 11
-if test "$*" = 'auth login --claudeai'; then exit 0; fi
-if test "$*" = 'auth status --json'; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
+if test "$*" = 'auth login --claudeai'; then test -z "$DISABLE_AUTO_COMPACT"; exit $?; fi
+if test "$*" = 'auth status --json'; then test -z "$DISABLE_AUTO_COMPACT" || exit 18; echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
 test "$1" = --print || exit 12
+test "$DISABLE_AUTO_COMPACT" = 1 || exit 19
 case "$*" in *"--model opus --effort max") ;; *) exit 14 ;; esac
 grep -q 'hello fixture' || exit 13
 echo '{"structured_output":{"action":"reply","content":"Subscription reply"}}'
@@ -83,6 +84,7 @@ echo '{"structured_output":{"action":"reply","content":"Subscription reply"}}'
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_airlock"));
     cmd.current_dir(root.path())
+        .env_remove("DISABLE_AUTO_COMPACT")
         .env("XDG_CONFIG_HOME", root.path())
         .env(
             "PATH",
@@ -252,6 +254,7 @@ case "$*" in
     exit 0 ;;
 esac
 test "$1" = exec
+case "$*" in *"model_post_turn_compact_threshold_percent=0"*) ;; *) exit 23 ;; esac
 case "$*" in *"--ignore-user-config"*"--ephemeral"*"--sandbox read-only"*"--json"*"agents.enabled=false"*"features.sleep_tool=false"*"skills.include_instructions=false"*"--output-schema"*"--disable shell_tool"*) ;; *) exit 21 ;; esac
 if [ -n "$EXPECTED_EFFORT" ]; then
     case "$*" in *"model_reasoning_effort=\"$EXPECTED_EFFORT\""*) ;; *) exit 24 ;; esac

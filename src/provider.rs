@@ -240,6 +240,8 @@ pub struct CompleteOpts {
     pub speed: Option<Speed>,
     pub deadline: Option<Instant>,
     pub routed_effort: Option<Effort>,
+    pub managed_context: bool,
+    pub max_output_tokens: Option<u32>,
     pub cancel: crate::CancellationToken,
 }
 
@@ -275,6 +277,23 @@ impl ProviderChain {
             Some(ep) => self.profile_for(&ep.model),
             None => ModelProfile::tier_default(""),
         }
+    }
+    // A fallback must be able to accept the same transcript as the primary.
+    pub(crate) fn context_window(&self) -> usize {
+        use crate::bridge::Vendor;
+        let catalog = crate::catalog::Catalog::load();
+        let window = |provider: &str, model: &str| {
+            let limit = catalog.context_window(provider, model);
+            self.profile_for(model).context_window.map_or(limit, |size| size.min(limit))
+        };
+        if let Some(sub) = &self.subscription {
+            let provider = match sub.vendor {
+                Vendor::Codex => "openai", Vendor::Claude => "anthropic", Vendor::Gemini => "gemini",
+            };
+            return window(provider, sub.model.as_deref().unwrap_or_default());
+        }
+        self.endpoints.iter().map(|ep| window(&ep.provider, &ep.model)).min()
+            .unwrap_or(crate::context::DEFAULT_WINDOW)
     }
     /// Capability matrix of the primary endpoint — drives safe routing dials.
     pub fn primary_caps(&self) -> ProviderCapabilities {
@@ -322,7 +341,7 @@ impl ProviderChain {
             let caps = ep.caps;
             let wire = CompileOpts {
                 model: ep.model.clone(), effort, thinking_mode,
-                tool_signatures: signatures.to_vec(), max_tokens: 8192, caps,
+                tool_signatures: signatures.to_vec(), max_tokens: opts.max_output_tokens.unwrap_or(8192), caps,
                 speed: opts.speed.unwrap_or_default(),
             };
             let body = compile(ep.kind, msgs, &wire);

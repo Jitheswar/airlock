@@ -464,7 +464,7 @@ impl Sandbox {
                     host_result((|| {
                         sh.charge(key.len(), 1024)?;
                         sh.charge(value.len(), MIB)?;
-                        if ["context/", "mask/", "spill/"].iter().any(|prefix| key.starts_with(prefix)) {
+                        if ["context/", "mask/", "spill/", "history/"].iter().any(|prefix| key.starts_with(prefix)) {
                             return Err(crate::ToolError::new("validation", format!("reserved KV key {key:?}")));
                         }
                         let mut value = serde_json::from_str(&value)
