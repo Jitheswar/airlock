@@ -1,5 +1,45 @@
 //! Local model choices. Opening a picker never sends credentials to a model-list endpoint.
-use super::{provider, provider_configured, subscription_of_spec, Vault, VENDORS};
+use super::{provider, provider_configured, subscription_of_spec, Vault, Vendor, VENDORS};
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum Refresh {
+    Public,
+    Codex,
+    Gemini,
+}
+
+impl Refresh {
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::Public => "Models.dev",
+            Self::Codex => "Codex CLI",
+            Self::Gemini => "Antigravity CLI",
+        }
+    }
+
+    pub fn run(self) -> anyhow::Result<String> {
+        use airlock::catalog::{refresh_subscription, Catalog};
+        let count = match self {
+            Self::Public => Catalog::refresh(),
+            Self::Codex => refresh_subscription(Vendor::Codex),
+            Self::Gemini => refresh_subscription(Vendor::Gemini),
+        }?;
+        let unit = if count == 1 { "model ID" } else { "model IDs" };
+        Ok(format!("Updated {count} {unit} from {}", self.source()))
+    }
+
+    pub fn command(text: &str) -> Option<anyhow::Result<Self>> {
+        let mut parts = text.split_whitespace();
+        if !matches!(parts.next()?, "/model" | "/models") || parts.next()? != "refresh" {
+            return None;
+        }
+        let parsed = <Self as clap::ValueEnum>::from_str(parts.next().unwrap_or("public"), false);
+        Some(match (parsed, parts.next()) {
+            (Ok(source), None) => Ok(source),
+            _ => Err(anyhow::anyhow!("Use /models refresh [public|codex|gemini]")),
+        })
+    }
+}
 
 pub fn split(spec: &str) -> (&str, &str) {
     if let Some(rest) = spec.strip_prefix("sub:") {
@@ -161,8 +201,8 @@ pub fn active(providers: &[String], vault: &Vault) -> Option<(String, String)> {
 
 pub fn effort_choices(providers: &[String], vault: &Vault) -> Vec<String> {
     let levels = active(providers, vault).map_or_else(Vec::new, |(id, model)| {
-        if id == "sub:codex" {
-            if let Some(levels) = airlock::catalog::codex_efforts(&model) {
+        if let Some(vendor) = subscription_of_spec(&id) {
+            if let Some(levels) = airlock::catalog::subscription_efforts(vendor, &model) {
                 return levels;
             }
         }

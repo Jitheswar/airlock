@@ -258,6 +258,35 @@ impl Vendor {
         Ok(())
     }
 
+    pub(crate) fn list_models(self, limit: usize) -> TResult<String> {
+        let args: &[&str] = match self {
+            Self::Gemini => &["models"],
+            Self::Codex => &["debug", "models"],
+            Self::Claude => {
+                return Err(ToolError::new(
+                    "models",
+                    "Use the public catalog for Claude Code",
+                ))
+            }
+        };
+        let dir = tempfile::tempdir().map_err(io_error)?;
+        self.check_login(dir.path(), Duration::from_secs(8))?;
+        let mut cmd = self.command(dir.path())?;
+        cmd.args(args).stdin(Stdio::null()).env("NO_COLOR", "1");
+        let out =
+            crate::process::run_bounded(cmd, Duration::from_secs(20), limit).map_err(io_error)?;
+        if out.code != 0 {
+            return Err(ToolError::new(
+                "models",
+                format!(
+                    "{} could not list models. Check your sign-in and CLI version.",
+                    self.binary()
+                ),
+            ));
+        }
+        Ok(out.stdout)
+    }
+
     fn inference(self, dir: &Path) -> TResult<Command> {
         let mut cmd = self.command(dir)?;
         match self {

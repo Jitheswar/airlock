@@ -441,3 +441,86 @@ fn codex_picker_respects_model_efforts_without_enabling_autonomous_cli_modes() {
         assert_eq!(out.trim(), format!("Effort auto · available {expected}"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn explicit_cli_refresh_keeps_only_model_ids_and_levels_and_preserves_good_lists() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let root = tempfile::tempdir().unwrap();
+    for cli in ["codex", "agy"] {
+        let path = root.path().join(cli);
+        std::fs::write(&path, r#"#!/bin/sh
+test -z "$GEMINI_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY" || exit 10
+test "$PWD" != "$WORKSPACE" || exit 11
+test -z "$FAIL_AUTH" || exit 12
+case "$*" in
+    "login status") echo 'Logged in using ChatGPT' >&2; exit 0;;
+    "login --status") exit 0;;
+esac
+test -z "$FAIL_FETCH" || { echo account-secret; exit 0; }
+case "$*" in
+    "debug models") echo '{"identity":"account-secret","models":[{"visibility":"list","slug":"future-codex","base_instructions":"account-secret","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}]}' ;;
+    "models") printf 'Fetching available models...\naccount-secret\nGemini (gemini-9-example-low)\ngemini-9-example-high\n';;
+    *) exit 13;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let airlock = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_airlock"));
+        cmd.current_dir(root.path())
+            .env("XDG_CONFIG_HOME", root.path())
+            .env("WORKSPACE", root.path())
+            .env("CODEX_HOME", root.path())
+            .env("PATH", root.path())
+            .env("OPENAI_API_KEY", "fixture")
+            .env("GEMINI_API_KEY", "fixture");
+        cmd
+    };
+    for (vendor, model) in [("codex", "future-codex"), ("gemini", "gemini-9-example")] {
+        let args = ["models", "--refresh", vendor];
+        let result = airlock().args(args).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            stdout
+                .lines()
+                .any(|l| l.split_whitespace().eq([model, &format!("sub:{vendor}")])),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("account-secret"));
+        let cache = root
+            .path()
+            .join("airlock")
+            .join(format!("models-{vendor}.json"));
+        let valid = std::fs::read_to_string(&cache).unwrap();
+        assert!(!valid.contains("account-secret"));
+        for fail in ["FAIL_AUTH", "FAIL_FETCH"] {
+            let result = airlock().args(args).env(fail, "1").output().unwrap();
+            assert!(!result.status.success());
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("account-secret"));
+            assert_eq!(std::fs::read_to_string(&cache).unwrap(), valid);
+        }
+        let mut child = airlock()
+            .args(["--provider", &format!("sub:{vendor}:{model}"), "repl"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "/models refresh {vendor}\n/effort\n/quit"
+        )
+        .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            stdout.contains("Updated 1 model ID from")
+                && stdout.contains("available auto, low, high"),
+            "{stdout}"
+        );
+    }
+}

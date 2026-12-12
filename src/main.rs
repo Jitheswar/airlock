@@ -98,9 +98,9 @@ enum Cmd {
     Providers,
     /// List models for configured providers
     Models {
-        /// Fetch current public model IDs from Models.dev without sending credentials
-        #[arg(long)]
-        refresh: bool,
+        /// Refresh Models.dev (default) or request the signed-in CLI's models
+        #[arg(long, num_args = 0..=1, default_missing_value = "public", value_name = "SOURCE")]
+        refresh: Option<models::Refresh>,
         /// Include providers without credentials
         #[arg(long)]
         all: bool,
@@ -388,9 +388,8 @@ fn run() -> anyhow::Result<()> {
         }
         Some(Cmd::Bench { .. }) => bench_cmd(&root, &cli, &vault),
         Some(Cmd::Models { all, refresh }) => {
-            if *refresh {
-                let count = airlock::catalog::Catalog::refresh()?;
-                eprintln!("Updated {count} model IDs from Models.dev");
+            if let Some(source) = refresh {
+                eprintln!("{}", source.run()?);
             }
             models::print(&cli.providers, &vault, *all);
             Ok(())

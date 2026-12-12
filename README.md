@@ -88,6 +88,8 @@ Use `/model` or `/models` to choose a model. Type a model name to filter the pic
 
 Use `airlock models --refresh` or `/models refresh` to update the API list from [Models.dev](https://models.dev/). This public request sends no API keys, account details, prompts or project files. Airlock keeps only model IDs with text and tool support. A failed download leaves the last list intact. The release includes an [offline list](data/models.json) under the [Models.dev license](data/LICENSE.models.dev).
 
+For an account-specific refresh, run `airlock models --refresh codex` or `airlock models --refresh gemini`. Inside a session use `/models refresh codex` or `/models refresh gemini`. These commands require a subscription login. They ask the corresponding CLI for available models and save only model IDs and supported effort levels. Claude Code uses aliases and the public Claude list.
+
 Subscription CLIs receive a text transcript in a temporary directory with native workspace tools restricted. They return a reply or request one Airlock `exec` call. Airlock handles approvals, workspace policy, snapshots, context pruning and the turn limit, just as it does for API sessions.
 
 ### Reasoning effort

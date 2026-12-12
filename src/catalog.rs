@@ -1,5 +1,8 @@
 //! Public model IDs for local, zero-request pickers. Only an explicit refresh
 //! contacts Models.dev. Never import endpoints, auth settings or commands.
+mod subscription;
+pub use subscription::{refresh_subscription, subscription_efforts};
+
 use crate::bridge::Vendor;
 use crate::provider::{catalogue, Vault};
 use anyhow::{ensure, Context};
@@ -62,77 +65,6 @@ fn bounded(mut reader: impl Read, limit: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Read just the picker fields. The rest of the CLI cache can include
-/// account details, model instructions and feature configuration.
-#[derive(Deserialize)]
-struct CodexModel {
-    slug: String,
-    #[serde(default)]
-    visibility: String,
-    supported_reasoning_levels: Option<Vec<CodexLevel>>,
-}
-
-#[derive(Deserialize)]
-struct CodexLevel {
-    effort: String,
-}
-
-impl CodexModel {
-    fn efforts(self) -> Option<Vec<crate::ir::Effort>> {
-        let mut levels: Vec<_> = self
-            .supported_reasoning_levels?
-            .into_iter()
-            .filter_map(|level| crate::ir::Effort::parse(&level.effort))
-            .collect();
-        levels.sort_unstable();
-        levels.dedup();
-        Some(levels)
-    }
-}
-
-fn codex_home() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|p| p.join(".codex")))
-        .filter(|p| p.is_absolute())
-}
-
-fn codex_models(home: &Path) -> Option<Vec<CodexModel>> {
-    #[derive(Deserialize)]
-    struct Cache {
-        models: Vec<CodexModel>,
-    }
-    let file = std::fs::File::open(home.join("models_cache.json")).ok()?;
-    let bytes = bounded(file, 4 * 1024 * 1024).ok()?;
-    let cache: Cache = serde_json::from_slice(&bytes).ok()?;
-    let mut models = Vec::<CodexModel>::new();
-    for m in cache.models {
-        if m.visibility == "list"
-            && safe_id("codex", &m.slug)
-            && !models.iter().any(|other| other.slug == m.slug)
-        {
-            models.push(m);
-            if models.len() == 128 {
-                break;
-            }
-        }
-    }
-    (!models.is_empty()).then_some(models)
-}
-
-/// None means this CLI has no metadata for the model. An explicit empty
-/// list means no manual level is supported, so only auto is appropriate.
-pub fn codex_efforts(model: &str) -> Option<Vec<crate::ir::Effort>> {
-    if model == "default" {
-        return None;
-    }
-    codex_models(&codex_home()?)?
-        .into_iter()
-        .find(|m| m.slug == model)?
-        .efforts()
-}
-
 impl Catalog {
     pub fn models(&self, id: &str) -> &[String] {
         self.0.get(id).map_or(&[], Vec::as_slice)
@@ -140,6 +72,13 @@ impl Catalog {
 
     pub fn subscription_models(&self, vendor: Vendor) -> Vec<String> {
         let mut models = Vec::new();
+        if vendor != Vendor::Claude {
+            models.push("default".into());
+            if let Some(rows) = subscription::load(vendor) {
+                models.extend(rows.into_iter().map(|m| m.slug));
+                return models;
+            }
+        }
         match vendor {
             Vendor::Claude => {
                 models.extend(["sonnet", "opus", "haiku"].map(String::from));
@@ -151,23 +90,17 @@ impl Catalog {
                 );
             }
             Vendor::Codex => {
-                models.push("default".into());
-                if let Some(rows) = codex_home().as_deref().and_then(codex_models) {
-                    models.extend(rows.into_iter().map(|m| m.slug));
-                } else {
-                    models.extend(
-                        self.models("openai")
-                            .iter()
-                            .filter(|id| {
-                                (id.starts_with("gpt-6") || id.contains("-codex"))
-                                    && !id.ends_with("-healthcare")
-                            })
-                            .cloned(),
-                    );
-                }
+                models.extend(
+                    self.models("openai")
+                        .iter()
+                        .filter(|id| {
+                            (id.starts_with("gpt-6") || id.contains("-codex"))
+                                && !id.ends_with("-healthcare")
+                        })
+                        .cloned(),
+                );
             }
             Vendor::Gemini => {
-                models.push("default".into());
                 models.extend(
                     self.models("gemini")
                         .iter()
@@ -284,26 +217,6 @@ impl Catalog {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn codex_cache_lists_only_safe_visible_subscriptions() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("models_cache.json");
-        assert!(codex_models(dir.path()).is_none());
-        let models = json!({"models":[
-            {"slug":"future-model","visibility":"list"},
-            {"slug":"future-model","visibility":"list"},
-            {"slug":"hidden","visibility":"hide"},
-            {"slug":"--config","visibility":"list"},
-            {"slug":"key:other-host","visibility":"list"}
-        ]});
-        std::fs::write(&path, models.to_string()).unwrap();
-        let rows = codex_models(dir.path()).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].slug, "future-model");
-        std::fs::write(&path, "{").unwrap();
-        assert!(codex_models(dir.path()).is_none());
-    }
 
     #[test]
     fn bundled_ids_are_valid() {

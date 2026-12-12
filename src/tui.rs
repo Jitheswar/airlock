@@ -18,7 +18,7 @@ enum Update {
     Tool(String, String),
     Approval(HitlRequest, Sender<bool>),
     Finished(anyhow::Result<String>),
-    ModelsRefreshed(anyhow::Result<usize>),
+    ModelsRefreshed(anyhow::Result<String>),
 }
 
 enum Entry {
@@ -160,10 +160,9 @@ impl Screen {
             Update::ModelsRefreshed(result) => {
                 self.refreshing = false;
                 match result {
-                    Ok(count) => self.message(
-                        "Models",
-                        format!("Updated {count} model IDs. Use /models to choose one."),
-                    ),
+                    Ok(message) => {
+                        self.message("Models", format!("{message}. Use /models to choose one."))
+                    }
                     Err(error) => self.message(
                         "Models",
                         format!("Refresh failed. Kept the existing list. {error}"),
@@ -603,6 +602,12 @@ fn event_loop(
     let mut elapsed = None;
     loop {
         for update in rx.try_iter() {
+            if matches!(update, Update::ModelsRefreshed(Ok(_)))
+                && models::reset_unsupported(&mut cfg, &providers, vault)
+            {
+                screen.message("Effort", "Reset to auto for this model");
+                model = model_label(&providers, vault, &cfg);
+            }
             screen.update(update);
             dirty = true;
         }
@@ -763,20 +768,27 @@ fn event_loop(
                         screen.scroll = None;
                     }
                     "/" | "/help" => screen.input = "/".into(),
-                    "/models refresh" | "/model refresh" => {
-                        if !screen.refreshing {
-                            screen.refreshing = true;
-                            screen
-                                .message("Models", "Fetching the public catalog from Models.dev…");
-                            let sender = tx.clone();
-                            std::thread::spawn(move || {
-                                let _ = sender.send(Update::ModelsRefreshed(
-                                    airlock::catalog::Catalog::refresh(),
-                                ));
-                            });
-                        }
-                    }
                     text if text.starts_with('/') => {
+                        if let Some(source) = models::Refresh::command(text) {
+                            match source {
+                                Err(error) => screen.message("Models", error.to_string()),
+                                Ok(_) if screen.refreshing => {
+                                    screen.message("Models", "Refresh in progress")
+                                }
+                                Ok(source) => {
+                                    screen.refreshing = true;
+                                    screen.message(
+                                        "Models",
+                                        format!("Fetching models from {}…", source.source()),
+                                    );
+                                    let sender = tx.clone();
+                                    std::thread::spawn(move || {
+                                        let _ = sender.send(Update::ModelsRefreshed(source.run()));
+                                    });
+                                }
+                            }
+                            continue;
+                        }
                         // Hand the real terminal to the vendor for browser sign-in.
                         let mut selection = None;
                         if let Some(("/login", arg)) = text.split_once(char::is_whitespace) {

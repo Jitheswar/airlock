@@ -81,8 +81,8 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "model",
-        "/model [provider[:model]]",
-        "list or switch models for connected providers",
+        "/model [provider:model]",
+        "list or switch models, or /models refresh [public|codex|gemini]",
     ),
     (
         "effort",
@@ -179,7 +179,14 @@ fn slash_complete(
     }
     let (cmd, frag) = rest.split_once(' ').unwrap();
     let start = upto.len() - frag.len();
-    let items: Vec<String> = completion_items(root, providers, cmd);
+    let mut items = if matches!(cmd, "model" | "models") && frag.starts_with("refresh") {
+        Vec::new()
+    } else {
+        completion_items(root, providers, cmd)
+    };
+    if matches!(cmd, "model" | "models") {
+        items.extend(["refresh", "refresh codex", "refresh gemini"].map(String::from));
+    }
     let cands = items
         .into_iter()
         .filter(|i| {
@@ -299,6 +306,20 @@ pub(super) fn run(
         }
 
         if let Some(rest) = input.strip_prefix('/') {
+            if let Some(source) = models::Refresh::command(input) {
+                match source.and_then(models::Refresh::run) {
+                    Ok(message) => {
+                        outln!("{message}. Use /models to choose one.");
+                        if models::reset_unsupported(&mut cfg, &providers, vault) {
+                            outln!("Effort → auto");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Model refresh failed. Kept the existing list. {error}")
+                    }
+                }
+                continue;
+            }
             let mut parts = rest.splitn(2, ' ');
             let cmd = parts.next().unwrap_or("");
             let arg = parts.next().unwrap_or("").trim();
@@ -353,16 +374,6 @@ pub(super) fn run(
                     }
                     Err(error) => eprintln!("{error}"),
                 },
-                "model" | "models" if arg == "refresh" => {
-                    match airlock::catalog::Catalog::refresh() {
-                        Ok(count) => {
-                            outln!("Updated {count} model IDs. Use /models to choose one.")
-                        }
-                        Err(error) => {
-                            eprintln!("Model refresh failed. Kept the existing list. {error}")
-                        }
-                    }
-                }
                 "model" | "models" => {
                     if arg.is_empty() {
                         outln!(
@@ -526,6 +537,9 @@ mod tests {
         let (_, cands) = super::slash_complete(&dir, &[], "/mo");
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].replacement, "model");
+        let (_, cands) = super::slash_complete(&dir, &[], "/models refresh ge");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].replacement, "refresh gemini");
         // provider args
         let (start, cands) = super::slash_complete(&dir, &[], "/login an");
         assert_eq!(start, 7);
