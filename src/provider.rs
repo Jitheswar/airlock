@@ -348,6 +348,14 @@ impl ProviderChain {
                             }
                         }
                     } else {
+                        // An explicit fallback chain still advances immediately.
+                        // A single endpoint can retry at its own reset, even
+                        // when it is sooner than the usual cooldown.
+                        if status == 429 && self.endpoints.len() == 1 {
+                            if let Some(limit) = crate::usage_limit::http_limit(&parsed) {
+                                return Err(limit.error());
+                            }
+                        }
                         let error = response_error(&ep.provider, status, &raw);
                         if !error.retryable { return Err(error); }
                         self.cool(idx, if status == 429 { 30 } else { 10 });
@@ -581,7 +589,7 @@ mod tests {
     #[test]
     fn failover_on_429_to_next_endpoint() {
         let mock = std::sync::Arc::new(SeqMock { calls: Mutex::new(vec![]), plan: vec![
-            (429, json!({"error":"slow down"})),
+            (429, json!({"error":{"type":"rate_limit_error"},"retry_after":"1"})),
             (200, json!({"choices":[{"message":{"content":"hello","tool_calls":[]}}]})),
         ]});
         let chain = ProviderChain::with_transport(vec![ep("openai", "https://a/v1", "m1"), ep("grok", "https://b/v1", "m2")], mock);
@@ -592,6 +600,19 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].status, 429);
         assert!(chain.is_cooling(0));
+    }
+    #[test]
+    fn single_provider_can_retry_after_a_short_reset() {
+        let mock = std::sync::Arc::new(SeqMock { calls: Mutex::new(vec![]), plan: vec![
+            (429, json!({"error":{"type":"rate_limit_error","message":"private"},"retry_after":"1"})),
+            (200, json!({"choices":[{"message":{"content":"ok"}}]})),
+        ]});
+        let chain = ProviderChain::with_transport(vec![ep("openai", "https://a/v1", "m")], mock);
+        let error = chain.complete(&[], &[], Default::default()).unwrap_err();
+        assert!(!error.to_value().to_string().contains("private"));
+        assert!(crate::usage_limit::UsageLimit::from_error(&error).unwrap().reset_at.is_some());
+        assert!(!chain.is_cooling(0));
+        assert_eq!(chain.complete(&[], &[], Default::default()).unwrap().message.text_only(), "ok");
     }
     #[test]
     fn failover_exhaustion_is_retryable() {

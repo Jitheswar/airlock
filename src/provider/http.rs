@@ -232,6 +232,10 @@ impl HttpTransport for ReqwestTransport {
             ));
         }
         let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .cloned();
         let sse = response.status().is_success()
             && response
                 .headers()
@@ -244,7 +248,7 @@ impl HttpTransport for ReqwestTransport {
             runtime,
             cancel,
         };
-        let result = if let Some((kind, on_text)) = stream.filter(|_| sse) {
+        let mut result = if let Some((kind, on_text)) = stream.filter(|_| sse) {
             let mut reader = std::io::BufReader::new(body).take(MAX_RESPONSE_BYTES + 1);
             let parsed = crate::provider_stream::read(&mut reader, kind, on_text);
             if reader.limit() == 0 {
@@ -256,6 +260,15 @@ impl HttpTransport for ReqwestTransport {
         };
         if cancel.is_cancelled() {
             return Err(ToolError::cancelled());
+        }
+        if let Ok((429, fields, raw)) = &mut result {
+            *fields = serde_json::from_str::<Value>(raw)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or(Value::Null);
+            if let Some(delay) = retry_after.as_ref().and_then(|value| value.to_str().ok()) {
+                fields["retry_after"] = delay.into();
+            }
         }
         result
     }

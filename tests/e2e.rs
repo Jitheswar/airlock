@@ -573,14 +573,18 @@ fn local_provider_bypasses_environment_proxies() {
 #[test]
 fn provider_errors_keep_instructions_and_never_echo_the_response() {
     let root = tempfile::tempdir().unwrap();
-    let (addr, server) = http_fixture(3, |step, req| {
+    let (addr, server) = http_fixture(5, |step, req| {
         let key = &req.headers["authorization"];
         match step {
             0 => (401, "text/plain", format!("Unrecognized key {key}")),
             1 => (400, "application/json", json!({"error":{
                 "code":"context_length_exceeded","message":format!("input data {key}")
             }}).to_string()),
-            _ => (503, "text/html", format!("<p>{key}</p>")),
+            2 => (503, "text/html", format!("<p>{key}</p>")),
+            3 => (429, "text/plain\r\nRetry-After: 3600", format!("Limit reached {key}")),
+            _ => (429, "application/json\r\nRetry-After: 3600", json!({"error":{
+                "code":"insufficient_quota","message":key
+            }}).to_string()),
         }
     });
     let spec = format!("openai:local:http://{addr}/v1");
@@ -588,6 +592,8 @@ fn provider_errors_keep_instructions_and_never_echo_the_response() {
         ("auth", "HTTP 401. Check the API key"),
         ("context", "HTTP 400. Shorten the prompt"),
         ("transient", "HTTP 503. The provider"),
+        ("reset", "Usage limit reached. Try again at"),
+        ("billing", "HTTP 429. Check the billing limits"),
     ] {
         let result = airlock_cli(root.path()).args(["run", "task", "--session", id, "--provider", &spec])
             .env("OPENAI_API_KEY", "private-fixture-token").output().unwrap();
@@ -599,7 +605,7 @@ fn provider_errors_keep_instructions_and_never_echo_the_response() {
             assert!(output.contains(expected), "{output}");
             assert!(!output.contains("private-fixture-token"));
         }
-        assert_eq!(events.last().unwrap().data["retryable"], id == "transient");
+        assert_eq!(events.last().unwrap().data["retryable"], matches!(id, "transient" | "billing"));
     }
     server.join().unwrap();
 }

@@ -82,9 +82,90 @@ pub(crate) fn after(now: DateTime<Utc>, seconds: i64) -> Option<DateTime<Utc>> {
     now.checked_add_signed(TimeDelta::try_seconds(seconds)?)
 }
 
+// Only called on HTTP 429. A billing failure can use the same status as
+// temporary throttling, even behind a proxy that adds Retry-After.
+pub(crate) fn http_limit(data: &Value) -> Option<UsageLimit> {
+    let error = &data["error"];
+    let reasons = [error["code"].as_str(), error["type"].as_str()];
+    if reasons.iter().flatten().any(|reason| {
+        matches!(
+            *reason,
+            "insufficient_quota"
+                | "credits_required"
+                | "billing_hard_limit_reached"
+                | "invalid_api_key"
+                | "billing_error"
+                | "insufficient_credits"
+        )
+    }) {
+        return None;
+    }
+    let now = Utc::now();
+    let retry = data["retry_after"].as_str().and_then(|value| {
+        if let Ok(seconds) = value.parse() {
+            return after(now, seconds);
+        }
+        let at = DateTime::parse_from_rfc2822(value).ok()?.to_utc();
+        (at > now).then_some(at)
+    });
+    let reset = timestamp(&error["resets_at"], now)
+        .or_else(|| after(now, error["resets_in_seconds"].as_i64()?));
+    let delay = error["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|detail| {
+            let seconds = detail["retryDelay"]
+                .as_str()?
+                .strip_suffix('s')?
+                .parse::<f64>()
+                .ok()?;
+            after(now, seconds.ceil() as i64)
+        })
+        .max();
+    let at = retry.max(reset).max(delay);
+    let known = reasons.iter().flatten().any(|reason| {
+        matches!(
+            *reason,
+            "usage_limit_reached" | "rate_limit_exceeded" | "rate_limit_error"
+        )
+    });
+    (known || at.is_some()).then_some(UsageLimit::new(Window::Other, at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_429_uses_the_later_reset_and_excludes_billing_errors() {
+        let later = Utc::now().timestamp() + 3600;
+        let limit = http_limit(&json!({"retry_after":"15","error":{"resets_at":later}})).unwrap();
+        assert_eq!(limit.reset_at.unwrap().timestamp(), later);
+        let date = DateTime::from_timestamp(later, 0)
+            .unwrap()
+            .format("%a, %d %b %Y %T GMT")
+            .to_string();
+        assert_eq!(http_limit(&json!({"retry_after":date})), Some(limit));
+        assert!(
+            http_limit(&json!({"error":{"details":[{"retryDelay":"20.5s"}]}}))
+                .unwrap()
+                .reset_at
+                .is_some()
+        );
+        assert!(http_limit(&json!({"error":{"type":"usage_limit_reached"}}))
+            .unwrap()
+            .reset_at
+            .is_none());
+        assert!(http_limit(
+            &json!({"error":{"type":"insufficient_quota","code":"other"},"retry_after":"45"})
+        )
+        .is_none());
+        assert!(
+            http_limit(&json!({"error":{"message":"rate_limit_error"},"retry_after":"-1"}))
+                .is_none()
+        );
+    }
 
     #[test]
     fn provider_times_are_unambiguous_and_in_the_future() {
