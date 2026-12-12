@@ -312,6 +312,7 @@ fn ensure_provider_interactive(vault: &Vault, providers: &mut Vec<String>) -> bo
 /// Resolved run-wide configuration shared by one-shot, resume, and REPL turns.
 #[derive(Clone)]
 struct RunConfig {
+    cancel: airlock::CancellationToken,
     hitl: String,
     deadline_ms: u64,
     boundary: Boundary,
@@ -356,6 +357,7 @@ fn build_run_config(root: &Path, cli: &Cli) -> anyhow::Result<RunConfig> {
         eprintln!("Workspace configuration skipped. Trust {} with airlock trust to load it.", root.display());
     }
     Ok(RunConfig {
+        cancel: Default::default(),
         hitl: cli.hitl.clone(),
         deadline_ms: cli.deadline_secs.saturating_mul(1000),
         boundary: cli.boundary,
@@ -632,7 +634,8 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
         chain_for(providers, vault, &cfg.profiles).map_err(|e| anyhow::anyhow!(e))?
     };
     let broker = Broker::new(root.to_path_buf(), approver)
-        .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
+        .with_boundary(cfg.boundary).with_policy(cfg.policy.clone())
+        .with_cancellation(cfg.cancel.clone());
     install_agent_runner(&broker, chain.fast_chain(), SandboxLimits::default(), store.kv());
     let profile = chain.primary_profile();
     let caps = chain.primary_caps();

@@ -46,13 +46,20 @@ struct Picker {
     options: Vec<String>,
 }
 
+struct ActiveTurn {
+    started: Instant,
+    cancel: airlock::CancellationToken,
+}
+
+const CANCELLED: &str = "Turn cancelled. Changes already made are kept.";
+
 #[derive(Default)]
 struct Screen {
     response: String,
     meter: Option<ResourceMeter>,
     entries: Vec<Entry>,
     input: String,
-    started: Option<Instant>,
+    active: Option<ActiveTurn>,
     approvals: VecDeque<(HitlRequest, Sender<bool>)>,
     allowed: Vec<HitlRequest>,
     approval_scroll: u16,
@@ -134,6 +141,30 @@ fn markdown(text: &str) -> Vec<Line<'static>> {
 }
 
 impl Screen {
+    fn begin_turn(&mut self, cancel: airlock::CancellationToken) {
+        self.active = Some(ActiveTurn {
+            started: Instant::now(),
+            cancel,
+        });
+    }
+
+    fn stopping(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|turn| turn.cancel.is_cancelled())
+    }
+
+    fn cancel_turn(&mut self) {
+        let Some(turn) = &self.active else { return };
+        turn.cancel.cancel();
+        for (_, reply) in self.approvals.drain(..) {
+            let _ = reply.send(false);
+        }
+        self.editing_approval = false;
+        self.approval_scroll = 0;
+        self.scroll = None;
+    }
+
     fn message(&mut self, label: &'static str, text: impl Into<String>) {
         self.entries.push(Entry::Text(label, text.into()));
     }
@@ -151,7 +182,9 @@ impl Screen {
             Update::Meter(meter) => self.meter = Some(meter),
             Update::Tool(label, detail) => self.entries.push(Entry::Tool { label, detail }),
             Update::Approval(request, reply) => {
-                if self.allowed.contains(&request) {
+                if self.stopping() {
+                    let _ = reply.send(false);
+                } else if self.allowed.contains(&request) {
                     let _ = reply.send(true);
                 } else {
                     self.approvals.push_back((request, reply));
@@ -170,10 +203,17 @@ impl Screen {
                 }
             }
             Update::Finished(result) => {
-                self.started = None;
+                self.active = None;
                 self.response.clear();
                 match result {
                     Ok(text) => self.message("Airlock", text),
+                    Err(error)
+                        if error
+                            .downcast_ref::<airlock::ToolError>()
+                            .is_some_and(|e| e.code == "cancelled") =>
+                    {
+                        self.message("Airlock", CANCELLED)
+                    }
                     Err(error) => self.message("Error", error.to_string()),
                 }
             }
@@ -406,8 +446,10 @@ impl Screen {
             &picker_title
         } else if self.editing_approval {
             " Steer instead "
-        } else if self.started.is_some() {
-            " Steer "
+        } else if self.stopping() {
+            " Stopping… "
+        } else if self.active.is_some() {
+            " Steer · Ctrl+C stop "
         } else {
             " Prompt "
         };
@@ -426,10 +468,11 @@ impl Screen {
                 .block(Block::bordered().title(title)),
             input,
         );
-        let activity = self.started.map_or_else(
-            || "Ready".to_owned(),
-            |t| format!("Working · {}s", t.elapsed().as_secs()),
-        );
+        let activity = match &self.active {
+            None => "Ready".to_owned(),
+            Some(_) if self.stopping() => "Stopping…".to_owned(),
+            Some(turn) => format!("Working · {}s", turn.started.elapsed().as_secs()),
+        };
         let numbers = self.meter.as_ref().map_or_else(
             || "ctx — · cache — · cost —".to_owned(),
             |meter| {
@@ -443,21 +486,30 @@ impl Screen {
                 format!("ctx {ctx}% · cache {cache} · {cost}")
             },
         );
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    if self.full_access {
-                        "FULL ACCESS · "
-                    } else {
-                        ""
-                    },
-                    bold,
-                ),
-                Span::styled(safe(model), bold),
-                Span::raw(format!("  ·  {activity}  ·  {numbers}  ·  Ctrl+P")),
-            ])),
-            footer,
-        );
+        // A long model ID must never hide the access mode or turn state.
+        let width = usize::from(footer.width);
+        let mut status = Line::default();
+        if self.full_access {
+            status.push_span(Span::styled("FULL ACCESS · ", bold));
+        }
+        let model = Span::styled(safe(model), bold);
+        let activity = Span::raw(activity);
+        if status.width() + model.width() + 3 + activity.width() <= width {
+            status.push_span(model);
+            status.push_span(" · ");
+            status.push_span(activity);
+        } else {
+            status.push_span(activity);
+            status.push_span(" · ");
+            status.push_span(model);
+        }
+        for extra in [numbers.as_str(), "Ctrl+P"] {
+            if status.width() + 3 + Span::raw(extra).width() <= width {
+                status.push_span(" · ");
+                status.push_span(extra);
+            }
+        }
+        frame.render_widget(Paragraph::new(status), footer);
         end
     }
 }
@@ -594,6 +646,8 @@ fn event_loop(
     };
     let (tx, rx) = mpsc::channel();
     let mut worker = None::<std::thread::JoinHandle<()>>;
+    let session_cancel = cfg.cancel.clone();
+    let _cancel_on_exit = session_cancel.clone().drop_guard();
     let mut end = 0;
     let mut dirty = true;
     let mut elapsed = None;
@@ -618,7 +672,10 @@ fn event_loop(
                 "turn worker stopped unexpectedly"
             ))));
         }
-        let now = screen.started.map(|start| start.elapsed().as_secs());
+        let now = screen
+            .active
+            .as_ref()
+            .map(|turn| turn.started.elapsed().as_secs());
         if dirty || now != elapsed {
             terminal.draw(|frame| {
                 end = screen.draw(frame, &model);
@@ -659,7 +716,13 @@ fn event_loop(
             continue;
         }
         match key.code {
-            KeyCode::Char('c') if ctrl && screen.started.is_none() => return Ok(()),
+            KeyCode::Char('c') if ctrl && key.kind == KeyEventKind::Press => {
+                if screen.active.is_none() {
+                    return Ok(());
+                }
+                screen.cancel_turn();
+            }
+            KeyCode::Enter if screen.stopping() => {}
             KeyCode::Char('p') if ctrl && screen.approvals.is_empty() && screen.login.is_none() => {
                 screen.picker = None;
                 screen.selected = 0;
@@ -759,7 +822,7 @@ fn event_loop(
                 let input = input.trim();
                 match input {
                     "" => {}
-                    "/quit" if screen.started.is_none() => return Ok(()),
+                    "/quit" if screen.active.is_none() => return Ok(()),
                     "/clear" => {
                         screen.entries.clear();
                         screen.scroll = None;
@@ -789,7 +852,7 @@ fn event_loop(
                         // Hand the real terminal to the vendor for browser sign-in.
                         if let Some(("/login", arg)) = text.split_once(char::is_whitespace) {
                             let spec = login::alias(arg.trim());
-                            if !from_picker && screen.started.is_none() {
+                            if !from_picker && screen.active.is_none() {
                                 if let Some(options) = login::methods(spec) {
                                     screen.picker = Some(Picker {
                                         command: "/login".into(),
@@ -798,7 +861,7 @@ fn event_loop(
                                     continue;
                                 }
                             }
-                            if subscription_of_spec(spec).is_some() && screen.started.is_none() {
+                            if subscription_of_spec(spec).is_some() && screen.active.is_none() {
                                 leave_terminal()?;
                                 let result = login::subscription(vault, spec);
                                 enter_terminal()?;
@@ -832,7 +895,7 @@ fn event_loop(
                             Err(err) => screen.message("Error", err.to_string()),
                         }
                     }
-                    text if screen.started.is_some() => {
+                    text if screen.active.is_some() => {
                         match session_steering(&store).submit_text(text) {
                             Ok(()) => screen.message("Queued steering", text),
                             Err(error) => screen.message("Error", error.to_string()),
@@ -840,7 +903,8 @@ fn event_loop(
                     }
                     text => {
                         screen.message("You", text);
-                        screen.started = Some(Instant::now());
+                        cfg.cancel = session_cancel.child_token();
+                        screen.begin_turn(cfg.cancel.clone());
                         worker = Some(start_turn(
                             root.to_path_buf(),
                             cfg.clone(),
@@ -870,7 +934,7 @@ impl Workspace<'_> {
         let (cmd, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let cmd = if cmd == "/models" { "/model" } else { cmd };
         let arg = arg.trim();
-        if screen.started.is_some() {
+        if screen.active.is_some() {
             anyhow::bail!("Wait for the active turn to finish before running {cmd}.");
         }
         if arg.is_empty() {
@@ -1030,6 +1094,7 @@ fn transcript(store: &SessionStore) -> anyhow::Result<Vec<Entry>> {
         .filter_map(|event| {
             let (label, text) = match event.kind.as_str() {
                 "user" => ("You", event.data["text"].as_str()?.to_owned()),
+                "cancelled" => ("Airlock", CANCELLED.to_owned()),
                 "assistant" => (
                     "Airlock",
                     airlock::ir::Msg::from_value(&event.data["msg"])?.text_only(),
@@ -1189,12 +1254,76 @@ mod tests {
     }
 
     #[test]
+    fn cancel_denies_pending_and_racing_approvals_and_resets_for_the_next_prompt() {
+        let mut screen = Screen::default();
+        let cancel = airlock::CancellationToken::new();
+        screen.begin_turn(cancel.clone());
+        let request = HitlRequest {
+            tool: "sh.run".into(),
+            args_summary: "{}".into(),
+            reason: "network".into(),
+            tainted: false,
+        };
+        let (reply, answer) = mpsc::channel();
+        screen.update(Update::Approval(request.clone(), reply));
+        screen.editing_approval = true;
+        screen.cancel_turn();
+        assert!(!answer.try_recv().unwrap());
+        assert!(cancel.is_cancelled() && screen.stopping());
+        assert!(!screen.editing_approval && screen.approvals.is_empty());
+        screen.allowed.push(request.clone());
+        let (reply, answer) = mpsc::channel();
+        screen.update(Update::Approval(request, reply));
+        assert!(!answer.try_recv().unwrap());
+        screen.update(Update::Finished(Err(airlock::ToolError::new(
+            "cancelled",
+            "Turn cancelled",
+        )
+        .into())));
+        assert!(
+            matches!(screen.entries.last(), Some(Entry::Text("Airlock", text)) if text == CANCELLED)
+        );
+        screen.begin_turn(Default::default());
+        assert!(!screen.stopping());
+    }
+
+    #[test]
+    fn access_and_activity_remain_visible_with_long_model_names() {
+        let mut terminal = Terminal::new(TestBackend::new(32, 9)).unwrap();
+        let mut screen = Screen {
+            full_access: true,
+            ..Screen::default()
+        };
+        screen.begin_turn(Default::default());
+        for expected in ["Working", "Stopping", "Ready"] {
+            let frame = terminal
+                .draw(|frame| {
+                    screen.draw(frame, &"long-model".repeat(10));
+                })
+                .unwrap();
+            let status: String = frame.buffer.content[8 * 32..]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                status.starts_with("FULL ACCESS") && status.contains(expected),
+                "{status}"
+            );
+            if screen.stopping() {
+                screen.update(Update::Finished(Ok("done".into())));
+            } else {
+                screen.cancel_turn();
+            }
+        }
+    }
+
+    #[test]
     fn narrow_view_keeps_approval_and_input_visible() {
         let mut terminal = Terminal::new(TestBackend::new(32, 10)).unwrap();
         let mut screen = Screen::default();
         screen.message("You", "Inspect the project");
         screen.scroll = Some(0);
-        screen.started = Some(Instant::now());
+        screen.begin_turn(Default::default());
         screen.update(Update::Approval(
             HitlRequest {
                 tool: "fs.edit".into(),

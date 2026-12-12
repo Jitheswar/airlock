@@ -117,7 +117,7 @@ Press `/` or Ctrl+P for commands. Type to filter, use the arrow keys to select, 
 | `/login`, `/trust` | Sign in, save a provider key, or load trusted workspace settings |
 | `/status`, `/clear`, `/quit` | Inspect the workspace, clear the view, or exit |
 
-Page Up pauses following, End returns to the latest output, and F2 toggles tool details. During a turn, enter a note to steer the next step. At an approval, press Y to approve, N to deny, A to allow the same action for the session, or E to send a replacement instruction.
+Page Up pauses following, End returns to the latest output, and F2 toggles tool details. During a turn, enter a note to steer the next step. Press **Ctrl+C** to stop the active turn and stay in the session. This dismisses pending approvals and discards unsent steering notes. Already applied changes remain. Press Ctrl+C when idle to exit. At an approval, press Y to approve, N to deny, A to allow the same action for the session, or E to send a replacement instruction.
 
 Use `airlock repl` for a line-oriented session or to feed slash commands through redirected input. Run `/help` there for its command list.
 
