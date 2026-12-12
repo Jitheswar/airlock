@@ -1,5 +1,6 @@
 //! Treat a signed-in vendor CLI as an inference backend. The CLI sees a
 //! temporary working directory and a schema. Only Runner executes tool calls.
+mod failure;
 mod gemini;
 mod limits;
 
@@ -248,6 +249,9 @@ impl Vendor {
             crate::process::OUTPUT_LIMIT,
             cancel,
         )?;
+        if out.code == -1 {
+            return Err(failure::explain(self, &out, None));
+        }
         let correct_account = match self {
             Self::Claude => {
                 let auth: Value = serde_json::from_str(&out.stdout).unwrap_or(Value::Null);
@@ -531,21 +535,13 @@ impl Subscription {
                 "subscription request reached the prompt deadline",
             ));
         }
-        let error = if out.code == 0 {
+        let parse_error = if out.code == 0 {
             match self.vendor.parse(&out.stdout) {
                 Ok(response) => return Ok(response),
-                Err(error) => error,
+                Err(error) => Some(error),
             }
         } else {
-            // Never persist raw CLI stderr: vendors may echo the entire prompt.
-            ToolError::new(
-                "bridge",
-                format!(
-                    "{} exited with code {}. Check your subscription, model and CLI version.",
-                    self.vendor.binary(),
-                    out.code
-                ),
-            )
+            None
         };
         if let Some(mut limit) = limits::rejected(self.vendor, &out.stdout, out.code != 0) {
             // Only ask for metadata after a confirmed rejection. Never poll
@@ -571,7 +567,7 @@ impl Subscription {
             }
             return Err(limit.error());
         }
-        Err(error)
+        Err(failure::explain(self.vendor, &out, parse_error))
     }
 }
 

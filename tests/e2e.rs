@@ -458,6 +458,8 @@ while [ "$#" -ne 0 ]; do
 done
 test "$strict$restricted$schema" = yesyesyes || exit 12
 grep -q 'fixture prompt' || exit 14
+echo '{"type":"assistant","error":"model_not_found","message":"fixture prompt"}'
+echo '{"type":"result","is_error":true,"result":"fixture prompt"}'
 echo "private diagnostic: fixture prompt" >&2
 exit 42
 "#).unwrap();
@@ -468,6 +470,7 @@ exit 42
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(!result.status.success(), "{result:?}");
     assert!(stderr.contains("code 42"), "{stderr}");
+    assert!(stderr.contains("airlock models"), "{stderr}");
     assert!(!stderr.contains("fixture prompt"));
     assert!(result.stdout.is_empty());
     let store = airlock::kv::SessionStore::resume(root.path(), "bridge-test").unwrap();
