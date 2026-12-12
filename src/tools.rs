@@ -627,27 +627,33 @@ impl Broker {
         let (bytes, permissions) = file.read_existing()?;
         let content = std::str::from_utf8(&bytes).map_err(|_| ToolError::new("binary", format!("{path} is not UTF-8 text")))?;
         self.check_stale(&key, &path, &bytes)?;
-        let occ: Vec<usize> = content.match_indices(&search).map(|(i, _)| i).collect();
-        if occ.len() != 1 {
-            let mut details = BTreeMap::new();
-            details.insert("occurrences".into(), json!(occ.len()));
-            if content.contains("PRIVATE KEY-----") {
-                // Even a single context line could be part of a private key.
-            } else if occ.len() > 1 {
-                let lines: Vec<Value> = occ.iter().map(|&pos| {
-                    let line_no = content[..pos].matches('\n').count() + 1;
-                    let line = content.lines().nth(line_no - 1).unwrap_or("");
-                    json!({"line": line_no, "preview": truncate(&crate::security::redact(line), 160)})
-                }).collect();
-                details.insert("occurrences_lines".into(), Value::Array(lines));
-            } else {
-                details.insert("nearest_lines".into(), nearest_lines(content, &search));
+        let mut matches = content.match_indices(&search).map(|(i, _)| i);
+        let sample: Vec<_> = matches.by_ref().take(5).collect();
+        if sample.len() != 1 {
+            let count = sample.len() + matches.count();
+            let mut details = json!({"occurrences": count});
+            // Even one line of context can expose part of a private key.
+            if !content.contains("PRIVATE KEY-----") {
+                if sample.is_empty() {
+                    details["nearest_lines"] = nearest_lines(content, &search);
+                } else {
+                    let mut lines = Vec::new();
+                    for pos in sample {
+                        let n = content[..pos].matches('\n').count() + 1;
+                        if lines.last().is_some_and(|v: &Value| v["line"] == n) { continue; }
+                        let line = content.lines().nth(n - 1).unwrap_or("");
+                        lines.push(line_preview(n, line));
+                    }
+                    details["occurrences_lines"] = Value::Array(lines);
+                }
             }
             return Err(ToolError::new("edit_no_unique_match",
-                format!("fs.edit: search occurs {} time(s) in {path}; needs exactly 1", occ.len()))
-                .with_detail("details", Value::Object(details.into_iter().collect())));
+                format!("fs.edit: search occurs {count} time(s) in {path}. Include enough context for one match."))
+                .with_detail("details", details));
         }
-        let new_content = format!("{}{}{}", &content[..occ[0]], replace, &content[occ[0] + search.len()..]);
+        let pos = sample[0];
+        let new_content = format!("{}{}{}", &content[..pos], replace, &content[pos + search.len()..]);
+        self.ensure_active()?;
         file.write(new_content.as_bytes(), Some(permissions))?;
         let hash = crate::kv::content_hash(new_content.as_bytes());
         self.inner.reads.record(&key, &hash)?;
@@ -655,9 +661,11 @@ impl Broker {
     }
     fn fs_glob(&self, args: &Value) -> TResult<Value> {
         let pattern = req_str(args, "pattern")?;
+        if pattern.len() > 4096 { return Err(ToolError::new("validation", "Use a pattern under 4 KiB.")); }
         let root = self.inner.workspace.clone()?;
         let mut matches = Vec::new();
         root.files(Path::new(""), |relative| {
+            self.ensure_active()?;
             let path = slash_path(relative);
             if glob_match(&pattern, &path) { matches.push(path); }
             Ok(matches.len() < 1000)
@@ -667,7 +675,8 @@ impl Broker {
 
     fn fs_grep(&self, args: &Value) -> TResult<Value> {
         let pattern = req_str(args, "pattern")?;
-        let regex = regex::Regex::new(&pattern).map_err(|e| ToolError::new("validation", format!("bad regex: {e}")))?;
+        if pattern.len() > 4096 { return Err(ToolError::new("validation", "Use a pattern under 4 KiB.")); }
+        let regex = regex::Regex::new(&pattern).map_err(|e| ToolError::new("validation", format!("bad regex: {}", truncate(&e.to_string(), 280))))?;
         let path = args["path"].as_str().unwrap_or(".");
         let (root, base) = if self.boundary == Boundary::FullAccess && self.inner.root.join(path).is_dir() {
             (Arc::new(Workspace::open(&self.inner.root.join(path))?), PathBuf::new())
@@ -676,6 +685,7 @@ impl Broker {
         };
         let mut matches = Vec::new();
         root.files(&base, |relative| {
+            self.ensure_active()?;
             let file = root.file(relative, false)?;
             let bytes = match file.read() {
                 Ok(Some((bytes, _))) => bytes,
@@ -690,6 +700,7 @@ impl Broker {
                 crate::security::redact(content)
             } else { std::borrow::Cow::Borrowed(content) };
             for (i, line) in filtered.lines().enumerate() {
+                if i % 1024 == 0 { self.ensure_active()?; }
                 if regex.is_match(line) {
                     let preview = crate::security::redact(line);
                     if !regex.is_match(&preview) { continue; }
@@ -789,14 +800,21 @@ fn slash_path(path: &Path) -> String {
     path.iter().map(|name| name.to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
+fn line_preview(n: usize, line: &str) -> Value {
+    json!({"line": n, "preview": truncate(&crate::security::redact(line), 160)})
+}
+
 fn nearest_lines(content: &str, search: &str) -> Value {
-    let needle = search.lines().next().unwrap_or("");
-    let mut scored: Vec<(usize, usize, String)> = content.lines().enumerate().map(|(i, line)| {
-        (common_prefix_len(line.trim(), needle.trim()), i + 1, truncate(&crate::security::redact(line), 160))
-    }).collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.truncate(3);
-    Value::Array(scored.into_iter().map(|(_, n, t)| json!({"line": n, "preview": t})).collect())
+    let needle = search.lines().next().unwrap_or("").trim();
+    let mut best: Vec<(usize, usize, &str)> = Vec::with_capacity(4);
+    for (i, line) in content.lines().enumerate() {
+        let score = common_prefix_len(line.trim(), needle);
+        if best.len() == 3 && score <= best[2].0 { continue; }
+        let pos = best.partition_point(|entry| entry.0 >= score);
+        best.insert(pos, (score, i + 1, line));
+        best.truncate(3);
+    }
+    Value::Array(best.into_iter().map(|(_, n, line)| line_preview(n, line)).collect())
 }
 fn common_prefix_len(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
@@ -806,36 +824,34 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     let p: Vec<&str> = pattern.split('/').collect();
     let s: Vec<&str> = path.split('/').collect();
-    glob_parts(&p, &s)
+    wildcard(&p, &s, "**", |pattern, name| {
+        if !pattern.contains(['*', '?']) { return pattern == name; }
+        let letters = pattern.chars().collect::<Vec<_>>();
+        let text = name.chars().collect::<Vec<_>>();
+        wildcard(&letters, &text, '*', |p, c| p == '?' || p == c)
+    })
 }
-fn glob_parts(p: &[&str], s: &[&str]) -> bool {
-    if p.is_empty() { return s.is_empty(); }
-    if p[0] == "**" {
-        for k in 0..=s.len() { if glob_parts(&p[1..], &s[k..]) { return true; } }
-        return false;
-    }
-    if s.is_empty() { return false; }
-    seg_match(p[0], s[0]) && glob_parts(&p[1..], &s[1..])
-}
-fn seg_match(pat: &str, s: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = s.chars().collect();
-    seg_rec(&p, 0, &t, 0)
-}
-fn seg_rec(p: &[char], mut pidx: usize, t: &[char], mut ti: usize) -> bool {
-    while pidx < p.len() {
-        match p[pidx] {
-            '*' => {
-                while pidx < p.len() && p[pidx] == '*' { pidx += 1; }
-                if pidx == p.len() { return true; }
-                for k in ti..=t.len() { if seg_rec(p, pidx, t, k) { return true; } }
-                return false;
-            }
-            '?' => { if ti >= t.len() { return false; } pidx += 1; ti += 1; }
-            c => { if ti >= t.len() || t[ti] != c { return false; } pidx += 1; ti += 1; }
+
+// Only the most recent star can need to grow. Retrying earlier stars
+// recursively would revisit the same suffixes exponentially many times.
+fn wildcard<T: Copy + Eq>(pattern: &[T], text: &[T], star: T, matches: impl Fn(T, T) -> bool) -> bool {
+    let (mut p, mut i) = (0, 0);
+    let mut retry = None;
+    while i < text.len() {
+        if pattern.get(p) == Some(&star) {
+            p += 1;
+            retry = Some((p, i));
+        } else if pattern.get(p).is_some_and(|&token| matches(token, text[i])) {
+            p += 1;
+            i += 1;
+        } else if let Some((suffix, end)) = &mut retry {
+            *end += 1;
+            (p, i) = (*suffix, *end);
+        } else {
+            return false;
         }
     }
-    ti == t.len()
+    pattern[p..].iter().all(|&token| token == star)
 }
 
 /// `tools.describe()` rendering: rich contract first (semantics, edge
@@ -964,6 +980,22 @@ mod tests {
         assert!(std::fs::read_to_string(root.join("a.txt")).unwrap().contains("ciao"));
     }
     #[test]
+    fn repetitive_edits_keep_bounded_diagnostics() {
+        let workspace = tempfile::tempdir().unwrap();
+        let content = "prefix\n".repeat(100_000);
+        std::fs::write(workspace.path().join("a"), &content).unwrap();
+        let b = broker(workspace.path());
+        for (term, field, count) in [("prefix", "occurrences_lines", 5), ("prefix2", "nearest_lines", 3)] {
+            let err = b.call("fs", "edit", &json!({"path":"a","search":term,"replace":"x"})).unwrap_err();
+            let lines = err.details["details"][field].as_array().unwrap();
+            assert_eq!(lines.len(), count);
+            assert_eq!(lines[count - 1]["line"], count);
+            assert!(err.to_value().to_string().len() < 1024);
+        }
+        assert_eq!(std::fs::read_to_string(workspace.path().join("a")).unwrap(), content);
+    }
+
+    #[test]
     fn blocked_secrets_and_escape() {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
@@ -1088,6 +1120,9 @@ mod tests {
     #[test]
     fn glob_matching() {
         assert!(glob_match("src/**/*.rs", "src/a/b.rs"));
+        assert!(glob_match("**/a?é*", "src/a文é.rs"));
+        assert!(!glob_match(&("*a".repeat(1000) + "b"), &"a".repeat(2000)));
+        assert!(!glob_match(&("**/".repeat(1000) + "b"), &"a/".repeat(2000)));
         assert!(glob_match("**/*.toml", "Cargo.toml"));
         assert!(glob_match("src/*.rs", "src/a.rs"));
         assert!(!glob_match("src/*.rs", "src/a/b.rs"));
