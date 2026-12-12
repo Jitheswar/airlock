@@ -714,8 +714,13 @@ fn event_loop(
                     } else if key.trim().chars().any(char::is_control) {
                         screen.message("Login", "Expected a single-line key");
                     } else {
-                        match vault.store(&provider, key.trim()) {
+                        match vault
+                            .store(&provider, key.trim())
+                            .and_then(|_| vault.select_provider(&provider))
+                        {
                             Ok(_) => {
+                                models::activate_login(&mut providers, &provider);
+                                screen.allowed.clear();
                                 screen.message("Login", format!("Saved credential for {provider}"));
                                 model = model_label(&providers, vault, &cfg);
                             }
@@ -741,7 +746,7 @@ fn event_loop(
                             let spec = arg.trim();
                             if subscription_of_spec(spec).is_some() && screen.started.is_none() {
                                 leave_terminal()?;
-                                let result = subscription_login(spec);
+                                let result = subscription_login(vault, spec);
                                 enter_terminal()?;
                                 terminal.clear()?;
                                 if let Err(e) = result {
@@ -855,6 +860,7 @@ impl Workspace<'_> {
             "/model" => {
                 let spec = models::select(arg, self.providers, self.vault)?;
                 *self.providers = vec![spec];
+                screen.allowed.clear();
                 screen.message("Model", model_label(self.providers, self.vault, self.cfg));
             }
             "/access" => {

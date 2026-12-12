@@ -2,7 +2,7 @@ use super::{
     bold, dim, ensure_provider_interactive, login, open_default_session, paint, print_notice,
     print_providers, provider_configured, run_turns_observed, models, session_steering,
     subscription_for, Broker, RunConfig, Sandbox, SandboxLimits, SessionStore, TrustState, Vault,
-    MAX_TURNS, provider_choices, subscription_of_spec,
+    MAX_TURNS, provider_choices,
 };
 use airlock::provider;
 use airlock::session::git_rewind;
@@ -351,8 +351,8 @@ pub(super) fn run(
                         outln!("usage: /login sub:<provider> or /login <API provider>");
                     } else if let Err(e) = login(vault, arg) {
                         eprintln!("{e}");
-                    } else if subscription_of_spec(arg).is_some() {
-                        providers = vec![arg.to_owned()];
+                    } else {
+                        models::activate_login(&mut providers, arg);
                     }
                 }
                 "steer" => {

@@ -199,11 +199,12 @@ case "$*" in
     exit 0 ;;
 esac
 test "$1" = exec
-case "$*" in *"--ignore-user-config"*"--ephemeral"*"--sandbox read-only"*"--output-schema"*"--disable shell_tool"*"--model gpt-6.3-astra"*) ;; *) exit 21 ;; esac
+case "$*" in *"--ignore-user-config"*"--ephemeral"*"--sandbox read-only"*"--output-schema"*"--disable shell_tool"*) ;; *) exit 21 ;; esac
+case "$*" in *"--model gpt-6.3-astra"*) reply="ChatGPT fixture" ;; *"--model"*) exit 22 ;; *) reply="ChatGPT default" ;; esac
 test -f response.json
 grep -q 'exec' response.json
 grep -q 'test subscription'
-echo '{"action":"reply","content":"ChatGPT fixture"}'
+printf '{"action":"reply","content":"%s"}\n' "$reply"
 "#).unwrap();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::join_paths(
@@ -220,11 +221,39 @@ echo '{"action":"reply","content":"ChatGPT fixture"}'
             .env("OPENAI_API_KEY", "fixture")
             .env("CODEX_API_KEY", "fixture")
             .env("ANTHROPIC_API_KEY", "fixture")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .env("OPENAI_BASE_URL", "https://example.invalid");
         cmd
     };
     let signed_in = airlock().args(["login", "sub:codex"]).output().unwrap();
     assert!(signed_in.status.success(), "{signed_in:?}");
+    let default = airlock().arg("test subscription").output().unwrap();
+    assert!(default.status.success(), "{default:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&default.stdout).trim(),
+        "ChatGPT default"
+    );
+    for args in [
+        [
+            "--provider",
+            "sub:codex:gpt-6.3-astra",
+            "run",
+            "test subscription",
+        ],
+        [
+            "run",
+            "--provider",
+            "sub:codex:gpt-6.3-astra",
+            "test subscription",
+        ],
+    ] {
+        let explicit = airlock().args(args).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&explicit.stdout).trim(),
+            "ChatGPT fixture",
+            "{explicit:?}"
+        );
+    }
     let args = ["--provider", "sub:codex:gpt-6.3-astra", "test subscription"];
     let out = airlock().args(args).output().unwrap();
     assert!(out.status.success(), "{out:?}");

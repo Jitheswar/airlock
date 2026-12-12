@@ -45,7 +45,7 @@ struct Cli {
     #[arg(long, global = true, env = "AIRLOCK_HITL", default_value = "prompt", value_parser = ["prompt", "allow", "deny"])]
     hitl: String,
     /// provider[:model] — repeatable chain with automatic 429 failover
-    #[arg(long = "provider")]
+    #[arg(long = "provider", global = true)]
     providers: Vec<String>,
     /// Start a fresh session instead of continuing the most recent one
     #[arg(long = "new")]
@@ -148,9 +148,9 @@ enum Cmd {
     },
     // ---- everything below is internal plumbing / power-user compat (hidden) ----
     #[command(hide = true)]
-    Run { prompt: String, #[arg(long = "provider")] providers: Vec<String>, #[arg(long)] session: Option<String>, #[arg(long, default_value = "25")] max_turns: usize },
+    Run { prompt: String, #[arg(long)] session: Option<String>, #[arg(long, default_value = "25")] max_turns: usize },
     /// Send a prompt in an existing session
-    Resume { session: String, prompt: String, #[arg(long = "provider")] providers: Vec<String>, #[arg(long, default_value = "25")] max_turns: usize },
+    Resume { session: String, prompt: String, #[arg(long, default_value = "25")] max_turns: usize },
     /// Restore the workspace to a session's Git snapshot
     Rewind { turn: u64, #[arg(long)] session: Option<String> },
     /// List sessions in the workspace
@@ -398,6 +398,11 @@ fn run() -> anyhow::Result<()> {
     }
     let root = root_path(&cli)?;
     let vault = Vault::new(Vault::default_dir());
+    if cli.providers.is_empty() && matches!(cli.cmd,
+        None | Some(Cmd::Repl | Cmd::Run { .. } | Cmd::Resume { .. } | Cmd::Models { .. })
+    ) {
+        cli.providers.extend(vault.active_provider()?);
+    }
     match &cli.cmd {
         Some(Cmd::Update { check }) => {
             outln!("{}", airlock::update::run_update(*check)?);
@@ -423,7 +428,14 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Logout { provider: pid }) => {
-            vault.delete(pid).map_err(|e| anyhow::anyhow!(e))?;
+            if let Some(vendor) = subscription_of_spec(pid) {
+                anyhow::ensure!(models::split(pid).1.is_empty(), "Specify the subscription provider only.");
+                vault.forget_provider(pid)?;
+                outln!("Forgot {pid} as the default. {} manages account sign-out.", vendor.binary());
+                return Ok(());
+            }
+            vault.delete(pid)?;
+            vault.forget_provider(pid)?;
             outln!("removed {pid} credential");
             Ok(())
         }
@@ -490,17 +502,17 @@ fn run() -> anyhow::Result<()> {
             if out.error.is_some() { std::process::exit(2); }
             Ok(())
         }
-        Some(Cmd::Run { prompt, providers, session, max_turns }) => {
+        Some(Cmd::Run { prompt, session, max_turns }) => {
             let cfg = build_run_config(&root, &cli)?;
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => open_default_session(&root, cli.new_session)? };
-            outln!("{}", run_turns(&root, &cfg, store, prompt, providers, *max_turns, &vault)?);
+            outln!("{}", run_turns(&root, &cfg, store, prompt, &cli.providers, *max_turns, &vault)?);
             Ok(())
         }
-        Some(Cmd::Resume { session, prompt, providers, max_turns }) => {
+        Some(Cmd::Resume { session, prompt, max_turns }) => {
             let cfg = build_run_config(&root, &cli)?;
             let id = if session == "latest" { latest_session(&root)?.ok_or_else(|| anyhow::anyhow!("no sessions yet"))? } else { session.clone() };
             let store = SessionStore::resume(&root, &id)?;
-            outln!("{}", run_turns(&root, &cfg, store, prompt, providers, *max_turns, &vault)?);
+            outln!("{}", run_turns(&root, &cfg, store, prompt, &cli.providers, *max_turns, &vault)?);
             Ok(())
         }
         Some(Cmd::Rewind { turn, session }) => {
@@ -586,16 +598,17 @@ fn run() -> anyhow::Result<()> {
     }
 }
 
-fn subscription_login(spec: &str) -> anyhow::Result<()> {
+fn subscription_login(vault: &Vault, spec: &str) -> anyhow::Result<()> {
     anyhow::ensure!(models::split(spec).1.is_empty(), "Choose a provider in /login and a model in /model.");
     let vendor = subscription_of_spec(spec).ok_or_else(|| anyhow::anyhow!("Unknown subscription {spec}"))?;
-    Ok(vendor.login()?)
+    vendor.login()?;
+    Ok(vault.select_provider(spec)?)
 }
 
 fn login(vault: &Vault, pid: &str) -> anyhow::Result<()> {
     if pid.starts_with("sub:") {
-        subscription_login(pid)?;
-        outln!("Signed in. Use airlock --provider {pid}");
+        subscription_login(vault, pid)?;
+        outln!("Signed in. Airlock will use {pid} by default.");
         return Ok(());
     }
     let info = provider::provider_info(pid).ok_or_else(|| anyhow::anyhow!("unknown provider {pid} — try `airlock providers`"))?;
@@ -607,6 +620,7 @@ fn login(vault: &Vault, pid: &str) -> anyhow::Result<()> {
     };
     if key.is_empty() { anyhow::bail!("empty API key"); }
     let backend = vault.store(pid, &key).map_err(|e| anyhow::anyhow!(e))?;
+    vault.select_provider(pid)?;
     outln!("✓ stored {pid} credential via {backend}");
     Ok(())
 }

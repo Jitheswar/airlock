@@ -20,6 +20,14 @@ pub fn subscription_model(spec: &str) -> Option<&str> {
     (!model.is_empty() && model != "default").then_some(model)
 }
 
+/// Signing in should activate the provider without discarding a custom
+/// endpoint or an explicit model on an already selected provider.
+pub fn activate_login(providers: &mut Vec<String>, id: &str) {
+    if !providers.first().is_some_and(|spec| split(spec).0 == id) {
+        *providers = vec![id.to_owned()];
+    }
+}
+
 pub fn choices(providers: &[String], vault: &Vault, all: bool) -> Vec<String> {
     let active = providers.first().map(|s| split(s));
     let mut result = Vec::new();

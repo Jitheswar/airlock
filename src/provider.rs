@@ -533,6 +533,37 @@ impl Vault {
         let plaintext = cipher.decrypt(&nonce, ciphertext).map_err(|_| invalid())?;
         String::from_utf8(plaintext).map(Some).map_err(|_| invalid())
     }
+    // Persist only a catalogue identifier. A config file must never be able to
+    // redirect an API key to a different endpoint or choose executable paths.
+    fn login_target(id: &str) -> TResult<()> {
+        if provider_info(id).is_some() || id.strip_prefix("sub:").and_then(crate::bridge::Vendor::from_id).is_some() {
+            return Ok(());
+        }
+        Err(ToolError::new("auth", "Invalid active provider. Choose one with airlock login."))
+    }
+
+    pub fn select_provider(&self, id: &str) -> TResult<()> {
+        Self::login_target(id)?;
+        crate::kv::atomic_write(&self.dir.join("active-provider"), id.as_bytes()).map_err(vault_io)
+    }
+
+    pub fn active_provider(&self) -> TResult<Option<String>> {
+        let mut id = String::new();
+        match std::fs::File::open(self.dir.join("active-provider")) {
+            Ok(file) => file.take(128).read_to_string(&mut id).map_err(vault_io)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(vault_io(e)),
+        };
+        Self::login_target(&id)?;
+        Ok(Some(id))
+    }
+
+    pub fn forget_provider(&self, id: &str) -> TResult<()> {
+        if self.active_provider()?.as_deref() == Some(id) {
+            std::fs::remove_file(self.dir.join("active-provider")).map_err(vault_io)?;
+        }
+        Ok(())
+    }
     pub fn store(&self, name: &str, secret: &str) -> TResult<&'static str> {
         if cfg!(target_os = "linux") && self.kc_store(name, secret) { return Ok("os-keychain"); }
         self.enc_put(name, secret)?;
@@ -563,6 +594,22 @@ fn vault_io(e: std::io::Error) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_provider_accepts_only_known_ids_and_never_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path().to_path_buf());
+        assert!(vault.active_provider().unwrap().is_none());
+        vault.select_provider("sub:gemini").unwrap();
+        vault.forget_provider("openai").unwrap();
+        assert_eq!(vault.active_provider().unwrap().as_deref(), Some("sub:gemini"));
+        vault.select_provider("openai").unwrap();
+        assert!(vault.select_provider("openai:gpt-5:http://bad").is_err());
+        vault.forget_provider("openai").unwrap();
+        assert_eq!(vault.active_provider().unwrap(), None);
+        std::fs::write(dir.path().join("active-provider"), "openai:gpt-5:http://bad").unwrap();
+        assert!(vault.active_provider().is_err());
+    }
+
     #[test]
     fn bound_json_responses_and_keep_only_an_error_preview() {
         let error = read_json(200, std::io::repeat(b' ')).unwrap_err();
