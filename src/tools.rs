@@ -725,12 +725,14 @@ impl Broker {
     }
 
     fn git_status(&self, _args: &Value) -> TResult<Value> {
-        let out = run_git(&self.inner.root, &["status", "--porcelain=v1", "-b"])?;
+        let out = self.git(&["status", "--porcelain=v1", "-b"])?;
         let mut branch = String::new();
         let mut files = Vec::new();
         for line in out.lines() {
             if let Some(b) = line.strip_prefix("## ") { branch = b.trim().trim_start_matches("No commits yet on ").to_string(); }
-            else if line.len() > 3 { files.push(json!({"status": &line[..2], "path": line[3..].trim()})); }
+            else if let (Some(status), Some(path)) = (line.get(..2), line.get(3..)) {
+                files.push(json!({"status": status, "path": path.trim()}));
+            }
         }
         Ok(json!({"branch": branch, "files": files, "clean": files.is_empty()}))
     }
@@ -744,19 +746,35 @@ impl Broker {
         }
         let exclusions = crate::workspace::git_exclusions().collect::<Vec<_>>();
         argsv.extend(exclusions.iter().map(String::as_str));
-        let out = run_git(workspace.root(), &argsv)?;
-        Ok(json!({"diff": truncate(&crate::security::redact(&out), 64 * 1024), "truncated": out.len() > 64 * 1024}))
+        let out = self.git(&argsv)?;
+        Ok(json!({"diff": truncate(&out, 64 * 1024), "truncated": out.len() > 64 * 1024}))
+    }
+
+    fn git(&self, args: &[&str]) -> TResult<String> {
+        bounded_git(self.inner.workspace.as_ref().map_err(Clone::clone)?.root(), args, self.deadline, &self.cancel)
     }
 }
 
 pub fn run_git(root: &Path, args: &[&str]) -> TResult<String> {
-    let out = crate::security::child_command("git").args(args).current_dir(root)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output().map_err(|e| ToolError::new("io", format!("git spawn: {e}")))?;
-    if !out.status.success() {
-        return Err(ToolError::new("git", format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())));
+    bounded_git(root, args, None, &Default::default())
+}
+
+fn bounded_git(root: &Path, args: &[&str], deadline: Option<Instant>, cancel: &crate::CancellationToken) -> TResult<String> {
+    let mut command = crate::snapshots::git(root);
+    command.args(args).stdin(std::process::Stdio::null());
+    let timeout = Duration::from_secs(30);
+    let timeout = deadline.map_or(timeout, |end| timeout.min(end.saturating_duration_since(Instant::now())));
+    let mut out = crate::process::run_bounded(command, timeout, 1024 * 1024, cancel)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::FileTooLarge => crate::process::output_error(),
+            std::io::ErrorKind::Interrupted => ToolError::cancelled(),
+            _ => ToolError::new("io", format!("git spawn: {e}")),
+        })?;
+    if out.code != 0 {
+        return Err(ToolError::new("git", truncate(crate::security::redact(&out.stderr).trim(), 320)));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    crate::security::clean(&mut out.stdout);
+    Ok(out.stdout)
 }
 
 fn req_str(args: &Value, k: &str) -> TResult<String> {

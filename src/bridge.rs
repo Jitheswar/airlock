@@ -168,6 +168,8 @@ fn cli_output(
     crate::process::run_bounded(command, timeout, limit, cancel).map_err(|error| {
         if cancel.is_cancelled() {
             ToolError::cancelled()
+        } else if error.kind() == std::io::ErrorKind::FileTooLarge {
+            crate::process::output_error()
         } else {
             io_error(error)
         }

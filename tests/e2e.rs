@@ -313,6 +313,23 @@ fn git_add_excludes_sessions_but_keeps_project_config() {
 
 #[cfg(unix)]
 #[test]
+fn shell_floods_stop_early_and_the_next_command_still_works() {
+    let root = tempfile::tempdir().unwrap();
+    let output = airlock_cli(root.path()).args(["--boundary", "external", "exec", r#"
+        for (const cmd of ["yes fixture", "yes fixture >&2"]) {
+            try { await tools.sh.run(cmd, {timeoutMs:5000}); }
+            catch (e) { text(e.code); }
+        }
+        text((await tools.sh.run("echo ready")).stdout.trim());
+    "#]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["texts"], json!(["output_limit", "output_limit", "ready"]));
+    assert!(result["elapsed_ms"].as_u64().unwrap() < 5000);
+}
+
+#[cfg(unix)]
+#[test]
 fn shell_drains_large_output_and_cleans_up_timed_out_commands() {
     let root = tempfile::tempdir().unwrap();
     let output = airlock_cli(root.path()).args(["--boundary", "external", "exec", r#"

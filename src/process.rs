@@ -6,10 +6,27 @@ use std::time::{Duration, Instant};
 
 pub(crate) const OUTPUT_LIMIT: usize = 64 * 1024;
 
+// Keep useful compiler diagnostics even if the display limit is exceeded,
+// but stop a runaway writer instead of draining it until the timeout.
+const FLOOD_LIMIT: usize = 1024 * 1024;
+
+fn check_size(bytes: u64, limit: usize) -> io::Result<()> {
+    if bytes > limit.max(FLOOD_LIMIT) as u64 {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn output_error() -> ToolError {
+    ToolError::new(
+        "output_limit",
+        "Process output exceeded the safety limit. Filter it or request fewer lines.",
+    )
+}
+
 #[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
-    omitted: usize,
 }
 
 impl Capture {
@@ -20,9 +37,8 @@ impl Capture {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let take = n.min(limit - self.bytes.len());
-                    self.bytes.extend_from_slice(&buffer[..take]);
-                    self.omitted += n - take;
+                    check_size((self.bytes.len() + n) as u64, limit)?;
+                    self.bytes.extend_from_slice(&buffer[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -32,12 +48,19 @@ impl Capture {
         Ok(())
     }
 
-    fn finish(self) -> String {
-        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
-        if self.omitted != 0 {
-            text.push_str(&format!("…[truncated {} bytes]", self.omitted));
+    fn finish(self, limit: usize) -> String {
+        let text = String::from_utf8_lossy(&self.bytes);
+        if self.bytes.len() <= limit {
+            return text.into_owned();
         }
-        text
+        // A credential might straddle the preview boundary.
+        let filtered = crate::security::redact(&text);
+        let end = filtered.floor_char_boundary(limit);
+        format!(
+            "{}…[truncated {} bytes]",
+            &filtered[..end],
+            self.bytes.len() - limit
+        )
     }
 }
 
@@ -66,6 +89,8 @@ pub(crate) fn shell(
     let output = run_bounded(command, timeout, OUTPUT_LIMIT, cancel).map_err(|e| {
         if cancel.is_cancelled() {
             ToolError::cancelled()
+        } else if e.kind() == io::ErrorKind::FileTooLarge {
+            output_error()
         } else if jail.is_some() {
             isolation_error()
         } else {
@@ -271,7 +296,7 @@ fn run_child(
         out.collect(&mut stdout, stdout_limit)?;
         err.collect(&mut stderr, OUTPUT_LIMIT)?;
     }
-    let mut stderr = err.finish();
+    let mut stderr = err.finish(OUTPUT_LIMIT);
     if timed_out {
         stderr.insert_str(0, &format!("Timed out after {} ms.\n", timeout.as_millis()));
     }
@@ -281,7 +306,7 @@ fn run_child(
         } else {
             status.code().unwrap_or(-1)
         },
-        stdout: out.finish(),
+        stdout: out.finish(stdout_limit),
         stderr,
     })
 }
@@ -315,7 +340,12 @@ fn run_child(
         if let Some(status) = child.try_wait()? {
             break (status.code().unwrap_or(-1), false);
         }
-        if cancel.is_cancelled() || Instant::now() >= deadline {
+        let size = stdout
+            .metadata()
+            .and_then(|m| check_size(m.len(), stdout_limit))
+            .and_then(|()| stderr.metadata())
+            .and_then(|m| check_size(m.len(), OUTPUT_LIMIT));
+        if size.is_err() || cancel.is_cancelled() || Instant::now() >= deadline {
             #[cfg(windows)]
             if let Some(job) = &job {
                 job.terminate()?;
@@ -323,6 +353,7 @@ fn run_child(
             #[cfg(not(windows))]
             child.kill()?;
             child.wait()?;
+            size?;
             break (-1, true);
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -331,11 +362,11 @@ fn run_child(
     drop(job);
     let read = |file: &mut std::fs::File, limit: usize| -> io::Result<String> {
         let mut capture = Capture::default();
-        let bytes = file.metadata()?.len() as usize;
+        let bytes = file.metadata()?.len();
+        check_size(bytes, limit)?;
         file.seek(SeekFrom::Start(0))?;
-        file.take(limit as u64).read_to_end(&mut capture.bytes)?;
-        capture.omitted = bytes.saturating_sub(capture.bytes.len());
-        Ok(capture.finish())
+        file.take(bytes).read_to_end(&mut capture.bytes)?;
+        Ok(capture.finish(limit))
     };
     let mut err = read(&mut stderr, OUTPUT_LIMIT)?;
     if timed_out {
@@ -397,6 +428,20 @@ impl WindowsJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_normal_diagnostics_and_reject_a_flood() {
+        let sample = Capture {
+            bytes: b"before token=opaque-credential after".to_vec(),
+        };
+        assert!(!sample.finish(19).contains("opaque"));
+        assert!(check_size(200_000, OUTPUT_LIMIT).is_ok());
+        assert_eq!(
+            check_size(2_000_000, OUTPUT_LIMIT).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert!(check_size(2_000_000, 4 * 1024 * 1024).is_ok());
+    }
 
     #[test]
     fn cancelled_launch_does_not_try_to_spawn() {
