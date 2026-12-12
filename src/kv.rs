@@ -372,6 +372,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn simultaneous_first_opens_share_the_same_inbox() {
+        const WRITERS: usize = 8;
+        let root = tempfile::tempdir().unwrap();
+        let sessions: Vec<_> = (0..24).map(|_| SessionStore::create(root.path()).unwrap()).collect();
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            let mut writers = Vec::new();
+            for writer in 0..WRITERS {
+                let (sessions, start) = (&sessions, &start);
+                writers.push(scope.spawn(move || {
+                    sessions.iter().map(|session| {
+                        start.wait();
+                        session.steering().submit_text(writer.to_string())
+                    }).collect::<Vec<_>>()
+                }));
+            }
+            for writer in writers {
+                for result in writer.join().unwrap() { result.unwrap(); }
+            }
+        });
+        for session in sessions {
+            let mut notes: Vec<_> = session.steering().drain().unwrap().into_iter().map(|n| n.text).collect();
+            notes.sort();
+            assert_eq!(notes, (0..WRITERS).map(|i| i.to_string()).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn resuming_a_legacy_session_adds_only_a_missing_ignore_rule() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();

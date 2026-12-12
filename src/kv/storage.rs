@@ -118,7 +118,6 @@ impl StatePath {
         options
             .read(true)
             .write(writable)
-            .create(writable)
             .follow(FollowSymlinks::No);
         #[cfg(unix)]
         {
@@ -128,7 +127,21 @@ impl StatePath {
                 .mode(0o600)
                 .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
         }
-        let file = dir.open_with(name, &options)?.into_std();
+        // A concurrent first openat(O_CREAT) can spuriously fail with ENOENT
+        // on macOS. Open existing files in one call. For a new file, only
+        // the exclusive creator wins and peers reopen the same entry.
+        let file = match dir.open_with(name, &options) {
+            Err(e) if writable && e.kind() == io::ErrorKind::NotFound => {
+                match dir.open_with(name, options.clone().create_new(true)) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        dir.open_with(name, &options)
+                    }
+                    result => result,
+                }
+            }
+            result => result,
+        }?
+        .into_std();
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::other("expected a regular session file"));
