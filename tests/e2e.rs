@@ -84,9 +84,9 @@ fn mock_provider_http_end_to_end() {
     });
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();
-    std::env::set_var("OPENAI_API_KEY", "test-key");
     let bin = env!("CARGO_BIN_EXE_airlock");
     let out = Command::new(bin)
+        .env("OPENAI_API_KEY", "test-key")
         .args(["--root", &root.to_string_lossy(), "say via http",
                "--provider", &format!("openai:gpt-test:http://{addr}/v1")])
         .output().unwrap();

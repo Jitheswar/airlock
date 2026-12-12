@@ -824,7 +824,7 @@ fn ensure_daemon(root: &Path, hitl: &str, boundary: Boundary, socket: &Path) -> 
         Err(e) => anyhow::bail!("connect {}: {e}", socket.display()),
     }
     let mut stderr = tempfile::tempfile()?;
-    let mut child = std::process::Command::new(std::env::current_exe()?)
+    let mut child = airlock::security::child_command(std::env::current_exe()?)
         .arg("__daemon").arg("--socket").arg(socket).arg("--root").arg(root)
         .args(["--hitl", hitl]).args(boundary.child_args())
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())

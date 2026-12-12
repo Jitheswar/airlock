@@ -17,6 +17,7 @@ use crate::workspace::Workspace;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -716,7 +717,7 @@ impl Broker {
 }
 
 pub fn run_git(root: &Path, args: &[&str]) -> TResult<String> {
-    let out = Command::new("git").args(args).current_dir(root)
+    let out = crate::security::child_command("git").args(args).current_dir(root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output().map_err(|e| ToolError::new("io", format!("git spawn: {e}")))?;
     if !out.status.success() {

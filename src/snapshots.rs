@@ -12,7 +12,7 @@ struct Repository {
 }
 
 fn git(root: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::security::child_command("git");
     command
         .current_dir(root)
         .env("LC_ALL", "C")

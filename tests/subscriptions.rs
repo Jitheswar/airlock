@@ -1,5 +1,42 @@
 use std::process::Command;
 
+#[cfg(unix)]
+#[test]
+fn shell_and_git_drop_provider_secrets_but_keep_project_variables() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let git = root.path().join("git");
+    let probe = r#"test -z "$OPENAI_API_KEY$CLAUDE_CODE_OAUTH_TOKEN$CODEX_ACCESS_TOKEN$AGY_API_KEY$ANTHROPIC_AUTH_TOKEN$GOOGLE_API_KEY" && test "$PROJECT_VAR" = kept"#;
+    std::fs::write(
+        &git,
+        format!("#!/bin/sh\n{probe} || exit 9\necho '## checked'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths([root.path(), std::path::Path::new("/bin")]).unwrap();
+    let code = format!(
+        "text((await tools.sh.run({{cmd:{}}})).exit_code); text((await tools.git.status({{}})).branch)",
+        serde_json::to_string(probe).unwrap()
+    );
+    let result = Command::new(env!("CARGO_BIN_EXE_airlock"))
+        .current_dir(root.path())
+        .env("XDG_CONFIG_HOME", root.path())
+        .env("PATH", path)
+        .env("PROJECT_VAR", "kept")
+        .env("OPENAI_API_KEY", "fixture")
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "fixture")
+        .env("CODEX_ACCESS_TOKEN", "fixture")
+        .env("AGY_API_KEY", "fixture")
+        .env("ANTHROPIC_AUTH_TOKEN", "fixture")
+        .env("GOOGLE_API_KEY", "fixture")
+        .args(["--full-access", "exec", &code])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let ledger: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(ledger["texts"], serde_json::json!(["0", "checked"]));
+}
+
 #[test]
 fn login_lists_subscriptions_before_api_keys() {
     let root = tempfile::tempdir().unwrap();

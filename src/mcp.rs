@@ -12,7 +12,7 @@ use crate::tools::{Broker, McpClientDyn, ToolDef};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -159,7 +159,7 @@ impl Drop for StdioConnection {
 
 impl McpStdio {
     pub fn spawn(namespace: &str, program: &str, args: &[String], cwd: Option<&std::path::Path>, env: &BTreeMap<String, String>) -> TResult<Self> {
-        let mut command = Command::new(program);
+        let mut command = crate::security::child_command(program);
         command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).envs(env);
         #[cfg(unix)]
         {

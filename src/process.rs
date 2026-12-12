@@ -57,10 +57,6 @@ pub(crate) fn shell(
     let failed = |e| ToolError::retry("shell_io", format!("sh.run: {e}"));
     let mut command = shell_command(source);
     command.current_dir(root).stdin(Stdio::null());
-    command.env_remove("AIRLOCK_API_KEY");
-    for provider in crate::provider::catalogue() {
-        command.env_remove(provider.env_var);
-    }
     if isolated {
         isolate_network(&mut command)?;
     }
@@ -84,7 +80,7 @@ fn shell_command(source: &str) -> Command {
                 .find(|exe| exe.is_file())
         });
         if sh.is_none() {
-            let mut command = Command::new("powershell.exe");
+            let mut command = crate::security::child_command("powershell.exe");
             command.args([
                 "-NoLogo",
                 "-NoProfile",
@@ -95,7 +91,7 @@ fn shell_command(source: &str) -> Command {
             return command;
         }
     }
-    let mut command = Command::new("sh");
+    let mut command = crate::security::child_command("sh");
     command.args(["-c", source]);
     command
 }

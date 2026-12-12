@@ -7,6 +7,31 @@
 //! git snapshots, crash ledgers, and the resource meter stay intact.
 
 use serde::{Deserialize, Serialize};
+use std::process::Command;
+
+/// Helpers inherit the user's normal environment, minus provider credentials.
+/// This prevents accidental disclosure in child output. Commands still run as
+/// the user, and callers can explicitly supply credentials to an MCP server.
+pub fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    for provider in crate::provider::catalogue() {
+        command.env_remove(provider.env_var);
+    }
+    for key in [
+        "AIRLOCK_API_KEY",
+        "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "ANTIGRAVITY_API_KEY",
+        "AGY_API_KEY",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

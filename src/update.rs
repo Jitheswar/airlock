@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 const REPO: &str = "Jitheswar/airlock";
@@ -70,7 +70,7 @@ fn expected_digest(client: &Client, release: &Release, asset: &Asset) -> Result<
 
 fn extract_binary(archive: &Path, binary: &Path) -> Result<()> {
     let file = File::create(binary).context("stage extracted binary")?;
-    let output = Command::new("tar").arg("-xOf").arg(archive).args(["--", BIN])
+    let output = crate::security::child_command("tar").arg("-xOf").arg(archive).args(["--", BIN])
         .stdout(file).stderr(Stdio::piped()).output().context("start tar")?;
     if !output.status.success() {
         bail!("extract {BIN}: {}", String::from_utf8_lossy(&output.stderr).trim());
@@ -184,7 +184,7 @@ pub fn run_update(check: bool) -> Result<String> {
 
     let binary = work.path().join(BIN);
     extract_binary(&archive, &binary)?;
-    let mut check = Command::new(&binary);
+    let mut check = crate::security::child_command(&binary);
     check.arg("--version").stdin(Stdio::null());
     let out = crate::process::run(check, Duration::from_secs(10))?;
     if out.code != 0 || out.stdout.split_whitespace().collect::<Vec<_>>() != ["airlock", &version.to_string()] {

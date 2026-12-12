@@ -183,34 +183,22 @@ impl Vendor {
         let exe = self
             .executable()
             .ok_or_else(|| ToolError::new("auth", self.install_hint()))?;
-        let mut cmd = Command::new(exe);
+        let mut cmd = crate::security::child_command(exe);
         cmd.current_dir(dir);
-        for info in crate::provider::catalogue() {
-            cmd.env_remove(info.env_var);
-        }
         for name in [
-            "AIRLOCK_API_KEY",
-            "CODEX_API_KEY",
-            "CODEX_ACCESS_TOKEN",
             "OPENAI_BASE_URL",
             "OPENAI_API_BASE",
             "OPENAI_ORG_ID",
             "OPENAI_PROJECT_ID",
-            "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",
             "CLAUDE_CODE_USE_FOUNDRY",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "GOOGLE_API_KEY",
-            "GOOGLE_APPLICATION_CREDENTIALS",
             "GOOGLE_GENAI_USE_VERTEXAI",
             "GOOGLE_CLOUD_PROJECT",
             "GOOGLE_CLOUD_LOCATION",
             "GEMINI_API_BASE_URL",
             "GEMINI_CLI_USE_VERTEXAI",
-            "ANTIGRAVITY_API_KEY",
-            "AGY_API_KEY",
         ] {
             cmd.env_remove(name);
         }

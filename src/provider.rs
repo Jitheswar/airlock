@@ -13,7 +13,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use crate::profiles::{ModelProfile, Profiles};
 use std::time::{Duration, Instant};
@@ -369,19 +369,19 @@ impl Vault {
         std::env::home_dir().unwrap_or_else(std::env::temp_dir).join(".config").join("airlock")
     }
     fn kc_store(&self, name: &str, secret: &str) -> bool {
-        let mut c = match Command::new("secret-tool").args(["store", "--label", "airlock", "service", "airlock", "account", name])
+        let mut c = match crate::security::child_command("secret-tool").args(["store", "--label", "airlock", "service", "airlock", "account", name])
             .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() { Ok(c) => c, Err(_) => return false };
         let written = c.stdin.take().is_some_and(|mut pipe| pipe.write_all(secret.as_bytes()).is_ok());
         let status = c.wait();
         written && status.is_ok_and(|s| s.success())
     }
     fn kc_get(&self, name: &str) -> Option<String> {
-        let out = Command::new("secret-tool").args(["lookup", "service", "airlock", "account", name])
+        let out = crate::security::child_command("secret-tool").args(["lookup", "service", "airlock", "account", name])
             .output().ok()?;
         if out.status.success() { Some(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\n', '\r']).to_string()) } else { None }
     }
     fn kc_delete(&self, name: &str) -> bool {
-        Command::new("secret-tool").args(["clear", "service", "airlock", "account", name])
+        crate::security::child_command("secret-tool").args(["clear", "service", "airlock", "account", name])
             .stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
     }
     fn master_key(&self, create: bool) -> TResult<[u8; 32]> {
