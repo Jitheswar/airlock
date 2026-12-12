@@ -93,7 +93,7 @@ This works in the interactive screen. Scripts receive an error, and API fallback
 
 Use `--boundary external` only when a container or VM already provides isolation. This mode skips internal approvals. Use `airlock trust` only for projects whose configuration you have reviewed. Trust includes child directories.
 
-Git snapshots cover eligible workspace files. Rewind preserves the Git index but can remove new files. It cannot undo external changes or recover excluded files.
+In a Git workspace, Airlock takes one snapshot before the first approved write or shell command in each `exec`. If a later step fails, use `/rewind` or the `airlock rewind <turn> --session <id>` command printed by local `exec`. Airlock checks for conflicts, restores eligible files and verifies the result. It keeps your staging area intact. Rewind can remove new files and later edits. It cannot undo external actions or restore ignored and protected files.
 
 ## Development
 

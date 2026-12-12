@@ -74,6 +74,11 @@ pub(crate) fn git(root: &Path) -> Command {
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         )
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_CONFIG_COUNT")
         .args([
@@ -91,15 +96,16 @@ pub(crate) fn git(root: &Path) -> Command {
 fn git_output(command: &mut Command) -> TResult<Vec<u8>> {
     let output = command
         .output()
-        .map_err(|e| ToolError::new("git", format!("{command:?}: {e}")))?;
+        .map_err(|e| ToolError::new("git", format!("Could not run Git: {e}")))?;
     if !output.status.success() {
-        return Err(ToolError::new(
-            "git",
-            format!(
-                "{command:?}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ));
+        let text = String::from_utf8_lossy(&output.stderr);
+        let message = crate::security::redact(text.trim());
+        let summary = if message.is_empty() {
+            format!("Git exited with {}", output.status)
+        } else {
+            crate::tools::truncate(&message, 320)
+        };
+        return Err(ToolError::new("git", summary));
     }
     Ok(output.stdout)
 }
@@ -121,7 +127,10 @@ impl Repository {
             if error.contains("not a git repository") {
                 return Ok(None);
             }
-            return Err(ToolError::new("git", error.trim()));
+            return Err(ToolError::new(
+                "git",
+                crate::tools::truncate(&crate::security::redact(error.trim()), 320),
+            ));
         }
         let scope = result.stdout.strip_suffix(b"\n").unwrap_or(&result.stdout);
         let scope = scope.strip_suffix(b"\r").unwrap_or(scope).to_vec();
@@ -134,6 +143,47 @@ impl Repository {
             top: top.to_path_buf(),
             scope,
         }))
+    }
+
+    fn reference(&self, store: &SessionStore, turn: u64) -> String {
+        let prefix = format!("refs/airlock/snapshots/{}", store.id);
+        if self.scope.is_empty() {
+            format!("{prefix}/{turn}")
+        } else {
+            format!("{prefix}/{}/{turn}", crate::kv::content_hash(&self.scope))
+        }
+    }
+
+    fn tree(&self, index: &Path) -> TResult<String> {
+        let tree = git_output(self.index(index).arg("write-tree"))?;
+        Ok(String::from_utf8_lossy(&tree).trim().to_owned())
+    }
+
+    fn capture(&self, root: &Path, index: &Path) -> TResult<String> {
+        self.stage_workspace(root, index)?;
+        self.tree(index)
+    }
+
+    fn verify(&self, root: &Path, index: &Path, expected: &str) -> TResult<()> {
+        if self.capture(root, index)? != expected {
+            return Err(ToolError::new(
+                "git",
+                "Workspace does not match the expected tree.",
+            ));
+        }
+        Ok(())
+    }
+
+    // A two-tree merge refuses to destroy untracked files that were excluded
+    // from the temporary index. A forced reset would overwrite them.
+    fn checkout(&self, index: &Path, from: &str, to: &str, check: bool) -> TResult<()> {
+        let mut cmd = self.index(index);
+        cmd.args(["read-tree", "-m", "-u"]);
+        if check {
+            cmd.arg("--dry-run");
+        }
+        git_output(cmd.args([from, to]))?;
+        Ok(())
     }
 
     fn index(&self, path: &Path) -> Command {
@@ -227,10 +277,8 @@ pub fn git_snapshot(root: &Path, store: &SessionStore, turn: u64) -> TResult<Opt
     };
     let scratch = tempfile::tempdir().map_err(scratch_error)?;
     let index = scratch.path().join("index");
-    repo.stage_workspace(root, &index)?;
-    let tree = git_output(repo.index(&index).arg("write-tree"))?;
-    let tree = String::from_utf8_lossy(&tree).trim().to_owned();
-    let reference = format!("refs/airlock/snapshots/{}/{turn}", store.id);
+    let tree = repo.capture(root, &index)?;
+    let reference = repo.reference(store, turn);
     git_output(git(&repo.top).args(["update-ref", &reference, &tree]))?;
     store.append("snapshot", json!({"turn": turn, "tree": tree}))?;
     Ok(Some(tree))
@@ -248,18 +296,134 @@ pub fn git_rewind(root: &Path, store: &SessionStore, turn: u64) -> TResult<Strin
     }
     let repo = Repository::find(root)?
         .ok_or_else(|| ToolError::new("git", "workspace is not a Git repository"))?;
+    let reference = repo.reference(store, turn);
+    let resolve = |name: &str| git_output(git(&repo.top).args(["rev-parse", "--verify", name]));
+    let pinned = resolve(&reference).or_else(|e| {
+        // Older releases shared a namespace across subdirectories.
+        if repo.scope.is_empty() {
+            return Err(e);
+        }
+        resolve(&format!("refs/airlock/snapshots/{}/{turn}", store.id))
+    })?;
+    if String::from_utf8_lossy(&pinned).trim() != tree {
+        return Err(ToolError::new(
+            "git",
+            "Snapshot reference and session record disagree. No files were changed.",
+        ));
+    }
     let scratch = tempfile::tempdir().map_err(scratch_error)?;
-    let current = scratch.path().join("current");
-    let target = scratch.path().join("target");
-    repo.stage_workspace(root, &current)?;
+    let path = |name: &str| scratch.path().join(name);
+    let current = path("current");
+    let target = path("target");
     git_output(repo.index(&target).args(["read-tree", &tree]))?;
     repo.restrict_index(&target)?;
-    let filtered = git_output(repo.index(&target).arg("write-tree"))?;
-    git_output(repo.index(&current).args([
-        "read-tree",
-        "--reset",
-        "-u",
-        String::from_utf8_lossy(&filtered).trim(),
-    ]))?;
+    if repo.tree(&target)? != tree {
+        return Err(ToolError::new(
+            "git",
+            "Snapshot contains protected or out-of-scope files. No files were changed.",
+        ));
+    }
+    let before = repo.capture(root, &current)?;
+    repo.checkout(&current, &before, &tree, true)?;
+    let restore = || -> TResult<()> {
+        repo.checkout(&current, &before, &tree, false)?;
+        repo.verify(root, &path("verify"), &tree)?;
+        store
+            .file("read-hashes.json")
+            .write(b"{}")
+            .map_err(scratch_error)?;
+        store.append("rewind", json!({"turn": turn, "tree": tree}))?;
+        Ok(())
+    };
+    if let Err(error) = restore() {
+        // A checkout can fail after writing some files, for example on a
+        // permission change or a full disk. Rebuild the temporary index from
+        // what actually landed before trying to restore the original tree.
+        let rollback = || -> TResult<()> {
+            let index = path("rollback");
+            let partial = repo.capture(root, &index)?;
+            repo.checkout(&index, &partial, &before, false)?;
+            repo.verify(root, &path("check-rollback"), &before)
+        };
+        if let Err(failure) = rollback() {
+            return Err(ToolError::new("rewind_failed", format!(
+                "Rewind failed ({error}). Rollback failed ({failure}). Pre-rewind Git tree: {before}"
+            )));
+        }
+        return Err(ToolError::new(
+            "rewind_failed",
+            format!("Rewind rolled back. {error}"),
+        ));
+    }
     Ok(tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git_output(git(dir.path()).args(["init", "-q"])).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rewind_refuses_to_clobber_excluded_paths() {
+        let dir = workspace();
+        let root = dir.path();
+        let store = SessionStore::open(root, "protected").unwrap();
+        fs::write(root.join("a"), "before").unwrap();
+        let conflict = root.join("conflict");
+        fs::write(&conflict, "file").unwrap();
+        git_snapshot(root, &store, 0).unwrap().unwrap();
+        fs::write(root.join("a"), "after").unwrap();
+        fs::remove_file(&conflict).unwrap();
+        fs::create_dir(&conflict).unwrap();
+        fs::write(conflict.join(".env"), "keep").unwrap();
+        assert!(git_rewind(root, &store, 0).is_err());
+        assert_eq!(fs::read_to_string(conflict.join(".env")).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "after");
+    }
+
+    #[test]
+    fn rollback_restores_the_pre_rewind_tree_on_late_failure() {
+        let dir = workspace();
+        let root = dir.path();
+        let store = SessionStore::open(root, "rollback").unwrap();
+        fs::write(root.join("a"), "before").unwrap();
+        git_snapshot(root, &store, 0).unwrap().unwrap();
+        fs::write(root.join("a"), "after").unwrap();
+        fs::write(root.join("extra"), "new file").unwrap();
+        // Prevent the read ledger from being reset after a successful checkout.
+        fs::create_dir(store.dir().join("read-hashes.json")).unwrap();
+        let error = git_rewind(root, &store, 0).unwrap_err();
+        assert!(error.message.contains("rolled back"), "{error}");
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "after");
+        assert_eq!(fs::read_to_string(root.join("extra")).unwrap(), "new file");
+        assert_eq!(store.read_all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn independent_subprojects_do_not_share_a_snapshot_or_trust_an_edited_log() {
+        let dir = workspace();
+        let first = dir.path().join("one");
+        let second = dir.path().join("two");
+        for folder in [&first, &second] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("a"), "original").unwrap();
+            let store = SessionStore::open(folder, "shared").unwrap();
+            git_snapshot(folder, &store, 0).unwrap().unwrap();
+            fs::write(folder.join("a"), "changed").unwrap();
+        }
+        let a = SessionStore::open(&first, "shared").unwrap();
+        let b = SessionStore::open(&second, "shared").unwrap();
+        let tree = git_rewind(&first, &a, 0).unwrap();
+        assert_eq!(fs::read_to_string(first.join("a")).unwrap(), "original");
+        assert_eq!(fs::read_to_string(second.join("a")).unwrap(), "changed");
+        b.append("snapshot", json!({"turn":0,"tree":tree})).unwrap();
+        let err = git_rewind(&second, &b, 0).unwrap_err();
+        assert!(err.message.contains("disagree"));
+        assert_eq!(fs::read_to_string(second.join("a")).unwrap(), "changed");
+    }
 }

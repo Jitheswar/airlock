@@ -392,6 +392,12 @@ fn a_failed_exec_keeps_one_rewind_point_before_its_first_write() {
     assert!(rewind.status.success(), "{rewind:?}");
     assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "original");
     assert!(!root.join("sub/new").exists());
+    let history = airlock::session::events_to_history(&session.read_all().unwrap());
+    assert!(history.last().unwrap().text_only().contains("rewound to before turn 0"));
+    // No stale hash from the reverted edit may block the next turn.
+    let next = exec("await tools.fs.edit({path:'a',search:'original',replace:'next'})");
+    assert!(next.status.success(), "{next:?}");
+    assert!(session.snapshots().unwrap().contains_key(&1));
 }
 
 #[test]

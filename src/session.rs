@@ -99,7 +99,7 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
         // pause is never permission to retry in a later conversation.
         let abandoned = ev.kind == "usage_limit"
             && !events.get(index + 1).is_some_and(|next| matches!(next.kind.as_str(), "usage_resumed" | "cancelled"));
-        if matches!(ev.kind.as_str(), "user" | "assistant" | "steering" | "clarify") {
+        if matches!(ev.kind.as_str(), "user" | "assistant" | "steering" | "clarify" | "rewind") {
             close_unfinished_tool_call(&mut out);
         }
         match ev.kind.as_str() {
@@ -121,6 +121,11 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
                     } else {
                         out.truncate(start);
                     }
+                }
+            }
+            "rewind" => {
+                if let Some(turn) = ev.data["turn"].as_u64() {
+                    out.push(Msg::assistant_text(&format!("[Workspace rewound to before turn {turn}. Recheck files before editing.]")));
                 }
             }
             "steering" => {
