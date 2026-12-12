@@ -200,7 +200,8 @@ impl SessionStore {
         }
     }
 
-    pub fn append(&self, kind: &str, data: Value) -> TResult<Event> {
+    pub fn append(&self, kind: &str, mut data: Value) -> TResult<Event> {
+        crate::security::scrub(&mut data);
         let path = self.events_path();
         let mut file = self.file("events.jsonl").open(true).map_err(|e| session_io(&path, e))?;
         file.lock().map_err(|e| session_io(&path, e))?;
@@ -261,9 +262,12 @@ pub(crate) fn read_events(path: &Path, reader: impl Read) -> TResult<Vec<Event>>
     for (i, line) in io::BufReader::new(reader).lines().enumerate() {
         let line = line.map_err(|e| session_io(path, e))?;
         if line.trim().is_empty() { continue; }
-        events.push(serde_json::from_str(&line).map_err(|e| {
+        let mut event: Event = serde_json::from_str(&line).map_err(|e| {
             ToolError::new("session", format!("{} line {} corrupt: {e}", path.display(), i + 1))
-        })?);
+        })?;
+        // Older sessions can predate credential filtering.
+        crate::security::scrub(&mut event.data);
+        events.push(event);
     }
     Ok(events)
 }

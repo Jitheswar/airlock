@@ -253,9 +253,10 @@ pub struct ProviderChain {
 
 impl ProviderChain {
     pub fn new(endpoints: Vec<Endpoint>) -> Self {
-        Self { endpoints, subscription: None, transport: std::sync::Arc::new(ReqwestTransport::default()), cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
+        Self::with_transport(endpoints, std::sync::Arc::new(ReqwestTransport::default()))
     }
     pub fn with_transport(endpoints: Vec<Endpoint>, t: std::sync::Arc<dyn HttpTransport>) -> Self {
+        for endpoint in &endpoints { crate::security::register_secret(&endpoint.api_key); }
         Self { endpoints, subscription: None, transport: t, cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
     }
     pub fn subscription(backend: crate::bridge::Subscription) -> Self {

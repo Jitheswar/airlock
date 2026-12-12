@@ -159,6 +159,9 @@ impl Drop for StdioConnection {
 
 impl McpStdio {
     pub fn spawn(namespace: &str, program: &str, args: &[String], cwd: Option<&std::path::Path>, env: &BTreeMap<String, String>) -> TResult<Self> {
+        for (name, value) in env {
+            if crate::security::sensitive(name) { crate::security::register_secret(value); }
+        }
         let mut command = crate::security::child_command(program);
         command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).envs(env);
         #[cfg(unix)]
@@ -292,6 +295,9 @@ struct HttpConnection {
 
 impl HttpClient {
     pub fn new(namespace: &str, url: &str, auth_header: Option<(String, String)>) -> Self {
+        if let Some((_, value)) = &auth_header {
+            crate::security::register_secret(value.strip_prefix("Bearer ").unwrap_or(value));
+        }
         Self { namespace: namespace.into(), url: url.into(), auth_header, client: OnceLock::new(),
             connection: Mutex::new(HttpConnection::default()) }
     }

@@ -113,6 +113,7 @@ impl ContextManager {
     /// unknown ids are ignored. Returns the number actually pruned.
     pub fn prune(&self, ids: &[String], replacement: Option<String>) -> TResult<usize> {
         let mut g = self.state.lock().unwrap();
+        let replacement = replacement.map(|s| crate::security::redact(&s).into_owned());
         let cutoff = g.entries.len().saturating_sub(KEEP_RECENT);
         let requested: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
         let mut n = 0;

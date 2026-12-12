@@ -92,6 +92,7 @@ pub(super) fn exception(error: CaughtError<'_>) -> ToolError {
 }
 
 fn brief(message: &str) -> String {
+    let message = crate::security::redact(message);
     let first = message.lines().next().unwrap_or("").trim();
     if first.is_empty() {
         return "Script failed. Throw an Error with a short message.".into();

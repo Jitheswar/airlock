@@ -58,6 +58,8 @@ Run `airlock` in a project to resume the most recently active conversation. Empt
 
 Airlock saves prompts and tool results in `.airlock/sessions/`. It adds a local `.gitignore` there if one is missing. Git still tracks files you already added. On Unix, new session directories and files are accessible only to your account. Check older sessions before sharing a workspace.
 
+Airlock filters known credentials and common secret formats from tool results and new session data. Child commands omit credential variables unless you explicitly supply them to an MCP server. Keep secrets out of prompts and project files. Filtering can miss unfamiliar or encoded values, and it does not rewrite older files.
+
 - Press **Ctrl+P** for commands, **F2** for tool details and **End** to follow new output.
 - Send a note during a task to guide the next step. From a second terminal, run `airlock steer "Focus on the parser"`.
 - At an approval, press **Y** to allow once, **N** to decline, **A** to allow the same action for this session or **E** to give new instructions.

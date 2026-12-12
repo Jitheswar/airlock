@@ -6,6 +6,10 @@
 //! HITL prompts and command allowlists are relaxed for frontier speed, while
 //! git snapshots, crash ledgers, and the resource meter stay intact.
 
+mod redact;
+pub use redact::redact;
+pub(crate) use redact::{clean, clean_error, register_secret, scrub, sensitive};
+
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::Command;
@@ -37,26 +41,15 @@ pub(crate) fn service_url(text: &str) -> crate::TResult<(reqwest::Url, bool)> {
     Ok((url, local))
 }
 
-/// Helpers inherit the user's normal environment, minus provider credentials.
+/// Helpers inherit the user's normal environment, minus credential variables.
 /// This prevents accidental disclosure in child output. Commands still run as
 /// the user, and callers can explicitly supply credentials to an MCP server.
 pub fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
-    for provider in crate::provider::catalogue() {
-        command.env_remove(provider.env_var);
-    }
-    for key in [
-        "AIRLOCK_API_KEY",
-        "CODEX_API_KEY",
-        "CODEX_ACCESS_TOKEN",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "GOOGLE_API_KEY",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "ANTIGRAVITY_API_KEY",
-        "AGY_API_KEY",
-    ] {
-        command.env_remove(key);
+    for (key, _) in std::env::vars_os() {
+        if redact::sensitive(&key.to_string_lossy()) {
+            command.env_remove(key);
+        }
     }
     command
 }

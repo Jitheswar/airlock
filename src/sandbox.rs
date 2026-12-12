@@ -200,7 +200,8 @@ fn host_exec(broker: &Broker, shared: &Shared, id: i64) -> crate::TResult<Value>
     Ok(result)
 }
 
-fn emit_text(shared: &Shared, kv: &DiskKv, text: String) -> crate::TResult<Value> {
+fn emit_text(shared: &Shared, kv: &DiskKv, mut text: String) -> crate::TResult<Value> {
+    crate::security::clean(&mut text);
     let mut state = shared.inner.lock().unwrap();
     let remaining = TEXT_TURN_CAP.saturating_sub(state.text_bytes);
     let output = if text.len() <= remaining.saturating_sub(256) {
@@ -319,7 +320,8 @@ impl Sandbox {
             {
                 let sh = shared.clone();
                 g.set("__host_handoff", Func::from(move |json_text: String| {
-                    let v: Value = serde_json::from_str(&json_text).unwrap_or(Value::Null);
+                    let mut v: Value = serde_json::from_str(&json_text).unwrap_or(Value::Null);
+                    crate::security::scrub(&mut v);
                     sh.inner.lock().unwrap().handoff = Some(v);
                 }))?;
             }
@@ -353,7 +355,8 @@ impl Sandbox {
                         Err(crate::ToolError::new("validation", "invalid media type"))
                     } else {
                         state.media_bytes += b64.len();
-                        state.media.push(json!({"kind": kind, "mime": mime, "data_b64": b64}));
+                        state.media.push(json!({"kind": kind, "mime": crate::security::redact(&mime),
+                            "data_b64": crate::security::redact(&b64)}));
                         Ok(Value::Null)
                     };
                     host_result(result)
@@ -366,8 +369,9 @@ impl Sandbox {
                         if ["context/", "mask/", "spill/"].iter().any(|prefix| key.starts_with(prefix)) {
                             return Err(crate::ToolError::new("validation", format!("reserved KV key {key:?}")));
                         }
-                        let value = serde_json::from_str(&value)
+                        let mut value = serde_json::from_str(&value)
                             .map_err(|e| crate::ToolError::new("validation", format!("KV value: {e}")))?;
+                        crate::security::scrub(&mut value);
                         kv_s.put(&key, &value)?;
                         Ok(Value::Null)
                     })())
@@ -382,7 +386,10 @@ impl Sandbox {
                         kv2.get(&key)
                     };
                     host_result(match data {
-                        Ok(value) => Ok(json!({"found":true,"value":value})),
+                        Ok(mut value) => {
+                            crate::security::scrub(&mut value);
+                            Ok(json!({"found":true,"value":value}))
+                        }
                         Err(e) if e.code == "kv_not_found" => Ok(json!({"found":false})),
                         Err(e) => Err(e),
                     })
@@ -391,7 +398,7 @@ impl Sandbox {
             {
                 let sh = shared.clone();
                 g.set("__host_plan", Func::from(move |s: String| {
-                    sh.inner.lock().unwrap().plan = Some(s);
+                    sh.inner.lock().unwrap().plan = Some(crate::security::redact(&s).into_owned());
                 }))?;
             }
             {
@@ -448,13 +455,15 @@ impl Sandbox {
     fn finish(&self, shared: &Shared, error: Option<ToolError>, elapsed_ms: u64) -> SandboxOutcome {
         let mut state = shared.inner.lock().unwrap();
         let aborted = std::mem::take(&mut state.pending).into_iter().map(|(id, call)| {
-            format!("{}.{name}#{id} {}", call.namespace, crate::tools::truncate(&call.args_json, 120), name = call.name)
+            crate::security::redact(&format!("{}.{}#{id}", call.namespace, call.name)).into_owned()
         }).collect::<Vec<_>>();
         let texts = std::mem::take(&mut state.texts);
         let media = std::mem::take(&mut state.media);
         let plan = state.plan.take();
-        let done = std::mem::take(&mut state.done);
-        let calls = std::mem::take(&mut state.calls);
+        let mut done = std::mem::take(&mut state.done);
+        let mut calls = std::mem::take(&mut state.calls);
+        done.iter_mut().chain(&mut calls).for_each(crate::security::clean);
+        let error = error.map(crate::security::clean_error);
         let handoff = state.handoff.take();
         drop(state);
         let mut ledger: Vec<String> = Vec::new();

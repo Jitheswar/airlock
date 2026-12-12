@@ -50,7 +50,9 @@ impl SteeringQueue {
         Ok(Some(file))
     }
 
-    pub fn submit(&self, note: SteeringNote) -> TResult<()> {
+    pub fn submit(&self, mut note: SteeringNote) -> TResult<()> {
+        crate::security::clean(&mut note.text);
+        note.allow_background.iter_mut().for_each(crate::security::clean);
         if note.text.trim().is_empty() {
             return Err(ToolError::new("validation", "steering note must be non-empty"));
         }
@@ -97,8 +99,10 @@ fn inbox_io(e: io::Error) -> ToolError {
 
 fn read_notes(file: &std::fs::File) -> TResult<Vec<SteeringNote>> {
     io::BufReader::new(file).lines().enumerate().map(|(i, line)| {
-        serde_json::from_str(&line.map_err(inbox_io)?)
-            .map_err(|e| ToolError::new("steering", format!("inbox record {} is invalid: {e}", i + 1)))
+        let mut note: SteeringNote = serde_json::from_str(&line.map_err(inbox_io)?)
+            .map_err(|e| ToolError::new("steering", format!("inbox record {} is invalid: {e}", i + 1)))?;
+        crate::security::clean(&mut note.text);
+        Ok(note)
     }).collect()
 }
 

@@ -179,13 +179,22 @@ impl ReadLedger {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(ToolError::new("read_ledger", format!("{}: {e}", path.display()))),
         };
+        // Migrate legacy ledgers without retaining workspace paths in the log.
+        let hashes: BTreeMap<PathBuf, String> = hashes;
+        let hashes = hashes.into_iter().map(|(path, hash)| {
+            let key = if path.is_absolute() { Self::key(&path) } else { path };
+            (key, hash)
+        }).collect();
         *state = (Some(file), hashes);
         Ok(())
+    }
+    fn key(abs: &Path) -> PathBuf {
+        crate::kv::content_hash(abs.as_os_str().as_encoded_bytes()).into()
     }
     fn record(&self, abs: &Path, hash: &str) -> TResult<()> {
         let mut state = self.state.lock().unwrap();
         let (ledger, hashes) = &mut *state;
-        hashes.insert(abs.to_path_buf(), hash.into());
+        hashes.insert(Self::key(abs), hash.into());
         if let Some(file) = ledger {
             let data = serde_json::to_vec(hashes).map_err(|e| ToolError::new("read_ledger", e.to_string()))?;
             file.write(&data).map_err(|e| ToolError::new("read_ledger", format!("{}: {e}", file.path.display())))?;
@@ -193,7 +202,7 @@ impl ReadLedger {
         Ok(())
     }
     fn get(&self, abs: &Path) -> Option<String> {
-        self.state.lock().unwrap().1.get(abs).cloned()
+        self.state.lock().unwrap().1.get(&Self::key(abs)).cloned()
     }
 }
 
@@ -282,7 +291,8 @@ impl Broker {
     }
     pub fn request_clarification(&self, question: &str, background: &[String]) {
         self.inner.clarifications.lock().unwrap().push(ClarificationRequest {
-            question: question.to_string(), background: background.to_vec() });
+            question: crate::security::redact(question).into_owned(),
+            background: background.iter().map(|s| crate::security::redact(s).into_owned()).collect() });
     }
     pub fn take_clarification(&self) -> Option<ClarificationRequest> {
         self.inner.clarifications.lock().unwrap().drain(..).next()
@@ -404,6 +414,10 @@ impl Broker {
     /// Brokered call: normalize -> validate -> 3-bucket HITL gate -> dispatch
     /// (sync or background) -> validate response.
     pub fn call(&self, ns: &str, name: &str, args: &Value) -> TResult<Value> {
+        self.checked_call(ns, name, args).map_err(crate::security::clean_error)
+    }
+
+    fn checked_call(&self, ns: &str, name: &str, args: &Value) -> TResult<Value> {
         self.ensure_active()?;
         let full = format!("{ns}.{name}");
         if !self.inner.tools.lock().unwrap().contains_key(&full) {
@@ -460,22 +474,23 @@ impl Broker {
             let this = self.clone();
             let d = def.clone();
             let a = call_args.clone();
-            let handle = self.inner.jobs.spawn(move || this.finish_call(&d, &a))?;
+            let handle = self.inner.jobs.spawn(move || this.finish_call(&d, &a).map_err(crate::security::clean_error))?;
             return Ok(json!({"handle": handle, "async": true, "status": "running",
-                "cmd": cmd, "hint": "await wait(handle) to block on the result"}));
+                "cmd": crate::security::redact(cmd), "hint": "await wait(handle) to block on the result"}));
         }
         self.finish_call(&def, &call_args)
     }
 
     fn finish_call(&self, def: &ToolDef, args: &Value) -> TResult<Value> {
         self.ensure_active()?;
-        let out = self.dispatch(def, args)?;
+        let mut out = self.dispatch(def, args)?;
         if let Some(out_schema) = &def.output_schema {
             crate::schema::validate(&out, out_schema)
                 .map_err(|e| ToolError::new("response_validation", format!("{} response invalid: {}", def.full(), e.message))
                     .with_detail("details", e.to_value()))?;
         }
         if def.untrusted_source { self.force_taint(&def.full()); }
+        crate::security::scrub(&mut out);
         Ok(out)
     }
 
@@ -572,8 +587,10 @@ impl Broker {
         let hash = crate::kv::content_hash(&bytes);
         self.inner.reads.record(&root.root().join(&rel), &hash)?;
         let max = args.get("max_bytes").and_then(Value::as_u64).unwrap_or(512 * 1024).min(512 * 1024);
-        let truncated = content.len() as u64 > max;
-        let content = if truncated { &content[..content.floor_char_boundary(max as usize)] } else { content };
+        // Filter before slicing: a prefix of a token can be enough to identify it.
+        let filtered = crate::security::redact(content);
+        let truncated = filtered.len() as u64 > max;
+        let content = &filtered[..filtered.floor_char_boundary(max as usize)];
         Ok(json!({"path":path,"content":content,"bytes":bytes.len(),"truncated":truncated,"content_hash":hash}))
     }
 
@@ -614,11 +631,13 @@ impl Broker {
         if occ.len() != 1 {
             let mut details = BTreeMap::new();
             details.insert("occurrences".into(), json!(occ.len()));
-            if occ.len() > 1 {
+            if content.contains("PRIVATE KEY-----") {
+                // Even a single context line could be part of a private key.
+            } else if occ.len() > 1 {
                 let lines: Vec<Value> = occ.iter().map(|&pos| {
                     let line_no = content[..pos].matches('\n').count() + 1;
                     let line = content.lines().nth(line_no - 1).unwrap_or("");
-                    json!({"line": line_no, "preview": truncate(line, 160)})
+                    json!({"line": line_no, "preview": truncate(&crate::security::redact(line), 160)})
                 }).collect();
                 details.insert("occurrences_lines".into(), Value::Array(lines));
             } else {
@@ -667,9 +686,14 @@ impl Broker {
             let Ok(content) = std::str::from_utf8(&bytes) else { return Ok(true); };
             if content.contains('\0') { return Ok(true); }
             let path = slash_path(relative);
-            for (i, line) in content.lines().enumerate() {
+            let filtered = if content.contains("PRIVATE KEY-----") {
+                crate::security::redact(content)
+            } else { std::borrow::Cow::Borrowed(content) };
+            for (i, line) in filtered.lines().enumerate() {
                 if regex.is_match(line) {
-                    matches.push(json!({"path": path, "line": i + 1, "text": truncate(line, 300)}));
+                    let preview = crate::security::redact(line);
+                    if !regex.is_match(&preview) { continue; }
+                    matches.push(json!({"path": path, "line": i + 1, "text": truncate(&preview, 300)}));
                     if matches.len() >= 200 { return Ok(false); }
                 }
             }
@@ -721,7 +745,7 @@ impl Broker {
         let exclusions = crate::workspace::git_exclusions().collect::<Vec<_>>();
         argsv.extend(exclusions.iter().map(String::as_str));
         let out = run_git(workspace.root(), &argsv)?;
-        Ok(json!({"diff": truncate(&out, 64 * 1024), "truncated": out.len() > 64 * 1024}))
+        Ok(json!({"diff": truncate(&crate::security::redact(&out), 64 * 1024), "truncated": out.len() > 64 * 1024}))
     }
 }
 
@@ -750,7 +774,7 @@ fn slash_path(path: &Path) -> String {
 fn nearest_lines(content: &str, search: &str) -> Value {
     let needle = search.lines().next().unwrap_or("");
     let mut scored: Vec<(usize, usize, String)> = content.lines().enumerate().map(|(i, line)| {
-        (common_prefix_len(line.trim(), needle.trim()), i + 1, truncate(line, 160))
+        (common_prefix_len(line.trim(), needle.trim()), i + 1, truncate(&crate::security::redact(line), 160))
     }).collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     scored.truncate(3);

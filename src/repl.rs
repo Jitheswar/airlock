@@ -306,7 +306,7 @@ pub(super) fn run(
         }
         if history_enabled {
             if let Err(e) = editor
-                .add_history_entry(input)
+                .add_history_entry(airlock::security::redact(input).as_ref())
                 .and_then(|_| editor.append_history(&hist_path))
             {
                 eprintln!("Could not save history {}: {e}", hist_path.display());

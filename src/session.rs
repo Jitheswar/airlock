@@ -4,7 +4,7 @@
 use crate::context::ContextManager;
 use crate::error::{ToolError, TResult};
 use crate::handoff::Handoff;
-use crate::ir::{extract_exec_code, Msg, Role};
+use crate::ir::{extract_exec_code, Block, Msg, Role};
 use crate::kv::{mask_observations, DiskKv, SessionStore, CONTEXT_HIGH_WATER_CHARS};
 use crate::profiles::{Ablation, ModelProfile};
 use crate::provider::{CompleteOpts, ProviderChain};
@@ -293,9 +293,10 @@ impl Runner {
         let kv = self.store.kv();
         let cm = ContextManager::resume(kv.clone(), &events)?;
         broker.set_context_manager(cm.clone());
+        let prompt = crate::security::redact(prompt);
         self.store.append("user", json!({"text": prompt}))?;
         let mut history = events_to_history(&events);
-        history.push(Msg::user(prompt));
+        history.push(Msg::user(&prompt));
         let mut signatures = self.signatures_for_prompt();
         if self.boundary == Boundary::FullAccess {
             signatures.push("Full access: shell runs as the user with network and no approval. Explicit file paths may leave the workspace. Rewind covers only eligible workspace files.".into());
@@ -422,9 +423,16 @@ impl Runner {
                 obs(&TurnNotice::Meter(meter));
             }
             for h in &response.failover { self.store.append("failover", json!(h))?; }
-            let assistant = response.message;
-            final_text = assistant.text_only();
+            let mut assistant = response.message;
             let exec = extract_exec_code(&assistant)?;
+            for block in &mut assistant.content {
+                match block {
+                    Block::Text { text } => crate::security::clean(text),
+                    Block::ToolCall { args, .. } => crate::security::scrub(args),
+                    _ => (),
+                }
+            }
+            final_text = assistant.text_only();
             check_turn(turn, &clock)?;
             if exec.is_some() { git_snapshot(&self.root, &self.store, turn)?; }
             self.store.append("assistant", json!({
@@ -860,6 +868,33 @@ mod tests {
         ];
         let canonical: usize = messages.iter().map(|m| m.to_value().to_string().len()).sum();
         assert_eq!(history_size(&messages), canonical);
+    }
+
+    #[test]
+    fn scrub_secrets_in_requests_events_steering_and_recall() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let store = SessionStore::open(root, "private").unwrap();
+        let broker = Broker::new(root.to_owned(), crate::deny_approver());
+        let code = r#"text('password=private-output'); setPlan('token=private-plan')"#;
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
+            exec_response(code), text_response("success")]), requests: Mutex::new(vec![]) });
+        let chain = seq_chain(mock.clone(), "m", Default::default(), crate::profiles::Profiles::empty());
+        let mut runner = full_runner(root, store.clone(), broker, chain);
+        runner.steering = store.steering();
+        runner.steering.submit_text("Authorization: Bearer private-steer").unwrap();
+        assert!(!String::from_utf8(store.file("steering.jsonl").read().unwrap()).unwrap().contains("private-steer"));
+        runner.run_prompt("api_key=private-input").unwrap();
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let log = std::fs::read_to_string(store.events_path()).unwrap();
+        let recall = store.kv().get_str("context/t0").unwrap();
+        for data in [&log, &recall, &requests[1].to_string()] {
+            assert!(data.contains("[REDACTED]"), "{data}");
+            for secret in ["private-input", "private-steer", "private-output", "private-plan"] {
+                assert!(!data.contains(secret), "leaked {secret}");
+            }
+        }
     }
 
     #[test]

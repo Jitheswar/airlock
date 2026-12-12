@@ -11,6 +11,82 @@ fn cli(root: &std::path::Path) -> Command {
 }
 
 #[test]
+fn tool_results_and_spills_never_echo_known_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let marker = "synthetic-marker-123456";
+    std::fs::write(
+        root.join("config.txt"),
+        format!("note: {marker}\napi_key=hidden-value\nok"),
+    )
+    .unwrap();
+    let code = r#"
+        const path = "config.txt";
+        const file = await tools.fs.read({path});
+        if (file.content.includes("synthetic") || file.content.includes("hidden")) throw Error("raw read");
+        text(file.content);
+        text((await tools.fs.read({path, max_bytes: 14})).content);
+        text(JSON.stringify(await tools.fs.grep({path, pattern:"note"})));
+        try { await tools.fs.edit({path, search:"nothing", replace:"x"}); }
+        catch(e) { text(JSON.stringify(e.details)); }
+        store("task", {password:"opaque-passphrase", value:"synthetic-marker-123456"});
+        text(JSON.stringify(load("task")));
+        setPlan("synthetic-marker-123456");
+        tools.fs.write({path:"skip",content:"sensitive-orphan"});
+        text("synthetic-marker-123456" + "x".repeat(20000));
+        throw Error("problem: synthetic-marker-123456");
+    "#;
+    let output = cli(root)
+        .env("EXAMPLE_ACCESS_TOKEN", marker)
+        .args(["exec", code])
+        .output()
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error"]["message"], "problem: [REDACTED]");
+    let text = result.to_string();
+    assert!(text.contains("[spilled:") && text.contains("note:") && text.contains("ok"));
+    let check = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        for fragment in [
+            "synthetic",
+            "hidden-value",
+            "opaque-passphrase",
+            "sensitive-orphan",
+        ] {
+            assert!(!text.contains(fragment), "leaked {fragment}");
+        }
+    };
+    check(&output.stdout);
+    check(&output.stderr);
+    let session = std::fs::read_dir(root.join(".airlock/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut scanned = 0;
+    for item in std::fs::read_dir(session.join("kv")).unwrap() {
+        check(&std::fs::read(item.unwrap().path()).unwrap());
+        scanned += 1;
+    }
+    assert!(scanned >= 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn subprocess_drops_secret_environment_and_keeps_normal_variables() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = cli(temp.path())
+        .env("EXAMPLE_ACCESS_TOKEN", "synthetic-token")
+        .env("NORMAL_FIXTURE", "visible")
+        .args(["--boundary", "external", "exec",
+            r#"text((await tools.sh.run('echo "$EXAMPLE_ACCESS_TOKEN:$NORMAL_FIXTURE"')).stdout.trim())"#])
+        .output().unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["texts"], serde_json::json!([":visible"]));
+}
+
+#[test]
 fn full_access_is_explicit_and_does_not_change_the_next_run() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
