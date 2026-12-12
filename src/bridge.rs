@@ -158,6 +158,21 @@ fn transcript(msgs: &[Msg], signatures: &[String]) -> String {
     input
 }
 
+fn cli_output(
+    command: Command,
+    timeout: Duration,
+    limit: usize,
+    cancel: &crate::CancellationToken,
+) -> TResult<crate::process::ShellOutput> {
+    crate::process::run_bounded(command, timeout, limit, cancel).map_err(|error| {
+        if cancel.is_cancelled() {
+            ToolError::cancelled()
+        } else {
+            io_error(error)
+        }
+    })
+}
+
 fn io_error(e: std::io::Error) -> ToolError {
     ToolError::new("bridge", format!("subscription CLI: {e}"))
 }
@@ -218,12 +233,17 @@ impl Vendor {
                 format!("{} sign-in failed", self.binary()),
             ));
         }
-        self.check_login(dir.path(), Duration::from_secs(8))
+        self.check_login(dir.path(), Duration::from_secs(8), &Default::default())
     }
 
     // A successful process exit alone can mean an API-key or Console login.
     // Only check the auth method. Status output can include account details.
-    fn check_login(self, dir: &Path, timeout: Duration) -> TResult<()> {
+    fn check_login(
+        self,
+        dir: &Path,
+        timeout: Duration,
+        cancel: &crate::CancellationToken,
+    ) -> TResult<()> {
         let args: &[&str] = match self {
             Self::Claude => &["auth", "status", "--json"],
             Self::Codex => &["login", "status"],
@@ -231,8 +251,12 @@ impl Vendor {
         };
         let mut cmd = self.command(dir)?;
         cmd.stdin(Stdio::null()).args(args);
-        let out =
-            crate::process::run(cmd, timeout.min(Duration::from_secs(8))).map_err(io_error)?;
+        let out = cli_output(
+            cmd,
+            timeout.min(Duration::from_secs(8)),
+            crate::process::OUTPUT_LIMIT,
+            cancel,
+        )?;
         let correct_account = match self {
             Self::Claude => {
                 let auth: Value = serde_json::from_str(&out.stdout).unwrap_or(Value::Null);
@@ -270,11 +294,10 @@ impl Vendor {
             }
         };
         let dir = tempfile::tempdir().map_err(io_error)?;
-        self.check_login(dir.path(), Duration::from_secs(8))?;
+        self.check_login(dir.path(), Duration::from_secs(8), &Default::default())?;
         let mut cmd = self.command(dir.path())?;
         cmd.args(args).stdin(Stdio::null()).env("NO_COLOR", "1");
-        let out =
-            crate::process::run_bounded(cmd, Duration::from_secs(20), limit).map_err(io_error)?;
+        let out = cli_output(cmd, Duration::from_secs(20), limit, &Default::default())?;
         if out.code != 0 {
             return Err(ToolError::new(
                 "models",
@@ -422,7 +445,8 @@ impl Subscription {
         let remaining = || deadline.saturating_duration_since(Instant::now());
         let dir = tempfile::tempdir().map_err(io_error)?;
         if self.verified.get().is_none() {
-            self.vendor.check_login(dir.path(), remaining())?;
+            self.vendor
+                .check_login(dir.path(), remaining(), &opts.cancel)?;
             let _ = self.verified.set(());
         }
         let mut stdin = tempfile::tempfile().map_err(io_error)?;
@@ -459,8 +483,7 @@ impl Subscription {
             cmd.arg("-");
         }
         // Streaming JSON includes a separate event for each text fragment.
-        let out =
-            crate::process::run_bounded(cmd, remaining(), 4 * 1024 * 1024).map_err(io_error)?;
+        let out = cli_output(cmd, remaining(), 4 * 1024 * 1024, &opts.cancel)?;
         if remaining().is_zero() {
             return Err(ToolError::new(
                 "deadline",

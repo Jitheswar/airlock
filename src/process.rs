@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const OUTPUT_LIMIT: usize = 64 * 1024;
+pub(crate) const OUTPUT_LIMIT: usize = 64 * 1024;
 
 #[derive(Default)]
 struct Capture {
@@ -115,11 +115,33 @@ fn isolate_network(_: &mut Command) -> TResult<()> {
 }
 
 pub(crate) fn run(command: Command, timeout: Duration) -> io::Result<ShellOutput> {
-    run_bounded(command, timeout, OUTPUT_LIMIT)
+    run_bounded(command, timeout, OUTPUT_LIMIT, &Default::default())
+}
+
+pub(crate) fn run_bounded(
+    command: Command,
+    timeout: Duration,
+    stdout_limit: usize,
+    cancel: &crate::CancellationToken,
+) -> io::Result<ShellOutput> {
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let result = run_child(command, timeout, stdout_limit, cancel);
+    // Both paths reap the child and stop its group before returning.
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    result
 }
 
 #[cfg(unix)]
-pub(crate) fn run_bounded(mut command: Command, timeout: Duration, stdout_limit: usize) -> io::Result<ShellOutput> {
+fn run_child(
+    mut command: Command,
+    timeout: Duration,
+    stdout_limit: usize,
+    cancel: &crate::CancellationToken,
+) -> io::Result<ShellOutput> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
     use rustix::process::{kill_process_group, Pid, Signal};
     use std::os::unix::process::CommandExt as _;
@@ -144,7 +166,7 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration, stdout_limit:
             if child.try_wait()?.is_some() {
                 return Ok(false);
             }
-            if Instant::now() >= deadline {
+            if cancel.is_cancelled() || Instant::now() >= deadline {
                 return Ok(true);
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -181,7 +203,12 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration, stdout_limit:
 }
 
 #[cfg(not(unix))]
-pub(crate) fn run_bounded(mut command: Command, timeout: Duration, stdout_limit: usize) -> io::Result<ShellOutput> {
+fn run_child(
+    mut command: Command,
+    timeout: Duration,
+    stdout_limit: usize,
+    cancel: &crate::CancellationToken,
+) -> io::Result<ShellOutput> {
     use std::io::{Seek as _, SeekFrom};
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -204,7 +231,7 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration, stdout_limit:
         if let Some(status) = child.try_wait()? {
             break (status.code().unwrap_or(-1), false);
         }
-        if Instant::now() >= deadline {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
             #[cfg(windows)]
             if let Some(job) = &job {
                 job.terminate()?;
@@ -280,5 +307,42 @@ impl WindowsJob {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_launch_does_not_try_to_spawn() {
+        let cancel = crate::CancellationToken::new();
+        cancel.cancel();
+        let command = Command::new("airlock-nonexistent-program");
+        let result = run_bounded(command, Duration::from_secs(1), OUTPUT_LIMIT, &cancel);
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn cancellation_stops_an_active_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let cancel = crate::CancellationToken::new();
+        let token = cancel.clone();
+        let mut cmd = shell_command("echo started > ready; sleep 30");
+        cmd.current_dir(dir.path()).stdin(Stdio::null());
+        let worker = std::thread::spawn(move || {
+            run_bounded(cmd, Duration::from_secs(15), OUTPUT_LIMIT, &token)
+        });
+        let start = Instant::now();
+        while !ready.exists() && !worker.is_finished() && start.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stopped = Instant::now();
+        cancel.cancel();
+        let result = worker.join().unwrap();
+        assert!(ready.exists(), "child did not start before cancellation");
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert!(stopped.elapsed() < Duration::from_secs(3));
     }
 }
