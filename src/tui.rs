@@ -1,3 +1,5 @@
+mod usage;
+
 use super::*;
 use airlock::session::{ResourceMeter, TurnNotice, TurnObserver};
 use airlock::tools::{Approver, HitlRequest};
@@ -17,6 +19,7 @@ enum Update {
     Meter(ResourceMeter),
     Tool(String, String),
     Approval(HitlRequest, Sender<bool>),
+    UsageLimit(airlock::usage_limit::UsageLimit, Sender<bool>),
     Finished(anyhow::Result<String>),
     ModelsRefreshed(anyhow::Result<String>),
 }
@@ -60,6 +63,7 @@ struct Screen {
     entries: Vec<Entry>,
     input: String,
     active: Option<ActiveTurn>,
+    pause: Option<usage::Pause>,
     approvals: VecDeque<(HitlRequest, Sender<bool>)>,
     allowed: Vec<HitlRequest>,
     approval_scroll: u16,
@@ -157,6 +161,7 @@ impl Screen {
     fn cancel_turn(&mut self) {
         let Some(turn) = &self.active else { return };
         turn.cancel.cancel();
+        self.cancel_wait();
         for (_, reply) in self.approvals.drain(..) {
             let _ = reply.send(false);
         }
@@ -181,6 +186,14 @@ impl Screen {
             }
             Update::Meter(meter) => self.meter = Some(meter),
             Update::Tool(label, detail) => self.entries.push(Entry::Tool { label, detail }),
+            Update::UsageLimit(limit, reply) => {
+                self.response.clear();
+                if self.active.is_none() || self.stopping() || self.pause.is_some() {
+                    let _ = reply.send(false);
+                } else {
+                    self.pause = Some(usage::Pause::new(limit, reply));
+                }
+            }
             Update::Approval(request, reply) => {
                 if self.stopping() {
                     let _ = reply.send(false);
@@ -203,6 +216,7 @@ impl Screen {
                 }
             }
             Update::Finished(result) => {
+                self.cancel_wait();
                 self.active = None;
                 self.response.clear();
                 match result {
@@ -240,7 +254,10 @@ impl Screen {
     }
 
     fn paste(&mut self, text: &str) {
-        if self.rewind.is_some() || (!self.approvals.is_empty() && !self.editing_approval) {
+        if self.pause.is_some()
+            || self.rewind.is_some()
+            || (!self.approvals.is_empty() && !self.editing_approval)
+        {
             return;
         }
         self.selected = 0;
@@ -321,6 +338,10 @@ impl Screen {
     }
 
     fn draw(&self, frame: &mut ratatui::Frame<'_>, model: &str) -> u16 {
+        if let Some(pause) = self.pause.as_ref().filter(|_| self.approvals.is_empty()) {
+            pause.draw(frame, model, self.full_access);
+            return 0;
+        }
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let [view, input, footer] = Layout::vertical([
             Constraint::Min(1),
@@ -566,6 +587,10 @@ fn start_turn(
             let _ = notices.send(update);
         });
         let vault = Vault::new(Vault::default_dir());
+        let wait = |limit| {
+            let (reply, answer) = mpsc::channel();
+            tx.send(Update::UsageLimit(limit, reply)).is_ok() && answer.recv().unwrap_or(false)
+        };
         let result = run_turns_with_approval(
             &root,
             &cfg,
@@ -576,6 +601,7 @@ fn start_turn(
             &vault,
             Some(observer),
             approver,
+            Some(&wait),
         );
         let _ = tx.send(Update::Finished(result));
     })
@@ -680,6 +706,9 @@ fn event_loop(
                 "turn worker stopped unexpectedly"
             ))));
         }
+        if screen.pause.is_some() && screen.retry_if_ready(chrono::Utc::now()) {
+            dirty = true;
+        }
         let now = screen
             .active
             .as_ref()
@@ -691,7 +720,11 @@ fn event_loop(
             elapsed = now;
             dirty = false;
         }
-        if !event::poll(Duration::from_millis(75))? {
+        let interval = screen
+            .pause
+            .as_ref()
+            .map_or(Duration::from_millis(75), usage::Pause::poll_interval);
+        if !event::poll(interval)? {
             continue;
         }
         dirty = true;
@@ -703,6 +736,10 @@ fn event_loop(
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
             _ => continue,
         };
+        if screen.pause.is_some() && screen.approvals.is_empty() {
+            screen.wait_key(key);
+            continue;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(turn) = screen.rewind {
             match key.code {
@@ -903,12 +940,10 @@ fn event_loop(
                             Err(err) => screen.message("Error", err.to_string()),
                         }
                     }
-                    text if screen.active.is_some() => {
-                        match store.steering().submit_text(text) {
-                            Ok(()) => screen.message("Queued steering", text),
-                            Err(error) => screen.message("Error", error.to_string()),
-                        }
-                    }
+                    text if screen.active.is_some() => match store.steering().submit_text(text) {
+                        Ok(()) => screen.message("Queued steering", text),
+                        Err(error) => screen.message("Error", error.to_string()),
+                    },
                     text => {
                         screen.message("You", text);
                         cfg.cancel = session_cancel.child_token();

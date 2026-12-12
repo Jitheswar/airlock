@@ -623,11 +623,13 @@ fn print_notice(n: &airlock::session::TurnNotice) {
 #[allow(clippy::too_many_arguments)]
 fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>) -> anyhow::Result<String> {
     run_turns_with_approval(root, cfg, store, prompt, providers, max_turns, vault, observer,
-        airlock::approver_from_policy(&cfg.hitl))
+        airlock::approver_from_policy(&cfg.hitl), None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver) -> anyhow::Result<String> {
+fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver,
+    wait: Option<&dyn Fn(airlock::usage_limit::UsageLimit) -> bool>,
+) -> anyhow::Result<String> {
     if let Some(level) = cfg.effort {
         models::effort(level.as_str(), providers, vault)?;
     }
@@ -668,7 +670,7 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
         },
         routing, steering, boundary: cfg.boundary, policy: cfg.policy.clone(),
     };
-    runner.run_prompt_with_stream(prompt, observer, cfg.stream).map_err(|e| anyhow::anyhow!(e))
+    runner.run_prompt_with_wait(prompt, observer, cfg.stream, wait).map_err(|e| anyhow::anyhow!(e))
 }
 
 fn chain_for(providers: &[String], vault: &Vault, profiles: &airlock::profiles::Profiles) -> TResult<provider::ProviderChain> {
