@@ -6,6 +6,7 @@ pub use subscription::{refresh_subscription, subscription_efforts};
 use crate::bridge::Vendor;
 use crate::provider::{catalogue, Vault};
 use anyhow::{ensure, Context};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
@@ -18,8 +19,12 @@ const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 const MAX_CACHE: usize = 512 * 1024;
 
 #[derive(Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct Catalog(BTreeMap<String, Vec<String>>);
+pub struct Catalog {
+    #[serde(rename = "_etag", skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(flatten)]
+    providers: BTreeMap<String, Vec<String>>,
+}
 
 fn source_id(provider: &str) -> &str {
     match provider {
@@ -65,9 +70,18 @@ fn bounded(mut reader: impl Read, limit: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn valid_etag(tag: &str) -> bool {
+    let value = tag.strip_prefix("W/").unwrap_or(tag);
+    value.len() <= 128
+        && value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
 impl Catalog {
     pub fn models(&self, id: &str) -> &[String] {
-        self.0.get(id).map_or(&[], Vec::as_slice)
+        self.providers.get(id).map_or(&[], Vec::as_slice)
     }
 
     pub fn subscription_models(&self, vendor: Vendor) -> Vec<String> {
@@ -126,11 +140,10 @@ impl Catalog {
         Ok(())
     }
 
-    fn parse(reader: impl Read) -> anyhow::Result<Self> {
+    fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
         // Borrow the JSON for each provider. Decode one supported provider
         // at a time so the full catalog never needs an in-memory JSON tree.
-        let bytes = bounded(reader, MAX_RESPONSE)?;
-        let data: BTreeMap<String, &RawValue> = serde_json::from_slice(&bytes)?;
+        let data: BTreeMap<String, &RawValue> = serde_json::from_slice(bytes)?;
         let mut map = BTreeMap::new();
         for info in catalogue() {
             let id = source_id(info.id);
@@ -165,7 +178,10 @@ impl Catalog {
                 entries.into_iter().map(|(_, id)| id.clone()).collect(),
             );
         }
-        let catalog = Self(map);
+        let catalog = Self {
+            providers: map,
+            etag: None,
+        };
         catalog.validate()?;
         Ok(catalog)
     }
@@ -174,20 +190,27 @@ impl Catalog {
         Vault::default_dir().join("models.json")
     }
 
+    fn cached(path: &Path) -> Option<Self> {
+        let file = std::fs::File::open(path).ok()?;
+        let catalog: Self = serde_json::from_slice(&bounded(file, MAX_CACHE).ok()?).ok()?;
+        catalog.validate().ok()?;
+        Some(catalog)
+    }
+
     pub fn load() -> Self {
-        let cached = std::fs::File::open(Self::cache_path())
-            .ok()
-            .and_then(|file| bounded(file, MAX_CACHE).ok())
-            .and_then(|data| serde_json::from_slice::<Self>(&data).ok())
-            .filter(|catalog| catalog.validate().is_ok());
-        cached.unwrap_or_else(|| {
+        Self::cached(&Self::cache_path()).unwrap_or_else(|| {
             serde_json::from_str(include_str!("../data/models.json"))
                 .expect("bundled model catalog")
         })
     }
 
-    fn replace(reader: impl Read, path: &Path) -> anyhow::Result<usize> {
-        let catalog = Self::parse(reader)?;
+    fn count(&self) -> usize {
+        self.providers.values().map(Vec::len).sum()
+    }
+
+    fn replace(bytes: &[u8], etag: Option<String>, path: &Path) -> anyhow::Result<usize> {
+        let mut catalog = Self::parse(bytes)?;
+        catalog.etag = etag;
         let mut data = serde_json::to_vec_pretty(&catalog)?;
         data.push(b'\n');
         ensure!(
@@ -195,25 +218,70 @@ impl Catalog {
             "Model cache exceeded its size limit"
         );
         crate::kv::atomic_write(path, &data)?;
-        Ok(catalog.0.values().map(Vec::len).sum())
+        Ok(catalog.count())
     }
 
     pub fn refresh() -> anyhow::Result<usize> {
-        let response = reqwest::blocking::Client::builder()
+        let client = reqwest::Client::builder()
             .user_agent(concat!("airlock/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .https_only(true)
+            .build()?;
+        // One timeout for the entire response, including slow, partial reads.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()?
-            .get(SOURCE)
-            .send()
-            .context("Could not reach Models.dev")?;
+            .block_on(Self::fetch(client.get(SOURCE), &Self::cache_path()))
+    }
+
+    async fn fetch(request: reqwest::RequestBuilder, path: &Path) -> anyhow::Result<usize> {
+        let mut request = request.header(ACCEPT_ENCODING, "gzip");
+        let cached = Self::cached(path);
+        let conditional = cached.filter(|c| c.etag.as_deref().is_some_and(valid_etag));
+        if let Some(tag) = conditional.as_ref().and_then(|c| c.etag.as_deref()) {
+            request = request.header(IF_NONE_MATCH, tag);
+        }
+        let mut response = request.send().await.context("Could not reach Models.dev")?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(conditional
+                .context("No valid cached model catalog")?
+                .count());
+        }
         ensure!(
-            response.status().is_success(),
+            response.status() == reqwest::StatusCode::OK,
             "Models.dev returned {}",
             response.status()
         );
-        Self::replace(response, &Self::cache_path())
+
+        let tag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|h| h.to_str().ok())
+            .filter(|s| valid_etag(s))
+            .map(str::to_owned);
+        let compressed = match response.headers().get(CONTENT_ENCODING) {
+            None => false,
+            Some(v) if v.as_bytes().eq_ignore_ascii_case(b"identity") => false,
+            Some(v) if v.as_bytes().eq_ignore_ascii_case(b"gzip") => true,
+            _ => anyhow::bail!("Unsupported model catalog encoding"),
+        };
+        // Limit both the bytes on the wire and the expanded document.
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                chunk.len() <= MAX_RESPONSE - body.len(),
+                "Model catalog exceeded its size limit"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        if compressed {
+            body = bounded(
+                flate2::read::MultiGzDecoder::new(body.as_slice()),
+                MAX_RESPONSE,
+            )?;
+        }
+        Self::replace(&body, tag, path)
     }
 }
 
@@ -235,6 +303,70 @@ mod tests {
             }
         }
         data.validate().unwrap();
+    }
+
+    #[test]
+    fn conditional_refresh_validates_gzip_and_uses_only_a_healthy_cache() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let mut source = json!({});
+        for provider in catalogue() {
+            source[source_id(provider.id)] = json!({"models":{"demo":{
+                "id":"demo", "tool_call":true, "modalities":{"input":["text"],"output":["text"]}
+            }}});
+        }
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        serde_json::to_writer(&mut gzip, &source).unwrap();
+        let body = gzip.finish().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for i in 0..4 {
+                let (mut stream, _) = server.accept().unwrap();
+                let request = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_ascii_lowercase();
+                assert!(request.contains("accept-encoding: gzip"));
+                assert_eq!(
+                    request.contains("if-none-match: w/\"test\""),
+                    matches!(i, 1 | 2)
+                );
+                let (status, bytes) = match i {
+                    1 => ("304 Not Modified", &[][..]),
+                    2 => ("200 OK", &body[..body.len() - 4]), // missing checksum trailer
+                    _ => ("200 OK", body.as_slice()),
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nETag: W/\"test\"\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", bytes.len()).unwrap();
+                stream.write_all(bytes).unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refresh = || runtime.block_on(Catalog::fetch(client.get(&url), &path));
+        assert_eq!(refresh().unwrap(), catalogue().len());
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(refresh().unwrap(), catalogue().len());
+        assert!(refresh().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        std::fs::write(&path, br#"{"_etag":"W/\"test\""}"#).unwrap();
+        assert_eq!(refresh().unwrap(), catalogue().len());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        worker.join().unwrap();
     }
 
     #[test]
@@ -264,7 +396,7 @@ mod tests {
         data["openrouter"]["models"]["demo/model:free"] = model("demo/model:free");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("models.json");
-        Catalog::replace(data.to_string().as_bytes(), &path).unwrap();
+        Catalog::replace(data.to_string().as_bytes(), None, &path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let cached: Catalog = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(cached.models("openai"), ["newer", "older"]);
@@ -273,7 +405,7 @@ mod tests {
             .iter()
             .any(|s| s == "demo/model:free"));
         for bad in ["{}", "not JSON"] {
-            assert!(Catalog::replace(bad.as_bytes(), &path).is_err());
+            assert!(Catalog::replace(bad.as_bytes(), None, &path).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
         assert!(bounded(std::io::repeat(0), 20).is_err());

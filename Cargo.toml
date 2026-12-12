@@ -26,6 +26,7 @@ regex = "1.13"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
 # Reuse reqwest's runtime and buffers to interrupt in-flight provider I/O.
 bytes = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 tokio-util = "0.7.20"
 rquickjs = { version = "0.8", features = ["parallel"] }
