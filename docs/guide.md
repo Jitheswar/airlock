@@ -114,6 +114,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+After a CLI upgrade, run `cargo test --locked --lib installed_cli_flags -- --ignored` with `claude`, `codex` and `agy` on your PATH. This checks their help output in temporary profiles without signing in. The regular test suite replays subscription responses offline.
+
 The model has one tool, `exec(code)`. It can combine searches, reads, edits and tests in one JavaScript call. QuickJS runs the code and Airlock checks each operation. Try it without a model in this repository.
 
 ```sh

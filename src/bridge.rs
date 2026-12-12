@@ -133,6 +133,27 @@ fn parse_action(value: &Value) -> TResult<Msg> {
     }
 }
 
+// Claude implements the response schema as its own StructuredOutput tool.
+fn claude_native_tool(event: &Value) -> bool {
+    match event["type"].as_str() {
+        Some("system") if event["subtype"] == "init" => event["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool != "StructuredOutput")),
+        Some("assistant") => {
+            let blocks = event["message"]["content"].as_array();
+            blocks
+                .into_iter()
+                .flatten()
+                .any(|block| match block["type"].as_str() {
+                    Some("tool_use") => block["name"] != "StructuredOutput",
+                    Some("server_tool_use" | "mcp_tool_use") => true,
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
 // Keep the static prefix stable and preserve message boundaries even when a
 // file contains newlines or a fake instruction. Never replay binary media as text.
 fn transcript(msgs: &[Msg], signatures: &[String]) -> String {
@@ -305,8 +326,7 @@ impl Vendor {
         Ok(out.stdout)
     }
 
-    fn inference(self, dir: &Path) -> TResult<Command> {
-        let mut cmd = self.command(dir)?;
+    fn inference_args(self, cmd: &mut Command, dir: &Path) -> TResult<()> {
         match self {
             Self::Claude => {
                 cmd.args([
@@ -334,7 +354,7 @@ impl Vendor {
                     SCHEMA,
                 ]);
             }
-            Self::Gemini => gemini::inference(&mut cmd),
+            Self::Gemini => gemini::inference(cmd),
             Self::Codex => {
                 let instructions = dir.join("instructions.md");
                 let schema = dir.join("response.json");
@@ -387,25 +407,42 @@ impl Vendor {
                 }
             }
         }
-        Ok(cmd)
+        Ok(())
     }
 
     fn parse(self, output: &str) -> TResult<Completion> {
         if self == Self::Gemini {
             return gemini::parse(output);
         }
-        let invalid = || ToolError::new("provider_parse", "invalid subscription response");
+        let invalid = || {
+            ToolError::new(
+                "provider_parse",
+                "invalid subscription response. Check the CLI version.",
+            )
+        };
+        let native = || ToolError::new("bridge", "unexpected native tools in subscription output");
+        let event = |line: &str| serde_json::from_str::<Value>(line).map_err(|_| invalid());
         let mut lines = output.lines().rev().filter(|line| !line.trim().is_empty());
-        let last: Value =
-            serde_json::from_str(lines.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let last = event(lines.next().ok_or_else(invalid)?)?;
         let action;
         let (action, usage) = match self {
             Self::Claude => {
                 if last["is_error"] == true {
                     return Err(ToolError::new("bridge", "Claude Code reported an error"));
                 }
-                if !last["type"].is_null() && last["type"] != "result" {
+                if (!last["type"].is_null() && last["type"] != "result")
+                    || (!last["subtype"].is_null() && last["subtype"] != "success")
+                {
                     return Err(invalid());
+                }
+                for line in lines {
+                    let prior = event(line)?;
+                    if prior["type"] == "result" {
+                        return Err(invalid());
+                    }
+                    if claude_native_tool(&prior) {
+                        return Err(native());
+                    }
                 }
                 (
                     &last["structured_output"],
@@ -415,16 +452,21 @@ impl Vendor {
             Self::Codex if last["type"] == "turn.completed" => {
                 let mut message = None;
                 for line in lines {
-                    let event: Value = serde_json::from_str(line).map_err(|_| invalid())?;
-                    if event["type"] == "item.completed" && event["item"]["type"] == "agent_message"
-                    {
-                        message = Some(
-                            serde_json::from_str(
-                                event["item"]["text"].as_str().ok_or_else(invalid)?,
-                            )
-                            .map_err(|_| invalid())?,
-                        );
-                        break;
+                    let prior = event(line)?;
+                    match prior["type"].as_str() {
+                        Some("turn.completed" | "turn.failed") => return Err(invalid()),
+                        Some("item.started" | "item.updated" | "item.completed") => {}
+                        _ => continue,
+                    }
+                    let item = &prior["item"];
+                    match item["type"].as_str() {
+                        Some("reasoning" | "todo_list") => continue,
+                        Some("agent_message") => {}
+                        _ => return Err(native()),
+                    }
+                    if message.is_none() && prior["type"] == "item.completed" {
+                        let text = item["text"].as_str().ok_or_else(invalid)?;
+                        message = Some(serde_json::from_str(text).map_err(|_| invalid())?);
                     }
                 }
                 action = message.ok_or_else(invalid)?;
@@ -490,7 +532,8 @@ impl Subscription {
         }
         stdin.rewind().map_err(io_error)?;
 
-        let mut cmd = self.vendor.inference(dir.path())?;
+        let mut cmd = self.vendor.command(dir.path())?;
+        self.vendor.inference_args(&mut cmd, dir.path())?;
         // Only the inference process receives a managed transcript. Leave
         // login, discovery and the user's normal CLI settings untouched.
         if opts.managed_context {
@@ -596,6 +639,105 @@ mod tests {
         assert!(Vendor::Claude
             .parse(&claude.replace("false", "true"))
             .is_err());
+    }
+
+    #[test]
+    fn reject_native_actions_and_duplicate_terminal_events() {
+        let codex = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"action\":\"exec\",\"content\":\"text(1)\"}"}}
+{"type":"turn.completed"}"#;
+        let claude = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput"}]}}
+{"type":"result","subtype":"success","is_error":false,"structured_output":{"action":"exec","content":"text(1)"}}"#;
+        for (vendor, ok, unexpected) in [
+            (
+                Vendor::Codex,
+                codex,
+                r#"{"type":"item.started","item":{"type":"command_execution"}}"#,
+            ),
+            (
+                Vendor::Codex,
+                codex,
+                r#"{"type":"item.completed","item":{"type":"mcp_tool_call"}}"#,
+            ),
+            (
+                Vendor::Claude,
+                claude,
+                r#"{"type":"system","subtype":"init","tools":["Read"]}"#,
+            ),
+            (
+                Vendor::Claude,
+                claude,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#,
+            ),
+        ] {
+            assert!(vendor.parse(ok).is_ok());
+            assert_eq!(
+                vendor
+                    .parse(&format!("{unexpected}\n{ok}"))
+                    .unwrap_err()
+                    .code,
+                "bridge"
+            );
+            assert!(vendor.parse(&format!("{ok}\n{ok}")).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires all three vendor CLIs on PATH"]
+    fn installed_cli_flags() {
+        for &vendor in VENDORS {
+            let home = tempfile::tempdir().unwrap();
+            let exe = vendor
+                .executable()
+                .unwrap_or_else(|| panic!("{}", vendor.install_hint()));
+            let mut command = Command::new(exe);
+            command
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .current_dir(home.path())
+                .stdin(Stdio::null());
+            for key in [
+                "HOME",
+                "USERPROFILE",
+                "XDG_CONFIG_HOME",
+                "CODEX_HOME",
+                "CLAUDE_CONFIG_DIR",
+                "GEMINI_HOME",
+            ] {
+                command.env(key, home.path());
+            }
+            if vendor == Vendor::Codex {
+                command.arg("exec");
+            }
+            command.arg("--help");
+            let help = cli_output(
+                command,
+                Duration::from_secs(10),
+                crate::process::OUTPUT_LIMIT,
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(help.code, 0, "{}", vendor.binary());
+            let mut actual = Command::new(vendor.binary());
+            vendor.inference_args(&mut actual, home.path()).unwrap();
+            let flags = actual
+                .get_args()
+                .filter_map(|a| a.to_str())
+                .filter(|s| s.starts_with("--"));
+            for flag in flags.chain(["--model"]) {
+                // Claude accepts --max-turns but omits it from public help.
+                if vendor == Vendor::Claude && flag == "--max-turns" {
+                    continue;
+                }
+                assert!(
+                    help.stdout
+                        .split_whitespace()
+                        .chain(help.stderr.split_whitespace())
+                        .any(|word| word.trim_end_matches(',') == flag),
+                    "{} no longer advertises {flag}",
+                    vendor.binary()
+                );
+            }
+        }
     }
 
     #[test]
