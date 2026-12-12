@@ -441,7 +441,7 @@ impl Broker {
                     .unwrap_or_else(|_| deterministic_json(&call_args)),
                 reason: format!("bucket {} — {}; mutating/egress calls escalate to HITL",
                     bucket.as_str(),
-                    if tainted { format!("tainted by {}", self.taint_sources().join(", ")) } else if network { "network access requested".into() }
+                    if tainted { format!("tainted by {}", self.taint_sources().join(", ")) } else if network { "host filesystem and network access requested".into() }
                     else { "destructive command or explicit HITL rule".into() }),
                 tainted,
             };
@@ -692,7 +692,8 @@ impl Broker {
             timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
             if timeout.is_zero() { return Err(ToolError::new("deadline", "prompt deadline reached before starting shell")); }
         }
-        let out = crate::process::shell(&self.inner.root, &cmd_str, timeout, isolated, &self.cancel)?;
+        let jail = if isolated { Some(self.inner.workspace.as_deref().map_err(Clone::clone)?) } else { None };
+        let out = crate::process::shell(&self.inner.root, &cmd_str, timeout, jail, &self.cancel)?;
         Ok(json!({
             "cmd": cmd_str, "exit_code": out.code, "stdout": out.stdout, "stderr": out.stderr,
             "duration_ms": start.elapsed().as_millis(), "network_jailed": isolated,
@@ -823,12 +824,12 @@ pub fn builtin_tools() -> Vec<ToolDef> {
         ToolDef::new("fs", "grep", "Regex search over workspace files (line results, capped).",
             json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"}},"required":["pattern"],"additionalProperties":false}))
             .contract("Runs a Rust-regex search over workspace text files and returns up to 200 line matches with 1-based line numbers and 300-character line previews. It scans a single file when `path` names one, otherwise walks the tree (skipping `.git`, `target`, `node_modules`, `.airlock`, and binary-looking files). Use it to locate definitions and call sites before reading the surrounding code. Caveats: an invalid regex is a validation error, results silently stop at the 200-match cap, and it searches content \u{2014} use fs.glob when you only need filenames. Skip it for a single known file; fs.read is exact and cheaper."),
-        ToolDef::new("sh", "run", "Run a shell command: sh.run(cmd, {timeoutMs, async}) or sh.run({cmd,...}). Host mode isolates the network unless network:true.",
+        ToolDef::new("sh", "run", "Run a shell command: sh.run(cmd, {timeoutMs, async}) or sh.run({cmd,...}). Offline host commands run in an isolated workspace.",
             json!({"anyOf":[
                 {"type":"object","properties":{"cmd":{"type":"string"},"network":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1},"timeoutMs":{"type":"integer","minimum":1},"async":{"type":"boolean"}},"required":["cmd"],"additionalProperties":false},
                 {"type":"array","prefixItems":[{"type":"string"},{"type":"object","properties":{"network":{"type":"boolean"},"timeoutMs":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1},"async":{"type":"boolean"}},"additionalProperties":false}],"minItems":1,"maxItems":2}
             ]})).mutating().egress()
-            .contract("Runs a shell command string in the workspace and returns exit_code, stdout, stderr (each capped at 64KiB), duration, and whether the network jail applied. Host mode requires a Linux network namespace for offline commands. Request `network:true` only when the task needs egress and the user can approve it. `timeout_ms` defaults to 30s and is capped at 300s; a timeout kills the process and returns exit_code -1 with the captured output so far. Use it for builds, test suites, and other ground-truth checks \u{2014} its exit code is the deterministic signal \u{2014} and remember that files it modifies will trip STALE_FILE on your next fs.edit until you re-read them. Skip it for plain file reads/edits, which the fs tools do with confinement and hashing."),
+            .contract("Runs a shell command string in the workspace and returns exit_code, stdout, stderr (each capped at 64KiB), duration, and whether the network jail applied. Offline host commands require Linux Bubblewrap and run in /workspace with a private home. Request `network:true` only when the user can approve host file and network access. `timeout_ms` defaults to 30s and is capped at 300s; a timeout kills the process and returns exit_code -1 with the captured output so far. Use it for builds, test suites, and other ground-truth checks \u{2014} its exit code is the deterministic signal \u{2014} and remember that files it modifies will trip STALE_FILE on your next fs.edit until you re-read them. Skip it for plain file reads/edits, which the fs tools do with confinement and hashing."),
         ToolDef::new("git", "status", "git status --porcelain.",
             json!({"type":"object","properties":{},"additionalProperties":false}))
             .contract("Returns the current branch and porcelain status entries (status code + path) for the workspace. Use it to see exactly what changed before reviewing a diff or declaring a task done. It is read-only and cheap, and safe to call any number of times. Skip it when you only need file contents \u{2014} fs.read and git.diff answer those directly." ),

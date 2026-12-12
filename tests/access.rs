@@ -81,3 +81,49 @@ fn repl_can_enable_then_revoke_full_access() {
         ["blocked", "fixture", "blocked"]
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_shell_sees_project_but_not_host_files_or_session_state() {
+    let workspace = tempfile::tempdir().unwrap();
+    let sibling = tempfile::tempdir().unwrap();
+    let target = sibling.path().join("hello.txt");
+    std::fs::write(&target, "private").unwrap();
+    std::fs::write(workspace.path().join("hello.txt"), "project").unwrap();
+    std::fs::write(workspace.path().join(".env"), "private").unwrap();
+    std::fs::create_dir(workspace.path().join(".airlock")).unwrap();
+    std::fs::write(workspace.path().join(".airlock/private"), "private").unwrap();
+    let cmd = format!(
+        r#"test -z "$TEST_HOST_VALUE" || exit 21
+           test ! -r "$HOME/hello.txt" || exit 22
+           test ! -r '{}' || exit 23
+           test ! -r .airlock/private || exit 24
+           if cat .env | grep -q private; then exit 25; fi
+           cat hello.txt && printf ok > changed"#,
+        target.to_string_lossy().replace('\'', "'\\''")
+    );
+    let code = format!(
+        "text(JSON.stringify(await tools.sh.run({})))",
+        serde_json::to_string(&cmd).unwrap()
+    );
+    let result = cli(workspace.path())
+        .env("HOME", sibling.path())
+        .env("TEST_HOST_VALUE", "private")
+        .args(["exec", &code])
+        .output()
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let changed = workspace.path().join("changed");
+    if !result.status.success() {
+        // Restricted CI runners may forbid namespaces. Never fall back to
+        // an unrestricted command in that case.
+        assert_eq!(data["error"]["code"], "network_isolation", "{result:?}");
+        assert!(!changed.exists());
+        return;
+    }
+    let out: serde_json::Value = serde_json::from_str(data["texts"][0].as_str().unwrap()).unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["stdout"], "project");
+    assert_eq!(std::fs::read_to_string(changed).unwrap(), "ok");
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "private");
+}

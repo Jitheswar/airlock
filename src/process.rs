@@ -51,24 +51,31 @@ pub(crate) fn shell(
     root: &Path,
     source: &str,
     timeout: Duration,
-    isolated: bool,
+    jail: Option<&crate::workspace::Workspace>,
     cancel: &crate::CancellationToken,
 ) -> TResult<ShellOutput> {
-    let failed = |e| ToolError::retry("shell_io", format!("sh.run: {e}"));
-    let mut command = shell_command(source);
-    command.current_dir(root).stdin(Stdio::null());
-    if isolated {
-        isolate_network(&mut command)?;
-    }
-    run_bounded(command, timeout, OUTPUT_LIMIT, cancel).map_err(|e| {
+    let mut command = match jail {
+        Some(workspace) => offline_command(workspace, source)?,
+        None => {
+            let mut command = shell_command(source);
+            command.current_dir(root);
+            command
+        }
+    };
+    command.stdin(Stdio::null());
+    let output = run_bounded(command, timeout, OUTPUT_LIMIT, cancel).map_err(|e| {
         if cancel.is_cancelled() {
             ToolError::cancelled()
-        } else if isolated && matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) {
-            ToolError::new("network_isolation", format!("could not create a network namespace: {e}. Use an isolated Linux workspace or explicitly approve a network-enabled command."))
+        } else if jail.is_some() {
+            isolation_error()
         } else {
-            failed(e)
+            ToolError::retry("shell_io", format!("sh.run: {e}"))
         }
-    })
+    })?;
+    if jail.is_some() && output.code != 0 && output.stderr.starts_with("bwrap:") {
+        return Err(isolation_error());
+    }
+    Ok(output)
 }
 
 fn shell_command(source: &str) -> Command {
@@ -96,21 +103,99 @@ fn shell_command(source: &str) -> Command {
     command
 }
 
-#[cfg(target_os = "linux")]
-fn isolate_network(command: &mut Command) -> TResult<()> {
-    use rustix::thread::{unshare_unsafe, UnshareFlags};
-    use std::os::unix::process::CommandExt as _;
-    // Runs after fork and before exec. The child makes one system call and
-    // changes only its network namespace.
-    unsafe {
-        command.pre_exec(|| unshare_unsafe(UnshareFlags::NEWNET).map_err(io::Error::from));
-    }
-    Ok(())
+fn isolation_error() -> ToolError {
+    ToolError::new("network_isolation", "Offline shell needs Bubblewrap and Linux user namespaces. Use file tools or an isolated workspace.")
 }
 
 #[cfg(not(target_os = "linux"))]
-fn isolate_network(_: &mut Command) -> TResult<()> {
-    Err(ToolError::new("network_isolation", "network isolation requires Linux. Explicitly approve a network-enabled command or use an isolated workspace with --boundary external."))
+fn offline_command(_: &crate::workspace::Workspace, _: &str) -> TResult<Command> {
+    Err(isolation_error())
+}
+
+#[cfg(target_os = "linux")]
+fn offline_command(workspace: &crate::workspace::Workspace, source: &str) -> TResult<Command> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt as _;
+
+    // Start with an empty mount namespace. Never expose the host home,
+    // temporary directory, configuration, sockets or environment. Use the
+    // system binary directly so a project PATH entry cannot impersonate it.
+    let mut command = Command::new("/usr/bin/bwrap");
+    command.env_clear().current_dir("/").args([
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "HOME",
+        "/tmp/home",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/tmp/home",
+    ]);
+    for path in [
+        "/bin",
+        "/lib",
+        "/lib64",
+        "/usr/bin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/share",
+    ] {
+        command.args(["--ro-bind-try", path, path]);
+    }
+    // Resolve the workspace once. Bubblewrap consumes and closes this
+    // descriptor before starting the shell. Keep CLOEXEC in the parent.
+    let dir = workspace
+        .directory_handle()
+        .map_err(|_| isolation_error())?;
+    command
+        .arg("--bind-fd")
+        .arg(dir.as_raw_fd().to_string())
+        .arg("/workspace");
+    for entry in dir.entries().map_err(|_| isolation_error())? {
+        let entry = entry.map_err(|_| isolation_error())?;
+        let name = entry.file_name();
+        if !crate::workspace::protected(&name) {
+            continue;
+        }
+        let path = Path::new("/workspace").join(name);
+        let kind = entry.file_type().map_err(|_| isolation_error())?;
+        if kind.is_dir() {
+            command
+                .arg("--tmpfs")
+                .arg(&path)
+                .arg("--remount-ro")
+                .arg(&path);
+        } else if kind.is_file() {
+            command.args(["--ro-bind", "/dev/null"]).arg(&path);
+        }
+    }
+    command.args(["--chdir", "/workspace", "--", "/bin/sh", "-c", source]);
+    // SAFETY: only the async-signal-safe fcntl syscall runs after fork.
+    unsafe {
+        command.pre_exec(move || {
+            rustix::io::fcntl_setfd(&dir, rustix::io::FdFlags::empty()).map_err(io::Error::from)
+        });
+    }
+    Ok(command)
 }
 
 pub(crate) fn run(command: Command, timeout: Duration) -> io::Result<ShellOutput> {

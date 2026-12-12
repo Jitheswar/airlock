@@ -316,7 +316,7 @@ pub fn render_text(r: &BenchReport) -> String {
 
 /// Run the caller's verification command in its selected workspace.
 pub fn run_check(root: &Path, source: &str) -> CheckReport {
-    let outcome = crate::process::shell(root, source, std::time::Duration::from_secs(300), false, &Default::default());
+    let outcome = crate::process::shell(root, source, std::time::Duration::from_secs(300), None, &Default::default());
     match outcome {
         Ok(out) => {
             let diagnostic = (out.code != 0).then(|| crate::tools::truncate(

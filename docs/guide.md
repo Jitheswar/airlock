@@ -85,7 +85,7 @@ This works in the interactive screen. Scripts receive an error, and API fallback
 
 ## Permissions
 
-**Host** is the default. Airlock's file tools stay in the workspace and block sensitive paths. Shell commands run with your filesystem permissions. Offline commands require Linux network namespaces. Network access normally requires approval.
+**Host** is the default. Airlock's file tools stay in the workspace and block sensitive paths. Offline shell commands use Linux Bubblewrap (`bwrap`) and user namespaces. They see the project at `/workspace`, read-only system tools and libraries, a private home, and no host network. If isolation is unavailable, the command fails. A network-enabled command runs with your host filesystem and network access and normally requires approval.
 
 **Full access** lets the agent edit files anywhere your user can and run commands with network access without approval. Use `airlock --full-access` or `/access full`. Switch back with `/access host`. This affects future actions in the current process.
 

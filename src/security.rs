@@ -1,7 +1,7 @@
 //! Execution boundaries. Full access is an explicit operator choice.
 //!
 //! `host` (default): full QuickJS isolation, CaMeL provenance tainting,
-//! `unshare --net`, and HITL gates — for running on the user's own OS.
+//! an isolated offline shell, and HITL gates — for running on the user's own OS.
 //! `external`: an ephemeral container/VM is the real boundary, so internal
 //! HITL prompts and command allowlists are relaxed for frontier speed, while
 //! git snapshots, crash ledgers, and the resource meter stay intact.

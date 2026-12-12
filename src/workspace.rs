@@ -52,6 +52,11 @@ impl Workspace {
         Ok((workspace, name.into()))
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn directory_handle(&self) -> io::Result<Dir> {
+        self.dir.try_clone()
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
