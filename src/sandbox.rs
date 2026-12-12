@@ -59,6 +59,7 @@ struct SharedInner {
     plan: Option<String>,
     done: Vec<String>,
     calls: Vec<String>,
+    command_failure: Option<String>,
     handoff: Option<Value>,
     paused: Duration,
 }
@@ -96,6 +97,25 @@ impl Shared {
     fn active_ms(&self, elapsed: Duration) -> u64 {
         elapsed.saturating_sub(self.inner.lock().unwrap().paused).as_millis() as u64
     }
+    // JS may successfully handle a failing build. Keep the exit signal even
+    // when the script emits only a selected excerpt or no text at all.
+    fn observe_command(&self, value: &Value) {
+        let Some(code) = value["exit_code"].as_i64().filter(|&code| code != 0) else { return; };
+        let mut words = value["cmd"].as_str().unwrap_or("").split_whitespace();
+        let label = match (words.next(), words.next()) {
+            (Some("cargo"), Some("test")) => "cargo test",
+            (Some("cargo"), Some("check")) => "cargo check",
+            (Some("cargo"), Some("build")) => "cargo build",
+            (Some("cargo"), Some("clippy")) => "cargo clippy",
+            (Some("go" | "npm" | "pnpm" | "yarn" | "make"), Some("test")) | (Some("pytest"), _) => "tests",
+            (Some("make" | "rustc" | "gcc" | "clang" | "tsc"), _) => "build",
+            _ => "sh.run",
+        };
+        let mut state = self.inner.lock().unwrap();
+        if state.command_failure.is_none() || label != "sh.run" {
+            state.command_failure = Some(format!("{label} exited {code}"));
+        }
+    }
     fn add_pause(&self, duration: Duration) { self.inner.lock().unwrap().paused += duration; }
 }
 
@@ -107,6 +127,7 @@ pub struct SandboxOutcome {
     pub plan: Option<String>,
     pub done: Vec<String>,
     pub calls: Vec<String>,
+    pub command_failure: Option<String>,
     pub aborted_orphans: Vec<String>,
     /// Structured completion handoff emitted via handoff({...}).
     pub handoff: Option<Value>,
@@ -242,6 +263,7 @@ fn host_exec(broker: &Broker, shared: &Shared, id: i64) -> crate::TResult<Value>
         .map_err(|e| crate::ToolError::new("validation", format!("tool arguments: {e}")))?;
     shared.inner.lock().unwrap().calls.push(format!("{}.{}", call.namespace, call.name));
     let result = broker.call(&call.namespace, &call.name, &args)?;
+    if call.namespace == "sh" && call.name == "run" { shared.observe_command(&result); }
     if broker.is_mutating(&call.namespace, &call.name) {
         shared.inner.lock().unwrap().done.push(format!("{}.{}", call.namespace, call.name));
     }
@@ -340,6 +362,7 @@ impl Sandbox {
                     let v = b.wait_handle(&handle);
                     sh.add_pause(t.elapsed());
                     if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                        sh.observe_command(&v["value"]);
                         sh.inner.lock().unwrap().done.push(format!("[JOB_WAIT] {handle}"));
                     }
                     sh.reply(v.to_string())
@@ -549,6 +572,7 @@ impl Sandbox {
         done.iter_mut().chain(&mut calls).for_each(crate::security::clean);
         let error = error.map(crate::security::clean_error);
         let handoff = state.handoff.take();
+        let command_failure = state.command_failure.take();
         drop(state);
         let mut ledger: Vec<String> = Vec::new();
         for d in &done { ledger.push(format!("[DONE] {d}")); }
@@ -559,7 +583,7 @@ impl Sandbox {
         let status_line = Some(format!("[exec: {:.1}s / {:.1}s]",
             elapsed_ms as f64 / 1000.0, self.limits.wall_ms as f64 / 1000.0));
         SandboxOutcome {
-            ledger, texts, media, plan, done, calls, aborted_orphans: aborted, handoff, error,
+            ledger, texts, media, plan, done, calls, command_failure, aborted_orphans: aborted, handoff, error,
             elapsed_ms, status_line,
         }
     }
@@ -568,7 +592,7 @@ impl Sandbox {
             else { ToolError::new("sandbox", msg) };
         SandboxOutcome {
             ledger: vec![format!("[ERROR] {error}")], texts: vec![], media: vec![], plan: None,
-            done: vec![], calls: vec![], aborted_orphans: vec![], handoff: None, error: Some(error),
+            done: vec![], calls: vec![], command_failure: None, aborted_orphans: vec![], handoff: None, error: Some(error),
             elapsed_ms: 0,
             status_line: Some(format!("[exec: 0.0s / {:.1}s]", self.limits.wall_ms as f64 / 1000.0)),
         }
@@ -608,6 +632,20 @@ mod tests {
         "#);
         assert!(out.error.is_none(), "{:?}", out.ledger);
         assert_eq!(out.texts, ["one", "two", "validation", "validation", "validation"]);
+    }
+
+    #[test]
+    fn command_failures_survive_successful_scripts_and_job_waits() {
+        let (_dir, b, kv) = setup();
+        let sb = Sandbox::new(b.with_boundary(crate::security::Boundary::External), kv, Default::default());
+        for code in ["await tools.sh.run('exit 23')", "await wait((await tools.sh.run('exit 23', {async:true})).handle)"] {
+            let out = sb.run(code);
+            assert!(out.error.is_none(), "{:?}", out.ledger);
+            assert_eq!(out.command_failure.as_deref(), Some("sh.run exited 23"));
+        }
+        let shared = Shared::new();
+        shared.observe_command(&json!({"cmd":"cargo test --private-option", "exit_code":101}));
+        assert_eq!(shared.inner.lock().unwrap().command_failure.as_deref(), Some("cargo test exited 101"));
     }
 
     #[test]

@@ -1,8 +1,5 @@
-//! Disk KV spill store, append-only session event log (`events.jsonl`) and
-//! Restorable Observation Masking: old tool outputs are replaced in-context
-//! by `load("<key>")` references pointing at disk KV. Nothing is summarised,
-//! errors and user/system rules are never masked, and every masked value is
-//! byte-for-byte recoverable via `load`.
+//! Disk KV spill store and append-only session event log.
+//! Context pruning reuses the durable tool results indexed by context.rs.
 
 mod storage;
 pub(crate) use storage::StatePath;
@@ -354,46 +351,6 @@ pub fn list_sessions(root: &Path) -> TResult<Vec<String>> {
     Ok(sessions.into_iter().map(|(_, _, id)| id).collect())
 }
 
-/// Restorable Observation Masking over canonical message JSON-ish values.
-/// `messages` are IR messages (see ir.rs). Old tool-result blocks beyond the
-/// last `keep_recent` are spilled to KV and replaced with a load() ref.
-/// System/user blocks and error results are never masked.
-pub fn mask_observations(messages: &mut [Value], kv: &DiskKv, keep_recent: usize) -> TResult<usize> {
-    let total_chars: usize = messages.iter().map(|m| m.to_string().len()).sum();
-    if total_chars <= CONTEXT_HIGH_WATER_CHARS { return Ok(0); }
-    // collect indices of tool-role messages / tool_result blocks, newest first
-    let mut masked = 0usize;
-    let mut seen_recent = 0usize;
-    // iterate newest -> oldest, skipping the most recent `keep_recent` tool results
-    for idx in (0..messages.len()).rev() {
-        let is_tool_result = messages[idx].get("role").and_then(|r| r.as_str()) == Some("tool");
-        if !is_tool_result { continue; }
-        seen_recent += 1;
-        if seen_recent <= keep_recent { continue; }
-        let blocks = match messages[idx].get_mut("content").and_then(|c| c.as_array_mut()) {
-            Some(b) => b, None => continue,
-        };
-        for block in blocks.iter_mut() {
-            if block.get("kind").and_then(|k| k.as_str()) != Some("tool_result") { continue; }
-            let content = block.get("content").cloned().unwrap_or(Value::Null);
-            let text = content.to_string();
-            if text.contains("[masked:") { continue; }
-            let is_error = block.get("is_error").and_then(|v| v.as_bool()) == Some(true);
-            if is_error { continue; } // keep errors intact
-            let key = format!("mask/{}", &hex(text.as_bytes())[..16]);
-            kv.put(&key, &content)?;
-            *block = json!({
-                "kind": "tool_result",
-                "tool_call_id": block.get("tool_call_id").cloned().unwrap_or(Value::Null),
-                "content": format!("[masked: load(\"{key}\") — {} chars spilled to disk KV]", text.chars().count()),
-                "is_error": false,
-            });
-            masked += 1;
-        }
-    }
-    Ok(masked)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,30 +536,6 @@ mod tests {
         let evs = s.read_all().unwrap();
         assert_eq!(evs.len(), 2);
         assert_eq!(s.snapshots().unwrap().get(&0).unwrap(), "abc");
-    }
-    #[test]
-    fn masking_spills_and_keeps_errors() {
-        let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path();
-        let s = SessionStore::create(root).unwrap();
-        let kv = s.kv();
-        let big = "x".repeat(200_000);
-        let mut msgs = vec![
-            json!({"role":"system","content":[{"kind":"text","text":"rules"}]}),
-            json!({"role":"user","content":[{"kind":"text","text":"go"}]}),
-            json!({"role":"tool","content":[{"kind":"tool_result","tool_call_id":"1","content":big}]}),
-            json!({"role":"tool","content":[{"kind":"tool_result","tool_call_id":"2","content":"{\"code\":\"x\"}","is_error":true}]}),
-            json!({"role":"tool","content":[{"kind":"tool_result","tool_call_id":"3","content":"recent"}]}),
-        ];
-        let n = mask_observations(&mut msgs, &kv, 1).unwrap();
-        assert_eq!(n, 1);
-        let masked_text = msgs[2]["content"][0]["content"].as_str().unwrap();
-        assert!(masked_text.contains("load(\"mask/"));
-        // error kept intact
-        assert!(msgs[3]["content"][0]["content"].as_str().unwrap().contains("code"));
-        // restorable
-        let key = masked_text.split("load(\"").nth(1).unwrap().split('"').next().unwrap();
-        assert_eq!(kv.get(key).unwrap().as_str().unwrap().len(), 200_000);
     }
     #[test]
     fn session_id_sanitized() {

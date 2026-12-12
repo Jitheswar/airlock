@@ -5,7 +5,7 @@ use crate::context::ContextManager;
 use crate::error::{ToolError, TResult};
 use crate::handoff::Handoff;
 use crate::ir::{extract_exec_code, Block, Msg, Role};
-use crate::kv::{mask_observations, DiskKv, SessionStore, CONTEXT_HIGH_WATER_CHARS};
+use crate::kv::{DiskKv, SessionStore, CONTEXT_HIGH_WATER_CHARS};
 use crate::profiles::{Ablation, ModelProfile};
 use crate::provider::{CompleteOpts, ProviderChain};
 use crate::routing::{Route, RoutingPolicy, TurnSignal};
@@ -43,7 +43,7 @@ pub enum TurnNotice {
 pub type TurnObserver = std::sync::Arc<dyn Fn(&TurnNotice) + Send + Sync>;
 
 pub fn render_ledger_value(out: &SandboxOutcome) -> Value {
-    json!({
+    let mut result = json!({
         "status": out.status_line,
         "elapsed_ms": out.elapsed_ms,
         "texts": out.texts,
@@ -57,7 +57,9 @@ pub fn render_ledger_value(out: &SandboxOutcome) -> Value {
         // Sorted-last key: the dynamic meter is appended at the very end of
         // the tool result by the IR compiler, never into the static prefix.
         "zz_signal": out.status_line,
-    })
+    });
+    if let Some(failure) = &out.command_failure { result["command_failure"] = json!(failure); }
+    result
 }
 
 /// Stamp the full per-turn resource meter onto a direct exec result (CLI
@@ -345,24 +347,20 @@ impl Runner {
         for turn in start_turn..start_turn.saturating_add(self.max_turns as u64) {
             check_turn(turn, &clock)?;
             drain_notes(&mut history)?;
+            // Reuse the copy already stored for load("context/tN"). Apply
+            // replacements before cloning history, including on resume.
+            cm.apply(&mut history);
+            let mut ctx_chars = history_size(&history) + sys_prompt.len();
+            if ctx_chars > threshold {
+                let count = cm.reclaim(ctx_chars - threshold * 3 / 4);
+                if count > 0 {
+                    cm.apply(&mut history);
+                    self.store.append("masking", json!({"masked": count, "pruned": cm.take_changes()}))?;
+                    ctx_chars = history_size(&history) + sys_prompt.len();
+                }
+            }
             let mut msgs = vec![Msg::system(sys_prompt)];
             msgs.extend(history.iter().cloned());
-            // Model-managed pruning: replace stale outputs with load() refs.
-            cm.apply(&mut msgs);
-            let mut ctx_chars = history_size(&msgs);
-            // Automatic masking is only an edge-of-window fallback: guided
-            // profiles use the high-water mark; self-managing frontier
-            // profiles only fall back at the hard limit.
-            if ctx_chars > threshold {
-                let mut vals: Vec<Value> = msgs.iter().map(|m| m.to_value()).collect();
-                let n = mask_observations(&mut vals, &kv, 2)?;
-                if n > 0 { self.store.append("masking", json!({"masked": n, "fallback": true}))?; }
-                msgs = vals.iter().filter_map(Msg::from_value).collect();
-                if msgs.first().map(|m| m.role) != Some(Role::System) {
-                    msgs.insert(0, Msg::system(sys_prompt));
-                }
-                ctx_chars = history_size(&msgs);
-            }
             let turn_no = (turn - start_turn + 1) as usize;
             let route: Route = routing.decide(signal);
             let observe_text = |text: Option<&str>| {
