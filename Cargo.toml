@@ -23,6 +23,7 @@ getrandom = "0.4"
 sha2 = "0.10"
 aes-gcm = "0.11"
 regex = "1.13"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
 # Reuse reqwest's runtime and buffers to interrupt in-flight provider I/O.
 bytes = "1"

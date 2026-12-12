@@ -1,6 +1,7 @@
 //! Treat a signed-in vendor CLI as an inference backend. The CLI sees a
 //! temporary working directory and a schema. Only Runner executes tool calls.
 mod gemini;
+mod limits;
 
 use crate::ir::{self, Block, Msg, Role, WireKind};
 use crate::provider::{CompleteOpts, Completion, Usage};
@@ -321,7 +322,8 @@ impl Vendor {
                     "--max-turns",
                     "2",
                     "--output-format",
-                    "json",
+                    "stream-json",
+                    "--verbose",
                     "--json-schema",
                     SCHEMA,
                 ]);
@@ -342,6 +344,7 @@ impl Vendor {
                     "read-only",
                     "--color",
                     "never",
+                    "--json",
                     "-c",
                     r#"approval_policy="never""#,
                     "-c",
@@ -374,27 +377,54 @@ impl Vendor {
     }
 
     fn parse(self, output: &str) -> TResult<Completion> {
-        let decode = || {
-            serde_json::from_str::<Value>(output)
-                .map_err(|_| ToolError::new("provider_parse", "invalid subscription response"))
-        };
-        let envelope;
+        if self == Self::Gemini {
+            return gemini::parse(output);
+        }
+        let invalid = || ToolError::new("provider_parse", "invalid subscription response");
+        let mut lines = output.lines().rev().filter(|line| !line.trim().is_empty());
+        let last: Value =
+            serde_json::from_str(lines.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let action;
         let (action, usage) = match self {
             Self::Claude => {
-                envelope = decode()?;
-                if envelope["is_error"] == true {
+                if last["is_error"] == true {
                     return Err(ToolError::new("bridge", "Claude Code reported an error"));
                 }
+                if !last["type"].is_null() && last["type"] != "result" {
+                    return Err(invalid());
+                }
                 (
-                    &envelope["structured_output"],
-                    Usage::parse(WireKind::Anthropic, &envelope),
+                    &last["structured_output"],
+                    Usage::parse(WireKind::Anthropic, &last),
                 )
             }
-            Self::Codex => {
-                envelope = decode()?;
-                (&envelope, None)
+            Self::Codex if last["type"] == "turn.completed" => {
+                let mut message = None;
+                for line in lines {
+                    let event: Value = serde_json::from_str(line).map_err(|_| invalid())?;
+                    if event["type"] == "item.completed" && event["item"]["type"] == "agent_message"
+                    {
+                        message = Some(
+                            serde_json::from_str(
+                                event["item"]["text"].as_str().ok_or_else(invalid)?,
+                            )
+                            .map_err(|_| invalid())?,
+                        );
+                        break;
+                    }
+                }
+                action = message.ok_or_else(invalid)?;
+                let usage = Usage::parse(WireKind::OpenAiResponses, &last).map(|mut usage| {
+                    usage.cached_tokens = last["usage"]["cached_input_tokens"]
+                        .as_u64()
+                        .map(|n| n.min(usage.input_tokens));
+                    usage
+                });
+                (&action, usage)
             }
-            Self::Gemini => return gemini::parse(output),
+            // Older launchers can return the schema object directly.
+            Self::Codex if !output.trim().contains('\n') => (&last, None),
+            _ => return Err(invalid()),
         };
         Ok(Completion {
             message: parse_action(action)?,
@@ -478,24 +508,76 @@ impl Subscription {
                 "subscription request reached the prompt deadline",
             ));
         }
-        if out.code != 0 {
+        let error = if out.code == 0 {
+            match self.vendor.parse(&out.stdout) {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            }
+        } else {
             // Never persist raw CLI stderr: vendors may echo the entire prompt.
-            return Err(ToolError::new(
+            ToolError::new(
                 "bridge",
                 format!(
                     "{} exited with code {}. Check your subscription, model and CLI version.",
                     self.vendor.binary(),
                     out.code
                 ),
-            ));
+            )
+        };
+        if let Some(mut limit) = limits::rejected(self.vendor, &out.stdout, out.code != 0) {
+            // Only ask for metadata after a confirmed rejection. Never poll
+            // while waiting and never send the conversation to this command.
+            if self.vendor == Vendor::Gemini && limit.reset_at.is_none() {
+                let mut cmd = self.vendor.command(dir.path())?;
+                cmd.args(["usage", "--json"]).stdin(Stdio::null());
+                if let Some(usage) = cli_output(
+                    cmd,
+                    remaining().min(Duration::from_secs(5)),
+                    crate::process::OUTPUT_LIMIT,
+                    &opts.cancel,
+                )
+                .ok()
+                .filter(|out| out.code == 0)
+                .and_then(|out| limits::gemini_usage(&out.stdout))
+                {
+                    limit = usage;
+                }
+            }
+            if opts.cancel.is_cancelled() {
+                return Err(ToolError::cancelled());
+            }
+            return Err(limit.error());
         }
-        self.vendor.parse(&out.stdout)
+        Err(error)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_terminal_events_and_usage_from_subscription_streams() {
+        let codex = r#"{"type":"thread.started"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"type":"agent_message","text":"{\"action\":\"reply\",\"content\":\"done\"}"}}
+{"type":"turn.completed","usage":{"input_tokens":15,"cached_input_tokens":10,"output_tokens":5}}"#;
+        let response = Vendor::Codex.parse(codex).unwrap();
+        assert_eq!(response.message.text_only(), "done");
+        assert_eq!(response.usage.unwrap().cached_tokens, Some(10));
+        assert!(Vendor::Codex.parse(codex.lines().nth(2).unwrap()).is_err());
+        assert!(Vendor::Codex
+            .parse(&codex.replace("turn.completed", "turn.failed"))
+            .is_err());
+        let claude = r#"{"type":"system"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}
+{"type":"result","is_error":false,"structured_output":{"action":"reply","content":"done"},"usage":{"input_tokens":12,"output_tokens":9}}"#;
+        let response = Vendor::Claude.parse(claude).unwrap();
+        assert_eq!(response.usage.unwrap().input_tokens, 12);
+        assert!(Vendor::Claude
+            .parse(&claude.replace("false", "true"))
+            .is_err());
+    }
 
     #[test]
     fn only_explicit_structured_exec_is_actionable() {

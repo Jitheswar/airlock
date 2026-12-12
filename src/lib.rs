@@ -28,6 +28,7 @@ pub mod steering;
 pub mod tools;
 pub mod trust;
 pub mod update;
+pub mod usage_limit;
 mod workspace;
 #[cfg(unix)]
 pub mod daemon;
