@@ -355,12 +355,16 @@ fn tool_media<'a>(value: &'a Value, kind: &'a str) -> impl Iterator<Item = (&'a 
 fn tool_result_metadata(value: &Value) -> Value {
     let mut copied = value.clone();
     if let Some(obj) = copied.as_object_mut() {
+        let structured_error = obj.get("error").is_some_and(Value::is_object);
         // The session log retains the complete ledger for replay. On the wire
         // send its meter only once, at the cache-friendly end of the result.
         if let Some(signal @ Value::String(_)) = obj.remove("zz_signal") {
             if obj.get("status") == Some(&signal) { obj.remove("status"); }
             if let Some(Value::Array(ledger)) = obj.get_mut("ledger") {
                 if ledger.last() == Some(&signal) { ledger.pop(); }
+                if structured_error {
+                    ledger.retain(|line| !line.as_str().is_some_and(|s| s.starts_with("[ERROR] ")));
+                }
             }
             for key in ["media", "ledger", "done", "calls", "aborted_orphans", "error", "plan"] {
                 if obj.get(key).is_some_and(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)) {

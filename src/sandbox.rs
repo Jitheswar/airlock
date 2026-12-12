@@ -12,7 +12,10 @@
 //! stack. Only explicit emissions — text()/image()/audio()/setPlan() and the
 //! ledger — enter the LLM context.
 
+mod error;
+
 use crate::kv::{DiskKv, TEXT_TURN_CAP};
+use crate::ToolError;
 use crate::tools::Broker;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -29,7 +32,7 @@ pub struct SandboxLimits {
 
 impl Default for SandboxLimits {
     fn default() -> Self {
-        Self { heap_bytes: 16 * 1024 * 1024, cpu_ticks: 2_000_000, wall_ms: 30_000, max_stack: 1024 * 1024 }
+        Self { heap_bytes: 16 * 1024 * 1024, cpu_ticks: 10_000, wall_ms: 30_000, max_stack: 1024 * 1024 }
     }
 }
 
@@ -52,7 +55,6 @@ struct SharedInner {
     calls: Vec<String>,
     handoff: Option<Value>,
     paused: Duration,
-    caught: Option<String>,
 }
 
 struct Shared { inner: Mutex<SharedInner> }
@@ -78,7 +80,7 @@ pub struct SandboxOutcome {
     pub aborted_orphans: Vec<String>,
     /// Structured completion handoff emitted via handoff({...}).
     pub handoff: Option<Value>,
-    pub error: Option<String>,      // 1:1 line-mapped, host frames stripped
+    pub error: Option<ToolError>,   // bounded diagnostic with guest line and column
     /// Effective exec wall time in ms (HITL pause time excluded).
     pub elapsed_ms: u64,
     /// Real resource signal for the model, e.g. `[exec: 0.4s / 30.0s]` from
@@ -221,7 +223,7 @@ fn emit_text(shared: &Shared, kv: &DiskKv, text: String) -> crate::TResult<Value
 
 impl Sandbox {
     pub fn run(&self, code: &str) -> SandboxOutcome {
-        use rquickjs::{function::Func, Context, Runtime};
+        use rquickjs::{function::Func, CatchResultExt, Context, Runtime};
         if self.broker.cancellation().is_cancelled() { return self.fail("Turn cancelled"); }
         let runtime = match Runtime::new() {
             Ok(r) => r,
@@ -269,12 +271,6 @@ impl Sandbox {
                     let id = inner.next_id;
                     inner.pending.insert(id, PendingCall { namespace: ns, name, args_json });
                     id
-                }))?;
-            }
-            {
-                let sh = shared.clone();
-                g.set("__host_caught", Func::from(move |txt: String| {
-                    sh.inner.lock().unwrap().caught = Some(txt);
                 }))?;
             }
             {
@@ -419,49 +415,37 @@ impl Sandbox {
             return self.fail(&format!("sandbox bootstrap: {e}"));
         }
 
-        // Wrap in async IIFE; leading newline keeps user line numbers 1:1 after adjustment (-1).
-        let wrapped = format!("(async () => {{ try {{\n{code}\n}} catch (e) {{ __host_caught(String(e) + ((e && e.code) ? ' ' + JSON.stringify({{code:e.code,retryable:!!e.retryable,details:e.details||null}}) : '') + '\\n' + ((e && e.stack) ? String(e.stack) : '')); }} }})()");
-        let shared2 = shared.clone();
-        let ticks2 = ticks.clone();
-        let limits2 = self.limits.clone();
-        let drive: Result<Option<String>, String> = ctx.with(|ctx| -> Result<Option<String>, String> {
-            let promise: rquickjs::Promise = ctx.eval(wrapped.as_str()).map_err(|e| format!("{e:?}"))?;
+        // Let QuickJS return the actual thrown value. A leading newline
+        // makes guest line numbers independent of the async wrapper.
+        let wrapped = format!("(async () => {{\n{code}\n}})()");
+        let exceeded = || {
+            if self.broker.cancellation().is_cancelled() {
+                Some(ToolError::cancelled())
+            } else if ticks.load(std::sync::atomic::Ordering::Relaxed) >= self.limits.cpu_ticks {
+                Some(error::cpu())
+            } else if deadline.is_some_and(|d| Instant::now() >= d) || shared.active_ms(start.elapsed()) >= self.limits.wall_ms {
+                Some(error::timeout())
+            } else {
+                None
+            }
+        };
+        let result = ctx.with(|ctx| -> crate::TResult<()> {
+            let promise: rquickjs::Promise = ctx.eval(wrapped.as_str()).catch(&ctx).map_err(error::exception)?;
             loop {
+                if let Some(reason) = exceeded() { return Err(reason); }
                 if let Some(result) = promise.result::<rquickjs::Value>() {
-                    return match result {
-                        Ok(_) => Ok(None),
-                        Err(e) => Ok(Some(map_js_error(&format!("{e:?}")))),
-                    };
+                    return result.catch(&ctx).map(drop).map_err(error::exception);
                 }
-                if self.broker.cancellation().is_cancelled() {
-                    return Ok(Some("Turn cancelled".into()));
-                }
-                let elapsed = shared2.active_ms(start.elapsed());
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) || elapsed >= limits2.wall_ms {
-                    return Ok(Some("wall clock limit exceeded".into()));
-                }
-                if ticks2.load(std::sync::atomic::Ordering::Relaxed) >= limits2.cpu_ticks {
-                    return Ok(Some("CPU limit exceeded".into()));
-                }
-                if !ctx.execute_pending_job() && promise.result::<rquickjs::Value>().is_none() {
-                    return Ok(Some("sandbox stalled: pending promise has no runnable jobs".into()));
+                if !ctx.execute_pending_job() {
+                    return Err(ToolError::new("stalled", "Promise cannot settle. Await a tool call or resolve it explicitly."));
                 }
             }
         });
-        let mut err: Option<String> = match drive {
-            Ok(mapped) => mapped,
-            Err(raw) => Some(map_js_error(&raw)),
-        };
-        if err.is_none() {
-            if let Some(raw_stack) = shared.inner.lock().unwrap().caught.take() {
-                err = Some(map_js_error(&raw_stack));
-            }
-        }
-        if self.broker.cancellation().is_cancelled() { err = Some("Turn cancelled".into()); }
+        let err = exceeded().or_else(|| result.err());
         self.finish(&shared, err, shared.active_ms(start.elapsed()))
     }
 
-    fn finish(&self, shared: &Shared, error: Option<String>, elapsed_ms: u64) -> SandboxOutcome {
+    fn finish(&self, shared: &Shared, error: Option<ToolError>, elapsed_ms: u64) -> SandboxOutcome {
         let mut state = shared.inner.lock().unwrap();
         let aborted = std::mem::take(&mut state.pending).into_iter().map(|(id, call)| {
             format!("{}.{name}#{id} {}", call.namespace, crate::tools::truncate(&call.args_json, 120), name = call.name)
@@ -487,55 +471,16 @@ impl Sandbox {
         }
     }
     fn fail(&self, msg: &str) -> SandboxOutcome {
+        let error = if self.broker.cancellation().is_cancelled() { ToolError::cancelled() }
+            else { ToolError::new("sandbox", msg) };
         SandboxOutcome {
-            ledger: vec![format!("[ERROR] {msg}")], texts: vec![], media: vec![], plan: None,
-            done: vec![], calls: vec![], aborted_orphans: vec![], handoff: None, error: Some(msg.to_string()),
+            ledger: vec![format!("[ERROR] {error}")], texts: vec![], media: vec![], plan: None,
+            done: vec![], calls: vec![], aborted_orphans: vec![], handoff: None, error: Some(error),
             elapsed_ms: 0,
             status_line: Some(format!("[exec: 0.0s / {:.1}s]", self.limits.wall_ms as f64 / 1000.0)),
         }
     }
 }
-
-
-
-/// Map a QuickJS error to a 1:1 line-mapped string with host frames stripped.
-/// Our wrapper adds exactly one leading line, so guest lines = reported - 1.
-pub fn map_js_error(raw: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.contains("__host_") || t.contains("PRELUDE") || t.starts_with("at <anonymous>") && t.contains("__mkTool") {
-            continue;
-        }
-        // remap first :LINE: occurrence per line (guest lines = wrapped - 1)
-        let mut out = String::new();
-        let bytes: Vec<char> = line.chars().collect();
-        let mut i = 0;
-        let mut remapped = false;
-        while i < bytes.len() {
-            if !remapped && bytes[i] == ':' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-                let mut j = i + 1;
-                let mut num = String::new();
-                while j < bytes.len() && bytes[j].is_ascii_digit() { num.push(bytes[j]); j += 1; }
-                if j < bytes.len() && bytes[j] == ':' {
-                    if let Ok(n) = num.parse::<i64>() {
-                        if n > 1 { out.push(':'); out.push_str(&(n - 1).to_string()); i = j; remapped = true; continue; }
-                    }
-                }
-            }
-            out.push(bytes[i]);
-            i += 1;
-        }
-        let out = out.trim().to_string();
-        if !out.is_empty() { lines.push(out); }
-    }
-    let mut s = lines.join("\n");
-    if s.len() > 2000 { s.truncate(2000); }
-    if s.is_empty() { s = raw.chars().take(500).collect(); }
-    s
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,7 +557,18 @@ mod tests {
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         let out = sb.run("const x = 1;\nthrow new Error('boom');");
         let e = out.error.unwrap();
-        assert!(e.contains("boom"), "{e}");
+        assert_eq!(e.message, "boom");
+        assert_eq!(e.details["line"], 2);
+        assert!(!e.to_value().to_string().contains("eval_script"));
+        let syntax = sb.run("const x = ;").error.unwrap();
+        assert_eq!(syntax.code, "js_syntax", "{syntax}");
+        assert_eq!(syntax.details["line"], 1);
+        let tool = sb.run("await tools.fs.read({path:'../secret'})").error.unwrap();
+        assert_eq!(tool.code, "blocked");
+        let unicode = sb.run("throw new Error('😺'.repeat(3000))").error.unwrap();
+        assert!(unicode.message.len() < 330);
+        let thrown = sb.run("throw 'plain failure'").error.unwrap();
+        assert_eq!(thrown.message, "plain failure");
     }
     #[test]
     fn store_load_and_plan() {
@@ -678,8 +634,24 @@ mod tests {
         let sb = Sandbox::new(b, kv, limits);
         let t0 = std::time::Instant::now();
         let out = sb.run("while (true) {}");
-        assert!(out.error.is_some(), "infinite loop must be interrupted");
-        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "took {:?}", t0.elapsed());
+        assert_eq!(out.error.unwrap().code, "cpu_limit");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn failed_isolates_release_memory_and_the_next_run_starts_clean() {
+        let (_dir, broker, kv) = setup();
+        let sandbox = Sandbox::new(broker, kv, Default::default());
+        for (code, reason) in [
+            ("const a = 'x'.repeat(50000000)", "memory_limit"),
+            ("new ArrayBuffer(256 * 1024 * 1024)", "memory_limit"),
+            ("await new Promise(()=>{})", "stalled"),
+            ("const f=()=>f(); f()", "stack_limit"),
+        ] {
+            let error = sandbox.run(code).error.unwrap();
+            assert_eq!(error.code, reason, "{error}");
+            assert_eq!(sandbox.run("text('ok')").texts, ["ok"]);
+        }
     }
     #[test]
     fn wait_async_job_across_exec_turns() {

@@ -498,7 +498,7 @@ pub(super) fn run(
                         outln!("{t}");
                     }
                     if let Some(e) = &out.error {
-                        eprintln!("  {}", paint("31", e));
+                        eprintln!("  {}", paint("31", &e.to_string()));
                     }
                 }
                 _ => outln!("unknown command /{cmd} — try /help"),
