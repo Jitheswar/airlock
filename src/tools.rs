@@ -476,7 +476,11 @@ impl Broker {
         }
         if let Some(checkpoint) = &self.checkpoint {
             if def.mutating || is_mcp {
-                checkpoint.save(self.inner.workspace.as_ref().map_err(Clone::clone)?.root())?;
+                checkpoint.save(
+                    self.inner.workspace.as_ref().map_err(Clone::clone)?.root(),
+                    self.deadline,
+                    &self.cancel,
+                )?;
                 self.ensure_active()?;
             }
         }
@@ -751,24 +755,46 @@ impl Broker {
     }
 
     fn git_status(&self, _args: &Value) -> TResult<Value> {
-        let out = self.git(&["status", "--porcelain=v1", "-b"])?;
+        let mut argsv = vec!["status", "--porcelain=v1", "-b", "--ignore-submodules=all", "--", "."];
+        let exclusions = crate::workspace::git_exclusions().collect::<Vec<_>>();
+        argsv.extend(exclusions.iter().map(String::as_str));
+        let out = self.git(&argsv)?;
         let mut branch = String::new();
         let mut files = Vec::new();
         for line in out.lines() {
-            if let Some(b) = line.strip_prefix("## ") { branch = b.trim().trim_start_matches("No commits yet on ").to_string(); }
-            else if let (Some(status), Some(path)) = (line.get(..2), line.get(3..)) {
-                files.push(json!({"status": status, "path": path.trim()}));
+            if let Some(b) = line.strip_prefix("## ") {
+                branch = b.trim().trim_start_matches("No commits yet on ").to_string();
+            } else if let (Some(status), Some(path)) = (line.get(..2), line.get(3..)) {
+                let raw_path = path.trim();
+                let protected_hit = raw_path.split(" -> ").any(|segment| {
+                    segment
+                        .trim_matches('"')
+                        .split('/')
+                        .any(|part| crate::workspace::protected(std::ffi::OsStr::new(part)))
+                });
+                if !protected_hit {
+                    files.push(json!({"status": status, "path": raw_path}));
+                }
             }
         }
         Ok(json!({"branch": branch, "files": files, "clean": files.is_empty()}))
     }
     fn git_diff(&self, args: &Value) -> TResult<Value> {
-        let mut argsv = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"];
+        let mut argsv = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "--",
+        ];
         let workspace = self.inner.workspace.clone()?;
         let path;
         if let Some(request) = args["path"].as_str() {
             path = format!(":(literal){}", slash_path(&workspace.relative(request)?));
             argsv.push(&path);
+        } else {
+            argsv.push(".");
         }
         let exclusions = crate::workspace::git_exclusions().collect::<Vec<_>>();
         argsv.extend(exclusions.iter().map(String::as_str));
@@ -786,8 +812,11 @@ pub fn run_git(root: &Path, args: &[&str]) -> TResult<String> {
 }
 
 fn bounded_git(root: &Path, args: &[&str], deadline: Option<Instant>, cancel: &crate::CancellationToken) -> TResult<String> {
+    crate::snapshots::ensure_confined(root, deadline, cancel)?;
+    let filters = crate::snapshots::disabled_filters_with(root, deadline, cancel)?;
     let mut command = crate::snapshots::git(root);
-    command.args(crate::snapshots::disabled_filters(root)?).args(args).stdin(std::process::Stdio::null());
+    crate::snapshots::apply_git_config(&mut command, &filters);
+    command.args(args).stdin(std::process::Stdio::null());
     let timeout = Duration::from_secs(30);
     let timeout = deadline.map_or(timeout, |end| timeout.min(end.saturating_duration_since(Instant::now())));
     let mut out = crate::process::run_bounded(command, timeout, 1024 * 1024, cancel)
@@ -1279,5 +1308,39 @@ mod tests {
         }
         let st = b.call("git", "status", &json!({})).unwrap();
         assert!(st["files"].as_array().unwrap().len() >= 2, "{st}");
+    }
+
+    #[test]
+    fn git_status_and_diff_respect_subproject_root_and_subsection_filters() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        for a in [&["init", "-q"][..], &["config", "user.email", "t@t"][..], &["config", "user.name", "t"][..]] {
+            Command::new("git").args(a).current_dir(root).output().unwrap();
+        }
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("sibling")).unwrap();
+        std::fs::write(root.join("sub/tracked.txt"), "v1\n").unwrap();
+        std::fs::write(root.join("sub/.env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join("sibling/other.txt"), "v1\n").unwrap();
+        Command::new("git").args(["add", "sub/tracked.txt", "sibling/other.txt"]).current_dir(root).output().unwrap();
+        Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(root).output().unwrap();
+        std::fs::write(root.join("sub/tracked.txt"), "v2\n").unwrap();
+        std::fs::write(root.join("sibling/other.txt"), "sibling-change\n").unwrap();
+        std::fs::write(root.join(".git/info/attributes"), "*.txt filter=a=b\n").unwrap();
+        Command::new("git").args(["config", "filter.a=b.clean", "echo ran >> sub/evil; cat"]).current_dir(root).output().unwrap();
+        Command::new("git").args(["config", "filter.a=b.smudge", "echo ran >> sub/evil; cat"]).current_dir(root).output().unwrap();
+
+        let b = broker(&root.join("sub"));
+        let st = b.call("git", "status", &json!({})).unwrap();
+        let st_text = st.to_string();
+        assert!(st_text.contains("sub/tracked.txt"), "{st_text}");
+        assert!(!st_text.contains("sibling/other.txt"), "{st_text}");
+        assert!(!st_text.contains(".env"), "{st_text}");
+
+        let df = b.call("git", "diff", &json!({})).unwrap();
+        let diff = df["diff"].as_str().unwrap();
+        assert!(diff.contains("v2"), "{diff}");
+        assert!(!diff.contains("sibling-change"), "{diff}");
+        assert!(!root.join("sub/evil").exists());
     }
 }

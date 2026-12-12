@@ -31,21 +31,21 @@ struct Capture {
 
 impl Capture {
     #[cfg(unix)]
-    fn collect(&mut self, reader: &mut impl Read, limit: usize) -> io::Result<()> {
+    fn collect(&mut self, reader: &mut impl Read, limit: usize) -> io::Result<bool> {
         let mut buffer = [0; 8192];
         for _ in 0..8 {
             match reader.read(&mut buffer) {
-                Ok(0) => break,
+                Ok(0) => return Ok(true),
                 Ok(n) => {
                     check_size((self.bytes.len() + n) as u64, limit)?;
                     self.bytes.extend_from_slice(&buffer[..n]);
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn finish(self, limit: usize) -> String {
@@ -68,6 +68,13 @@ pub(crate) struct ShellOutput {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+}
+
+pub(crate) struct RawOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
 }
 
 pub(crate) fn shell(
@@ -233,6 +240,24 @@ pub(crate) fn run_bounded(
     stdout_limit: usize,
     cancel: &crate::CancellationToken,
 ) -> io::Result<ShellOutput> {
+    let raw = run_raw(command, timeout, stdout_limit, cancel)?;
+    let mut stderr = Capture { bytes: raw.stderr }.finish(OUTPUT_LIMIT);
+    if raw.timed_out {
+        stderr.insert_str(0, &format!("Timed out after {} ms.\n", timeout.as_millis()));
+    }
+    Ok(ShellOutput {
+        code: raw.code,
+        stdout: Capture { bytes: raw.stdout }.finish(stdout_limit),
+        stderr,
+    })
+}
+
+pub(crate) fn run_raw(
+    command: Command,
+    timeout: Duration,
+    stdout_limit: usize,
+    cancel: &crate::CancellationToken,
+) -> io::Result<RawOutput> {
     if cancel.is_cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -245,12 +270,35 @@ pub(crate) fn run_bounded(
 }
 
 #[cfg(unix)]
+fn child_exited_unreaped(child: &mut std::process::Child, group: rustix::process::Pid) -> io::Result<bool> {
+    #[cfg(not(any(
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+        target_os = "cygwin"
+    )))]
+    {
+        use rustix::process::{waitid, WaitId, WaitIdOptions};
+        match waitid(
+            WaitId::Pid(group),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        ) {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => return Ok(false),
+            Err(_) => {}
+        }
+    }
+    Ok(child.try_wait()?.is_some())
+}
+
+#[cfg(unix)]
 fn run_child(
     mut command: Command,
     timeout: Duration,
     stdout_limit: usize,
     cancel: &crate::CancellationToken,
-) -> io::Result<ShellOutput> {
+) -> io::Result<RawOutput> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
     use rustix::process::{kill_process_group, Pid, Signal};
     use std::os::unix::process::CommandExt as _;
@@ -266,13 +314,19 @@ fn run_child(
     let mut out = Capture::default();
     let mut err = Capture::default();
     let deadline = Instant::now() + timeout;
+    let mut out_eof = false;
+    let mut err_eof = false;
     let completion = (|| -> io::Result<bool> {
         fcntl_setfl(&stdout, fcntl_getfl(&stdout)? | OFlags::NONBLOCK)?;
         fcntl_setfl(&stderr, fcntl_getfl(&stderr)? | OFlags::NONBLOCK)?;
         loop {
-            out.collect(&mut stdout, stdout_limit)?;
-            err.collect(&mut stderr, OUTPUT_LIMIT)?;
-            if child.try_wait()?.is_some() {
+            if !out_eof {
+                out_eof = out.collect(&mut stdout, stdout_limit)?;
+            }
+            if !err_eof {
+                err_eof = err.collect(&mut stderr, OUTPUT_LIMIT)?;
+            }
+            if child_exited_unreaped(&mut child, group)? {
                 return Ok(false);
             }
             if cancel.is_cancelled() || Instant::now() >= deadline {
@@ -284,30 +338,39 @@ fn run_child(
     match kill_process_group(group, Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {}
         Err(e) => {
-            child.kill()?;
-            child.wait()?;
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(e.into());
         }
     }
     let status = child.wait()?;
     let timed_out = completion?;
-    // Once the group has stopped, only data buffered in the pipes remains.
-    for _ in 0..16 {
-        out.collect(&mut stdout, stdout_limit)?;
-        err.collect(&mut stderr, OUTPUT_LIMIT)?;
+    // Once the group has stopped, drain remaining pipe data until EOF/WouldBlock.
+    for _ in 0..1024 {
+        let mut progressed = false;
+        if !out_eof {
+            let prev = out.bytes.len();
+            out_eof = out.collect(&mut stdout, stdout_limit)?;
+            progressed |= out.bytes.len() > prev;
+        }
+        if !err_eof {
+            let prev = err.bytes.len();
+            err_eof = err.collect(&mut stderr, OUTPUT_LIMIT)?;
+            progressed |= err.bytes.len() > prev;
+        }
+        if (out_eof && err_eof) || !progressed {
+            break;
+        }
     }
-    let mut stderr = err.finish(OUTPUT_LIMIT);
-    if timed_out {
-        stderr.insert_str(0, &format!("Timed out after {} ms.\n", timeout.as_millis()));
-    }
-    Ok(ShellOutput {
+    Ok(RawOutput {
         code: if timed_out {
             -1
         } else {
             status.code().unwrap_or(-1)
         },
-        stdout: out.finish(stdout_limit),
-        stderr,
+        stdout: out.bytes,
+        stderr: err.bytes,
+        timed_out,
     })
 }
 
@@ -317,7 +380,7 @@ fn run_child(
     timeout: Duration,
     stdout_limit: usize,
     cancel: &crate::CancellationToken,
-) -> io::Result<ShellOutput> {
+) -> io::Result<RawOutput> {
     use std::io::{Seek as _, SeekFrom};
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -360,22 +423,19 @@ fn run_child(
     };
     #[cfg(windows)]
     drop(job);
-    let read = |file: &mut std::fs::File, limit: usize| -> io::Result<String> {
-        let mut capture = Capture::default();
+    let read = |file: &mut std::fs::File, limit: usize| -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
         let bytes = file.metadata()?.len();
         check_size(bytes, limit)?;
         file.seek(SeekFrom::Start(0))?;
-        file.take(bytes).read_to_end(&mut capture.bytes)?;
-        Ok(capture.finish(limit))
+        file.take(bytes).read_to_end(&mut out)?;
+        Ok(out)
     };
-    let mut err = read(&mut stderr, OUTPUT_LIMIT)?;
-    if timed_out {
-        err.insert_str(0, &format!("Timed out after {} ms.\n", timeout.as_millis()));
-    }
-    Ok(ShellOutput {
+    Ok(RawOutput {
         code,
         stdout: read(&mut stdout, stdout_limit)?,
-        stderr: err,
+        stderr: read(&mut stderr, OUTPUT_LIMIT)?,
+        timed_out,
     })
 }
 
