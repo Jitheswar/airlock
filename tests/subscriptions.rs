@@ -250,7 +250,7 @@ case "$*" in
     exit 0 ;;
 esac
 test "$1" = exec
-case "$*" in *"--ignore-user-config"*"--ephemeral"*"--sandbox read-only"*"--output-schema"*"--disable shell_tool"*) ;; *) exit 21 ;; esac
+case "$*" in *"--ignore-user-config"*"--ephemeral"*"--sandbox read-only"*"--json"*"agents.enabled=false"*"features.sleep_tool=false"*"skills.include_instructions=false"*"--output-schema"*"--disable shell_tool"*) ;; *) exit 21 ;; esac
 if [ -n "$EXPECTED_EFFORT" ]; then
     case "$*" in *"model_reasoning_effort=\"$EXPECTED_EFFORT\""*) ;; *) exit 24 ;; esac
 fi

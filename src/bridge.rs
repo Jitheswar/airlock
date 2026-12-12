@@ -351,6 +351,14 @@ impl Vendor {
                     r#"web_search="disabled""#,
                     "-c",
                     "project_doc_max_bytes=0",
+                    // Current models can select a subagent version even
+                    // when the legacy multi_agent feature is disabled.
+                    "-c",
+                    "agents.enabled=false",
+                    "-c",
+                    "features.sleep_tool=false",
+                    "-c",
+                    "skills.include_instructions=false",
                     "-c",
                 ])
                 .arg(format!("model_instructions_file={}", json!(instructions)))
