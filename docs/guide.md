@@ -71,6 +71,18 @@ git diff | airlock
 airlock --provider sub:claude:opus --effort medium "Review this diff"
 ```
 
+## Usage limits
+
+When your provider reports a limit, Airlock pauses the turn. The screen shows the local reset time and a countdown. If the provider omits the reset time, type a delay like `30m`, `5h` or `2d` and press **Enter**.
+
+- **Space** checks or unchecks **Resume after reset**. It starts unchecked.
+- **Esc** or **Ctrl+C** cancels the turn. Closing Airlock stops the timer.
+- Keep Airlock open. If your computer sleeps through the reset, Airlock retries when it wakes up.
+
+Airlock retries the pending model request once with the same context and permissions. It keeps completed tool results and pauses the prompt deadline while waiting. A second limit needs a new confirmation. The timer makes no polling requests.
+
+This works in the interactive screen. Scripts receive an error, and API fallback chains still try the next provider.
+
 ## Permissions
 
 **Host** is the default. Airlock's file tools stay in the workspace and block sensitive paths. Shell commands run with your filesystem permissions. Offline commands require Linux network namespaces. Network access normally requires approval.

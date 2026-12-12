@@ -43,6 +43,8 @@ For a single task, try `airlock "Review my changes for bugs"`.
 | `/access` | Switch between host and full access |
 | `Ctrl+C` | Stop the current task, or quit when idle |
 
+Hit a usage limit? Press **Space** to check **Resume after reset** and keep Airlock open. Press **Esc** to cancel. [How it works](docs/guide.md#usage-limits)
+
 **Full access** lets the agent run commands as you, use the network, and edit files outside your project without asking. Use `/access host` to switch back.
 
 ## Tiers
