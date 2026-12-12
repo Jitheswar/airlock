@@ -8,7 +8,7 @@
 
 mod redact;
 pub use redact::redact;
-pub(crate) use redact::{clean, clean_error, register_secret, scrub, sensitive};
+pub(crate) use redact::{clean, clean_error, is_valid_base64, overlaps_redacted, register_secret, scrub, sensitive};
 
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -47,7 +47,7 @@ pub(crate) fn service_url(text: &str) -> crate::TResult<(reqwest::Url, bool)> {
 pub fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     for (key, _) in std::env::vars_os() {
-        if redact::sensitive(&key.to_string_lossy()) {
+        if redact::sensitive_env(&key.to_string_lossy()) {
             command.env_remove(key);
         }
     }

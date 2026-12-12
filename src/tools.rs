@@ -527,7 +527,13 @@ impl Broker {
                     .map_err(|e| ToolError::new("response_validation", format!("{} response invalid: {}", def.full(), e.message))
                         .with_detail("details", e.to_value()))?;
             }
-            crate::security::scrub(&mut out);
+            if def.full() == "ui.screenshot" {
+                if let Some(mime) = out.get_mut("mime") {
+                    crate::security::scrub(mime);
+                }
+            } else {
+                crate::security::scrub(&mut out);
+            }
             Ok(out)
         })();
         if def.untrusted_source {
@@ -677,15 +683,16 @@ impl Broker {
             let count = sample.len() + matches.count();
             let mut details = json!({"occurrences": count});
             // Even one line of context can expose part of a private key.
-            if !content.contains("PRIVATE KEY-----") {
+            if !content.contains("PRIVATE KEY") {
+                let redacted_view = crate::security::redact(content);
                 if sample.is_empty() {
-                    details["nearest_lines"] = nearest_lines(content, &search);
+                    details["nearest_lines"] = nearest_lines(&redacted_view, &search);
                 } else {
                     let mut lines = Vec::new();
                     for pos in sample {
                         let n = content[..pos].matches('\n').count() + 1;
                         if lines.last().is_some_and(|v: &Value| v["line"] == n) { continue; }
-                        let line = content.lines().nth(n - 1).unwrap_or("");
+                        let line = redacted_view.lines().nth(n - 1).unwrap_or("");
                         lines.push(line_preview(n, line));
                     }
                     details["occurrences_lines"] = Value::Array(lines);
@@ -696,6 +703,14 @@ impl Broker {
                 .with_detail("details", details));
         }
         let pos = sample[0];
+        if self.boundary == Boundary::Host
+            && crate::security::overlaps_redacted(content, pos, pos + search.len())
+        {
+            return Err(ToolError::new(
+                "blocked",
+                "fs.edit cannot modify text overlapping redacted credentials",
+            ));
+        }
         let new_content = format!("{}{}{}", &content[..pos], replace, &content[pos + search.len()..]);
         self.ensure_active()?;
         file.write(new_content.as_bytes(), Some(permissions))?;
@@ -740,15 +755,11 @@ impl Broker {
             let Ok(content) = std::str::from_utf8(&bytes) else { return Ok(true); };
             if content.contains('\0') { return Ok(true); }
             let path = slash_path(relative);
-            let filtered = if content.contains("PRIVATE KEY-----") {
-                crate::security::redact(content)
-            } else { std::borrow::Cow::Borrowed(content) };
+            let filtered = crate::security::redact(content);
             for (i, line) in filtered.lines().enumerate() {
                 if i % 1024 == 0 { self.ensure_active()?; }
                 if regex.is_match(line) {
-                    let preview = crate::security::redact(line);
-                    if !regex.is_match(&preview) { continue; }
-                    matches.push(json!({"path": path, "line": i + 1, "text": truncate(&preview, 300)}));
+                    matches.push(json!({"path": path, "line": i + 1, "text": truncate(line, 300)}));
                     if matches.len() >= 200 { return Ok(false); }
                 }
             }
@@ -1413,5 +1424,63 @@ mod tests {
         assert!(b3.is_tainted());
         assert_eq!(b3.call("ext", "act", &json!({})).unwrap_err().code, "hitl_denied");
         assert_eq!(*seen.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn grep_oracle_and_edit_redaction_bypass_are_blocked() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(
+            root.join("cfg.yml"),
+            "password = supersecretvalue\nother = safe_line\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("pem.txt"),
+            "-----BEGIN PRIVATE KEY-----\nSECRETBODY\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let b = broker(root);
+        let oracle = b
+            .call(
+                "fs",
+                "grep",
+                &json!({"pattern": r"password = (?:super|\[REDACTED\])"}),
+            )
+            .unwrap();
+        assert_eq!(oracle["matches"].as_array().unwrap().len(), 1);
+        let oracle_miss = b
+            .call(
+                "fs",
+                "grep",
+                &json!({"pattern": r"password = (?:supersecretvalue)"}),
+            )
+            .unwrap();
+        assert!(oracle_miss["matches"].as_array().unwrap().is_empty(), "{oracle_miss}");
+
+        b.call("fs", "read", &json!({"path": "cfg.yml"})).unwrap();
+        let e1 = b
+            .call(
+                "fs",
+                "edit",
+                &json!({"path": "cfg.yml", "search": "password =", "replace": "note ="}),
+            )
+            .unwrap_err();
+        assert_eq!(e1.code, "blocked");
+        b.call(
+            "fs",
+            "edit",
+            &json!({"path": "cfg.yml", "search": "other = safe_line", "replace": "other = updated"}),
+        )
+        .unwrap();
+        b.call("fs", "read", &json!({"path": "pem.txt"})).unwrap();
+        let e2 = b
+            .call(
+                "fs",
+                "edit",
+                &json!({"path": "pem.txt", "search": "-----BEGIN PRIVATE KEY-----", "replace": "HEADER"}),
+            )
+            .unwrap_err();
+        assert_eq!(e2.code, "blocked");
     }
 }

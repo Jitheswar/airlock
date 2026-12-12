@@ -448,10 +448,12 @@ impl Sandbox {
                         Err(crate::ToolError::new("output_limit", "media exceeds the per-turn output limit"))
                     } else if !matches!(kind.as_str(), "image" | "audio") || !mime.starts_with(&format!("{kind}/")) {
                         Err(crate::ToolError::new("validation", "invalid media type"))
+                    } else if !crate::security::is_valid_base64(&b64) {
+                        Err(crate::ToolError::new("validation", "invalid base64 media payload"))
                     } else {
                         state.media_bytes += b64.len();
                         state.media.push(json!({"kind": kind, "mime": crate::security::redact(&mime),
-                            "data_b64": crate::security::redact(&b64)}));
+                            "data_b64": b64}));
                         Ok(Value::Null)
                     };
                     host_result(result)
@@ -900,5 +902,18 @@ mod tests {
         assert!(out.error.is_none(), "ledger: {:?}", out.ledger);
         assert!(out.texts.join("").contains("survived"));
         assert!(Duration::from_millis(out.elapsed_ms) + pause <= total);
+    }
+
+    #[test]
+    fn base64_media_containing_token_like_runs_is_not_corrupted() {
+        let (_dir, b, kv) = setup();
+        let payload = "AAAA/AKIA123456789012BBBB";
+        b.set_visual_provider(Arc::new(move |_| Ok((payload.into(), "image/png".into()))));
+        let sb = Sandbox::new(b, kv, SandboxLimits::default());
+        let out = sb.run("const s = await tools.ui.screenshot({}); image(s.b64, s.mime);");
+        assert!(out.error.is_none(), "{:?}", out.ledger);
+        assert_eq!(out.media[0]["data_b64"], payload);
+        let bad = sb.run("image('not valid base64!!', 'image/png');");
+        assert_eq!(bad.error.unwrap().code, "validation");
     }
 }
