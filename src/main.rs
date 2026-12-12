@@ -319,6 +319,7 @@ fn ensure_provider_interactive(vault: &Vault, providers: &mut Vec<String>) -> bo
 #[derive(Clone)]
 struct RunConfig {
     cancel: airlock::CancellationToken,
+    idle_cache: Option<Arc<provider::IdleCache>>,
     hitl: String,
     deadline_ms: u64,
     boundary: Boundary,
@@ -364,6 +365,7 @@ fn build_run_config(root: &Path, cli: &Cli) -> anyhow::Result<RunConfig> {
     }
     Ok(RunConfig {
         cancel: Default::default(),
+        idle_cache: None,
         hitl: cli.hitl.clone(),
         deadline_ms: cli.deadline_secs.saturating_mul(1000),
         boundary: cli.boundary,
@@ -639,6 +641,7 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
         provider::ProviderChain::subscription(airlock::bridge::Subscription::new(vendor, model)).with_profiles(cfg.profiles.clone())
     } else {
         chain_for(providers, vault, &cfg.profiles).map_err(|e| anyhow::anyhow!(e))?
+            .with_idle_cache(cfg.idle_cache.clone())
     };
     let broker = Broker::new(root.to_path_buf(), approver)
         .with_boundary(cfg.boundary).with_policy(cfg.policy.clone())

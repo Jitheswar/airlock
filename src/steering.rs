@@ -84,6 +84,18 @@ impl SteeringQueue {
         }
     }
 
+    // Idle cache checks must never create, drain or lock a session inbox.
+    // On an unreadable inbox, skip the background request.
+    pub(crate) fn has_pending(&self) -> bool {
+        let Some(path) = &self.inner.file else {
+            return !self.inner.mem.lock().unwrap().is_empty();
+        };
+        match path.open(false) {
+            Ok(file) => file.metadata().map_or(true, |m| m.len() != 0),
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
+    }
+
     pub fn pending(&self) -> TResult<usize> {
         if let Some(file) = self.inbox()? {
             Ok(read_notes(&file)?.len())

@@ -386,7 +386,7 @@ impl Runner {
                 };
                 let error = match self.chain.complete_observed(
                     &msgs, &signatures, opts,
-                    (stream && observer.is_some()).then_some(&observe_text),
+                    (stream && observer.is_some()).then_some(&observe_text), budget.estimate(prompt_bytes),
                 ) {
                     Ok(response) => break (response, prompt_bytes),
                     Err(error) => error,

@@ -28,9 +28,11 @@ pub struct ProviderInfo {
     pub env_var: &'static str,
 }
 
+const ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
+
 pub fn catalogue() -> Vec<ProviderInfo> {
     vec![
-        ProviderInfo { id: "anthropic", kind: WireKind::Anthropic, default_base: "https://api.anthropic.com/v1", default_model: "claude-sonnet-5-5", fast_model: "claude-haiku-5-5", env_var: "ANTHROPIC_API_KEY" },
+        ProviderInfo { id: "anthropic", kind: WireKind::Anthropic, default_base: ANTHROPIC_BASE, default_model: "claude-sonnet-5-5", fast_model: "claude-haiku-5-5", env_var: "ANTHROPIC_API_KEY" },
         ProviderInfo { id: "openai", kind: WireKind::OpenAiCompat, default_base: "https://api.openai.com/v1", default_model: "gpt-6.1-terra", fast_model: "gpt-6-luna", env_var: "OPENAI_API_KEY" },
         ProviderInfo { id: "grok", kind: WireKind::OpenAiCompat, default_base: "https://api.x.ai/v1", default_model: "grok-4.7", fast_model: "grok-4.3", env_var: "XAI_API_KEY" },
         ProviderInfo { id: "glm", kind: WireKind::OpenAiCompat, default_base: "https://api.z.ai/api/paas/v4", default_model: "glm-5.4", fast_model: "glm-5.3-flash", env_var: "GLM_API_KEY" },
@@ -158,6 +160,8 @@ impl Endpoint {
     }
 }
 
+mod cache;
+pub use cache::IdleCache;
 mod http;
 pub use http::{HttpTransport, ReqwestTransport, StreamRequest};
 
@@ -248,6 +252,7 @@ pub struct CompleteOpts {
 pub struct ProviderChain {
     pub endpoints: Vec<Endpoint>,
     subscription: Option<crate::bridge::Subscription>,
+    idle_cache: Option<std::sync::Arc<IdleCache>>,
     transport: std::sync::Arc<dyn HttpTransport>,
     cooldown_until: Mutex<HashMap<usize, Instant>>,
     profiles: Profiles,
@@ -259,7 +264,7 @@ impl ProviderChain {
     }
     pub fn with_transport(endpoints: Vec<Endpoint>, t: std::sync::Arc<dyn HttpTransport>) -> Self {
         for endpoint in &endpoints { crate::security::register_secret(&endpoint.api_key); }
-        Self { endpoints, subscription: None, transport: t, cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
+        Self { endpoints, subscription: None, idle_cache: None, transport: t, cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
     }
     pub fn subscription(backend: crate::bridge::Subscription) -> Self {
         Self { subscription: Some(backend), ..Self::new(vec![]) }
@@ -315,10 +320,10 @@ impl ProviderChain {
     }
 
     pub fn complete(&self, msgs: &[Msg], signatures: &[String], opts: CompleteOpts) -> TResult<Completion> {
-        self.complete_observed(msgs, signatures, opts, None)
+        self.complete_observed(msgs, signatures, opts, None, 0)
     }
 
-    pub(crate) fn complete_observed(&self, msgs: &[Msg], signatures: &[String], opts: CompleteOpts, observer: Option<&StreamObserver<'_>>) -> TResult<Completion> {
+    pub(crate) fn complete_observed(&self, msgs: &[Msg], signatures: &[String], opts: CompleteOpts, observer: Option<&StreamObserver<'_>>, estimated_tokens: usize) -> TResult<Completion> {
         if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
         if let Some(sub) = &self.subscription {
             if let Some(observer) = observer { observer(None); }
@@ -344,11 +349,14 @@ impl ProviderChain {
                 tool_signatures: signatures.to_vec(), max_tokens: opts.max_output_tokens.unwrap_or(8192), caps,
                 speed: opts.speed.unwrap_or_default(),
             };
-            let body = compile(ep.kind, msgs, &wire);
+            let mut body = compile(ep.kind, msgs, &wire);
             if let Some(observer) = observer { observer(None); }
             if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
             let emit = |text: &str| { if let Some(observer) = observer { observer(Some(text)); } };
             let stream = observer.map(|_| (ep.kind, &emit as &dyn Fn(&str)));
+            let cache = self.idle_cache.as_ref().and_then(|idle| {
+                idle.prepare(self, &mut body, estimated_tokens).map(|sent| (idle, sent))
+            });
             let result = self.transport.post_turn(&ep.url(), &body, &ep.headers(), timeout, stream, &opts.cancel);
             if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
             match result {
@@ -358,6 +366,9 @@ impl ProviderChain {
                             Some(message) if !message.content.is_empty() => {
                                 let usage = Usage::parse(ep.kind, &parsed);
                                 let estimated_cost = usage.as_ref().and_then(|u| u.estimate_price(&prof));
+                                if let Some((idle, sent)) = cache {
+                                    idle.remember(sent, self, body, &parsed, &message);
+                                }
                                 return Ok(Completion { message, usage, estimated_cost, failover: hits });
                             }
                             _ => {

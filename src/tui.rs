@@ -693,6 +693,11 @@ fn event_loop(
                 screen.message("Effort", "Reset to auto for this model");
                 model = model_label(&providers, vault, &cfg);
             }
+            if matches!(update, Update::Finished(Err(_))) {
+                if let Some(cache) = cfg.idle_cache.take() {
+                    cache.cancel();
+                }
+            }
             screen.update(update);
             dirty = true;
         }
@@ -702,6 +707,9 @@ fn event_loop(
             && worker.take().is_some_and(|handle| handle.join().is_err())
         {
             dirty = true;
+            if let Some(cache) = cfg.idle_cache.take() {
+                cache.cancel();
+            }
             screen.update(Update::Finished(Err(anyhow::anyhow!(
                 "turn worker stopped unexpectedly"
             ))));
@@ -725,10 +733,23 @@ fn event_loop(
             .as_ref()
             .map_or(Duration::from_millis(75), usage::Pause::poll_interval);
         if !event::poll(interval)? {
+            if screen.active.is_none() && cfg.idle_cache.as_ref().is_some_and(|cache| !cache.poll())
+            {
+                cfg.idle_cache = None;
+            }
             continue;
         }
         dirty = true;
-        let key = match event::read()? {
+        let event = event::read()?;
+        if screen.active.is_none()
+            && (matches!(event, Event::Paste(_))
+                || matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release))
+        {
+            if let Some(cache) = cfg.idle_cache.take() {
+                cache.cancel();
+            }
+        }
+        let key = match event {
             Event::Paste(text) => {
                 screen.paste(&text);
                 continue;
@@ -947,6 +968,8 @@ fn event_loop(
                     text => {
                         screen.message("You", text);
                         cfg.cancel = session_cancel.child_token();
+                        cfg.idle_cache =
+                            provider::IdleCache::from_env(&cfg.cancel, store.steering());
                         screen.begin_turn(cfg.cancel.clone());
                         worker = Some(start_turn(
                             root.to_path_buf(),

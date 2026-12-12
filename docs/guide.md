@@ -82,6 +82,8 @@ Airlock budgets up to 400,000 tokens, using smaller input or context limits from
 
 Use `context_window = 128000` in a model profile to lower the limit. Set `auto_compact = false` to turn off both automatic passes for that profile. Earlier archives remain available. Airlock disables Claude Code’s automatic compaction and Codex’s post-turn compaction only for the requests it manages.
 
+For long interactive sessions on direct Anthropic API endpoints (`anthropic` with Claude models), prompt cache warming is opt-in via `AIRLOCK_IDLE_CACHE`. Set `AIRLOCK_IDLE_CACHE=on` to send at most two zero-output cache refreshes while idle when Anthropic confirms at least 32,000 cached tokens; refreshes leave `.airlock/sessions/` untouched, stop on a cache miss or expiry, and cancel immediately on typing, steering or exit. Set `AIRLOCK_IDLE_CACHE=1h` to request Anthropic’s 1-hour cache TTL instead of background refreshes. Subscriptions (`sub:*`), custom endpoints and multi-provider chains are skipped.
+
 ## Usage limits
 
 When your provider reports a limit, Airlock pauses the turn. The screen shows the local reset time and a countdown. If the provider omits the reset time, type a delay like `30m`, `5h` or `2d` and press **Enter**.
