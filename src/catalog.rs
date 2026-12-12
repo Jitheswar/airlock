@@ -7,7 +7,7 @@ use crate::bridge::Vendor;
 use crate::provider::{catalogue, Vault};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -127,11 +127,20 @@ impl Catalog {
     }
 
     fn parse(reader: impl Read) -> anyhow::Result<Self> {
-        let data: Value = serde_json::from_slice(&bounded(reader, MAX_RESPONSE)?)?;
+        // Borrow the JSON for each provider. Decode one supported provider
+        // at a time so the full catalog never needs an in-memory JSON tree.
+        let bytes = bounded(reader, MAX_RESPONSE)?;
+        let data: BTreeMap<String, &RawValue> = serde_json::from_slice(&bytes)?;
         let mut map = BTreeMap::new();
         for info in catalogue() {
+            let id = source_id(info.id);
+            let provider: Value = serde_json::from_str(
+                data.get(id)
+                    .with_context(|| format!("Missing model list for {id}"))?
+                    .get(),
+            )?;
             let mut entries = Vec::new();
-            if let Some(models) = data[source_id(info.id)]["models"].as_object() {
+            if let Some(models) = provider["models"].as_object() {
                 for (id, meta) in models {
                     if meta["id"] != id.as_str()
                         || !safe_id(info.id, id)
