@@ -10,6 +10,8 @@ The [installers](../README.md#install) verify the download and check the binary 
 | --- | --- | --- |
 | Check for updates | `airlock update --check` | `airlock update --check` |
 | Update | `airlock update` | `airlock update` |
+| Open the menu | `sh install.sh --menu` | `.\install.ps1 -Menu` |
+| Install without prompts | `sh install.sh --install` | `.\install.ps1 -Install` |
 | Uninstall | `sh install.sh --uninstall` | `.\install.ps1 -Uninstall` |
 | Installer help | `sh install.sh --help` | `.\install.ps1 -Help` |
 
@@ -17,7 +19,7 @@ Reopen your terminal after installing. If it can't find `airlock`, add the direc
 
 Set `AIRLOCK_VERSION` to a release tag to pin a version, or to `main` to build from source. Set `AIRLOCK_INSTALL_DIR` to choose a different location. Use the same directory when uninstalling. Settings and sessions stay on disk.
 
-On Linux and macOS, `sh install.sh --install` skips the menu. Use `--menu` to force it. Redirected input or output defaults to an unattended install.
+Both installers show a menu in a terminal. Redirected input or output defaults to an unattended install.
 
 ## Sign in
 

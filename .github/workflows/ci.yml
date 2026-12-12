@@ -29,3 +29,7 @@ jobs:
         run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo +stable test --locked
+      - name: Test the PowerShell installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/installer.ps1 -Binary ./target/debug/airlock.exe
