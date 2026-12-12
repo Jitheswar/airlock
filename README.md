@@ -70,11 +70,20 @@ git diff | airlock --provider openai:gpt-5
 
 Run `airlock providers` to see available providers and credential status. Set the corresponding environment variable, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, to override a stored credential. Airlock uses Linux Secret Service when available and an encrypted file otherwise. Repeat `--provider` to set failover order. A compatible endpoint can use the `provider:model:base-url` form.
 
-Run `airlock login` to see subscriptions and API providers. Choose `sub:claude` in `/login` to sign in through Claude Code and switch this session to your subscription. From the shell use `airlock login sub:claude`. Claude Code manages the login. Airlock does not store a subscription token.
+### Subscription sign-in
+
+Run `airlock login` in the shell or `/login` in a session. Choose a subscription to open its official sign-in flow. The provider CLI keeps the credentials. Airlock checks the login method and removes inherited API keys before requesting a response.
+
+| Subscription | Shell command | Required CLI |
+| --- | --- | --- |
+| Claude | `airlock login sub:claude` | [Claude Code](https://code.claude.com/docs/en/quickstart) |
+| ChatGPT | `airlock login sub:codex` | [Codex](https://developers.openai.com/codex/auth/) |
+
+For a previously connected account, use `airlock --provider sub:codex` or run one prompt with `airlock bridge claude "Summarize this project"`. Use one subscription per session. Failover chains are for API providers.
 
 Use `/model` or `/models` to choose a model. Type a model name to filter the picker. For example, select `/model sub:claude:opus` or `/model openai:gpt-5-mini`. For an unlisted model, enter `/model provider:model-id` directly. In the shell, `airlock models` lists local presets for configured APIs and installed subscription CLIs. `airlock models --all` also shows unconfigured providers. Opening the picker makes no network requests. Availability depends on your account.
 
-If you already use Claude Code, `airlock --provider sub:claude` starts an interactive bridge session. For one prompt, use `airlock bridge claude "Summarize this project"`. Claude Code runs in a temporary directory with native tools disabled. It can return a reply or request one Airlock `exec` call. Airlock handles approvals, workspace policy, snapshots, context pruning and the turn limit, just as it does for API sessions.
+Subscription CLIs receive a text transcript in a temporary directory with native workspace tools restricted. They return a reply or request one Airlock `exec` call. Airlock handles approvals, workspace policy, snapshots, context pruning and the turn limit, just as it does for API sessions.
 
 ## Sessions and controls
 

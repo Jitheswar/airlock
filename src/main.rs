@@ -13,6 +13,7 @@ mod tui;
 use clap::{Parser, Subcommand};
 #[cfg(unix)]
 use airlock::daemon::{self, DaemonState};
+use airlock::bridge::{Vendor, VENDORS};
 use airlock::error::TResult;
 use airlock::ir::Speed;
 use airlock::kv::SessionStore;
@@ -87,7 +88,7 @@ enum Cmd {
         #[arg(long)]
         daemon: Option<PathBuf>,
     },
-    /// Sign in with a subscription (sub:claude) or save an API key (anthropic)
+    /// Sign in with a subscription or save an API key
     Login { provider: Option<String> },
     /// Show providers and which ones are configured
     Providers,
@@ -160,7 +161,7 @@ enum Cmd {
     Trust { #[arg(default_value = ".")] path: PathBuf },
     /// Queue a note for a session's next turn
     Steer { note: String, #[arg(long)] session: Option<String>, #[arg(long)] socket: Option<PathBuf> },
-    /// Run one prompt through Claude Code using its existing login
+    /// Run one prompt with an existing subscription login
     Bridge { cli: String, prompt: String, #[arg(long)] session: Option<String> },
     /// Internal: one-tool MCP server over stdio (for external MCP clients)
     #[command(name = "__mcp-serve", hide = true)]
@@ -224,12 +225,8 @@ fn provider_configured(vault: &Vault, pid: &str) -> bool {
     })
 }
 
-/// Subscription CLIs reachable through the bridge (Lane 3): the CLI's
-/// own login is the credential — no API key. (id, display label)
-const SUBSCRIPTIONS: &[(&str, &str)] = &[(airlock::bridge::CLI, "Claude Code")];
-
-/// Parse a `sub:<cli>` provider spec into its bridge CLI id.
-fn subscription_of_spec(spec: &str) -> Option<&'static str> {
+/// Parse a sub:provider[:model] spec without passing arbitrary flags to the CLI.
+fn subscription_of_spec(spec: &str) -> Option<Vendor> {
     let mut parts = spec.strip_prefix("sub:")?.split(':');
     let cli = parts.next()?;
     if let Some(model) = parts.next() {
@@ -237,44 +234,31 @@ fn subscription_of_spec(spec: &str) -> Option<&'static str> {
             return None;
         }
     }
-    SUBSCRIPTIONS.iter().find(|(id, _)| *id == cli).map(|(id, _)| *id)
-}
-
-fn cli_installed(name: &str) -> bool {
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
-    let Some(path) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path).any(|dir| {
-        exts.iter().any(|ext| dir.join(format!("{name}{ext}")).is_file())
-    })
+    Vendor::from_id(cli)
 }
 
 fn any_api_configured(vault: &Vault) -> bool {
     provider::catalogue().iter().any(|p| provider_configured(vault, p.id))
 }
 
-fn any_subscription_installed() -> bool {
-    SUBSCRIPTIONS.iter().any(|(cli, _)| cli_installed(cli))
-}
-
-/// Resolve the subscription CLI for a turn: an explicit `sub:<cli>` spec
-/// always wins; with no explicit provider and no API key configured, the
-/// first installed subscription CLI is the fallback (so a machine with
-/// Claude Code signed in works with zero airlock login).
-fn subscription_for(providers: &[String], vault: &Vault) -> Option<&'static str> {
+/// Never guess which account to use if several subscription CLIs are present.
+fn subscription_for(providers: &[String], vault: &Vault) -> Option<Vendor> {
     if let Some(first) = providers.first() {
         return subscription_of_spec(first);
     }
     if any_api_configured(vault) { return None; }
-    SUBSCRIPTIONS.iter().find(|(cli, _)| cli_installed(cli)).map(|(cli, _)| *cli)
+    let mut installed = VENDORS.iter().copied().filter(|v| v.executable().is_some());
+    let only = installed.next()?;
+    installed.next().is_none().then_some(only)
 }
 
 fn specs_configured(vault: &Vault, specs: &[String]) -> bool {
     if specs.is_empty() {
-        any_api_configured(vault) || any_subscription_installed()
+        any_api_configured(vault) || subscription_for(specs, vault).is_some()
     } else {
         specs.iter().any(|sp| {
             if let Some(cli) = subscription_of_spec(sp) {
-                cli_installed(cli)
+                cli.executable().is_some()
             } else {
                 let pid = sp.split(':').next().unwrap_or("").trim();
                 provider_configured(vault, pid)
@@ -284,11 +268,11 @@ fn specs_configured(vault: &Vault, specs: &[String]) -> bool {
 }
 
 fn select_provider(vault: &Vault, providers: &mut Vec<String>, spec: &str) -> bool {
-    let ready = if subscription_of_spec(spec).is_some() {
-        if cli_installed(airlock::bridge::CLI) { true }
-        else { eprintln!("Install Claude Code and sign in to use sub:claude."); false }
+    let ready = if let Some(cli) = subscription_of_spec(spec) {
+        if cli.executable().is_some() { true }
+        else { eprintln!("{}", cli.install_hint()); false }
     } else if spec.starts_with("sub:") {
-        eprintln!("Unknown subscription {spec:?}. Use sub:claude.");
+        eprintln!("Unknown subscription {spec:?}. Use /login to see the available subscriptions.");
         false
     } else {
         let id = spec.split(':').next().unwrap_or("");
@@ -326,15 +310,15 @@ fn ensure_provider_interactive(vault: &Vault, providers: &mut Vec<String>) -> bo
 }
 
 fn provider_choices() -> Vec<String> {
-    SUBSCRIPTIONS.iter().map(|(cli, _)| format!("sub:{cli}"))
+    VENDORS.iter().map(|v| format!("sub:{}", v.id()))
         .chain(provider::catalogue().iter().map(|p| p.id.to_owned())).collect()
 }
 
 fn print_providers(vault: &Vault) {
     outln!("Subscriptions");
-    for (cli, label) in SUBSCRIPTIONS {
-        let state = if cli_installed(cli) { "installed" } else { "not installed" };
-        outln!("{:<12} {:<13} {}", format!("sub:{cli}"), state, label);
+    for cli in VENDORS {
+        let state = if cli.executable().is_some() { "installed" } else { "not installed" };
+        outln!("{:<12} {:<13} {}", format!("sub:{}", cli.id()), state, cli.label());
     }
     outln!("\nAPI keys");
     outln!("{:<12} Credential", "Provider");
@@ -527,7 +511,7 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Bridge { cli: which, prompt, session }) => {
-            if which != airlock::bridge::CLI { anyhow::bail!("supported bridge: airlock bridge claude <prompt>"); }
+            anyhow::ensure!(Vendor::from_id(which).is_some(), "Unknown subscription. See airlock providers.");
             let cfg = build_run_config(&root, &cli)?;
             let store = match session {
                 Some(id) => SessionStore::open(&root, id)?,
@@ -603,15 +587,9 @@ fn run() -> anyhow::Result<()> {
 }
 
 fn subscription_login(spec: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(models::split(spec).1.is_empty(), "Use /login sub:claude, then choose a model with /model");
-    let cli = subscription_of_spec(spec).ok_or_else(|| anyhow::anyhow!("Unknown subscription {spec}"))?;
-    anyhow::ensure!(cli_installed(cli), "Install Claude Code, then run airlock login {spec}");
-    let dir = tempfile::tempdir()?;
-    let status = airlock::bridge::command().current_dir(dir.path())
-        .args(["auth", "login", "--claudeai"]).status()?;
-    anyhow::ensure!(status.success(), "{cli} sign-in failed ({status})");
-    airlock::bridge::check_login(dir.path(), std::time::Duration::from_secs(8))?;
-    Ok(())
+    anyhow::ensure!(models::split(spec).1.is_empty(), "Choose a provider in /login and a model in /model.");
+    let vendor = subscription_of_spec(spec).ok_or_else(|| anyhow::anyhow!("Unknown subscription {spec}"))?;
+    Ok(vendor.login()?)
 }
 
 fn login(vault: &Vault, pid: &str) -> anyhow::Result<()> {
@@ -673,10 +651,10 @@ fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt:
 
 #[allow(clippy::too_many_arguments)]
 fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver) -> anyhow::Result<String> {
-    let chain = if subscription_for(providers, vault).is_some() {
+    let chain = if let Some(vendor) = subscription_for(providers, vault) {
         anyhow::ensure!(providers.len() <= 1, "Subscription sessions use one provider. Remove the extra --provider.");
         let model = providers.first().and_then(|s| models::subscription_model(s));
-        provider::ProviderChain::subscription(airlock::bridge::Subscription::new(model)).with_profiles(cfg.profiles.clone())
+        provider::ProviderChain::subscription(airlock::bridge::Subscription::new(vendor, model)).with_profiles(cfg.profiles.clone())
     } else {
         chain_for(providers, vault, &cfg.profiles).map_err(|e| anyhow::anyhow!(e))?
     };
@@ -719,7 +697,7 @@ fn chain_for(providers: &[String], vault: &Vault, profiles: &airlock::profiles::
     airlock::build_chain_with_profiles(&specs, vault, profiles.clone()).map_err(|e| {
         if e.code == "auth" {
             airlock::error::ToolError::new(e.code.clone(),
-                format!("No API key configured{}. Run airlock login <provider> or set its environment variable.",
+                format!("No provider ready{}. Choose a subscription or API key with airlock login, or specify --provider.",
                     if specs.is_empty() { String::new() } else { format!(" for {}", specs.join(", ")) }))
         } else { e }
     })

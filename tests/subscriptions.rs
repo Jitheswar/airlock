@@ -11,7 +11,9 @@ fn login_lists_subscriptions_before_api_keys() {
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let list = String::from_utf8(result.stdout).unwrap();
-    assert!(list.find("sub:claude").unwrap() < list.find("anthropic").unwrap());
+    for name in ["sub:claude", "sub:codex", "ChatGPT subscription"] {
+        assert!(list.find(name).unwrap() < list.find("anthropic").unwrap());
+    }
 }
 
 #[cfg(unix)]
@@ -172,4 +174,59 @@ exit 42
     assert!(error.contains("login sub:claude"), "{out:?}");
     assert!(!error.contains("private@"));
     assert!(!called.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_uses_chatgpt_and_an_isolated_read_only_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let launcher = root.path().join("codex");
+    std::fs::write(&launcher, r#"#!/bin/sh
+set -e
+test -z "$OPENAI_API_KEY$CODEX_API_KEY$OPENAI_BASE_URL$ANTHROPIC_API_KEY"
+case "$*" in
+  login) touch "$SIGNED_IN"; exit 0 ;;
+  "login status")
+    if [ "$API_ONLY" = 1 ]; then echo 'Logged in using an API key' >&2
+    else test -f "$SIGNED_IN"; echo 'Logged in using ChatGPT' >&2; fi
+    exit 0 ;;
+esac
+test "$1" = exec
+case "$*" in *"--ignore-user-config"*"--ephemeral"*"--sandbox read-only"*"--output-schema"*"--disable shell_tool"*"--model gpt-6.3-astra"*) ;; *) exit 21 ;; esac
+test -f response.json
+grep -q 'exec' response.json
+grep -q 'test subscription'
+echo '{"action":"reply","content":"ChatGPT fixture"}'
+"#).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let airlock = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_airlock"));
+        cmd.current_dir(root.path())
+            .env("PATH", &path)
+            .env("XDG_CONFIG_HOME", root.path())
+            .env("SIGNED_IN", root.path().join("login"))
+            .env("OPENAI_API_KEY", "fixture")
+            .env("CODEX_API_KEY", "fixture")
+            .env("ANTHROPIC_API_KEY", "fixture")
+            .env("OPENAI_BASE_URL", "https://example.invalid");
+        cmd
+    };
+    let signed_in = airlock().args(["login", "sub:codex"]).output().unwrap();
+    assert!(signed_in.status.success(), "{signed_in:?}");
+    let args = ["--provider", "sub:codex:gpt-6.3-astra", "test subscription"];
+    let out = airlock().args(args).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "ChatGPT fixture"
+    );
+    let rejected = airlock().env("API_ONLY", "1").args(args).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("login sub:codex"));
 }

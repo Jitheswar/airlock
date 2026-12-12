@@ -37,7 +37,8 @@ pub(super) fn status_label(
     vault: &Vault,
     profiles: &airlock::profiles::Profiles,
 ) -> String {
-    if let Some(cli) = subscription_for(providers, vault) {
+    if let Some(vendor) = subscription_for(providers, vault) {
+        let cli = vendor.id();
         if let Some(model) = providers.first().and_then(|s| models::subscription_model(s)) {
             return format!("{model} · {cli} subscription");
         }
@@ -347,7 +348,7 @@ pub(super) fn run(
                 "login" => {
                     if arg.is_empty() {
                         print_providers(vault);
-                        outln!("usage: /login sub:claude or /login <API provider>");
+                        outln!("usage: /login sub:<provider> or /login <API provider>");
                     } else if let Err(e) = login(vault, arg) {
                         eprintln!("{e}");
                     } else if subscription_of_spec(arg).is_some() {
@@ -487,9 +488,9 @@ mod tests {
     fn subscription_spec_parsing_and_status() {
         assert_eq!(
             super::super::subscription_of_spec("sub:claude"),
-            Some("claude")
+            Some(crate::Vendor::Claude)
         );
-        assert_eq!(super::super::subscription_of_spec("sub:codex"), None);
+        assert_eq!(super::super::subscription_of_spec("sub:codex"), Some(crate::Vendor::Codex));
         assert_eq!(super::super::subscription_of_spec("sub:opencode"), None);
         assert_eq!(super::super::subscription_of_spec("sub:nope"), None);
         assert_eq!(super::super::subscription_of_spec("anthropic"), None);
@@ -505,7 +506,7 @@ mod tests {
         // explicit sub spec resolves regardless of PATH; API spec does not
         assert_eq!(
             super::subscription_for(&["sub:claude".into()], &vault),
-            Some("claude")
+            Some(crate::Vendor::Claude)
         );
         assert_eq!(super::subscription_for(&["anthropic".into()], &vault), None);
     }

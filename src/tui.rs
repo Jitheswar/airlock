@@ -220,7 +220,7 @@ impl Screen {
                         }
                     } else if picker.command == "/login" {
                         match subscription_of_spec(option) {
-                            Some(_) => "Claude Code subscription",
+                            Some(vendor) => vendor.label(),
                             None => "API key",
                         }
                     } else {

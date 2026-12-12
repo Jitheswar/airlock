@@ -1,9 +1,5 @@
 //! Local model choices. Opening a picker never sends credentials to a model-list endpoint.
-use super::{
-    cli_installed, provider, provider_configured, subscription_of_spec, Vault, SUBSCRIPTIONS,
-};
-
-const CLAUDE_MODELS: &[&str] = &["sonnet", "opus", "haiku"];
+use super::{provider, provider_configured, subscription_of_spec, Vault, VENDORS};
 
 pub fn split(spec: &str) -> (&str, &str) {
     if let Some(rest) = spec.strip_prefix("sub:") {
@@ -27,10 +23,12 @@ pub fn subscription_model(spec: &str) -> Option<&str> {
 pub fn choices(providers: &[String], vault: &Vault, all: bool) -> Vec<String> {
     let active = providers.first().map(|s| split(s));
     let mut result = Vec::new();
-    for (cli, _) in SUBSCRIPTIONS {
-        if all || cli_installed(cli) {
+    for vendor in VENDORS {
+        let cli = vendor.id();
+        if all || vendor.executable().is_some() {
             result.extend(
-                CLAUDE_MODELS
+                vendor
+                    .models()
                     .iter()
                     .map(|model| format!("sub:{cli}:{model}")),
             );
@@ -87,10 +85,7 @@ pub fn select(input: &str, providers: &[String], vault: &Vault) -> anyhow::Resul
     };
     let (id, model) = split(&candidate);
     if let Some(cli) = subscription_of_spec(&candidate) {
-        anyhow::ensure!(
-            cli_installed(cli),
-            "Install Claude Code and use /login {id}"
-        );
+        anyhow::ensure!(cli.executable().is_some(), "{}", cli.install_hint());
         return Ok(candidate);
     }
     let info = provider::provider_info(id)
