@@ -161,6 +161,30 @@ impl Endpoint {
 mod http;
 pub use http::{HttpTransport, ReqwestTransport, StreamRequest};
 
+// An API or reverse proxy may echo credentials or request text in an error.
+// Only fixed guidance reaches the terminal and the saved event log.
+fn response_error(provider: &str, status: u16, body: &str) -> ToolError {
+    let data = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let error = &data["error"];
+    let reason = error["code"].as_str().or_else(|| error["type"].as_str());
+    let guidance = match (status, reason) {
+        (413, _) | (_, Some("context_length_exceeded")) => "Shorten the prompt or start a new session.",
+        (401, _) | (_, Some("invalid_api_key")) => "Check the API key or run airlock login.",
+        (402, _) | (_, Some("insufficient_quota")) => "Check the billing limits on your account.",
+        (403, _) => "Check your account's access to this model.",
+        (404, _) | (_, Some("model_not_found")) => "Check the model name and endpoint.",
+        (429, _) => "Rate limit reached. Try again later.",
+        (500.., _) => "The provider is having trouble. Try again later.",
+        _ => "Check the model, effort and endpoint.",
+    };
+    let message = format!("{provider} HTTP {status}. {guidance}");
+    if status == 429 || status >= 500 {
+        ToolError::retry("provider_unavailable", message)
+    } else {
+        ToolError::new("provider_http", message)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Usage {
     pub input_tokens: u64,
@@ -323,15 +347,14 @@ impl ProviderChain {
                                 }
                             }
                         }
-                    } else if status == 429 || status >= 500 {
+                    } else {
+                        let error = response_error(&ep.provider, status, &raw);
+                        if !error.retryable { return Err(error); }
                         self.cool(idx, if status == 429 { 30 } else { 10 });
-                        last_err = Some(ToolError::retry("provider_unavailable", format!("{} HTTP {status}: {}", ep.provider, crate::tools::truncate(&raw, 300))));
+                        last_err = Some(error);
                         if idx + 1 < self.endpoints.len() {
                             hits.push(FailoverHit { from: idx, to: idx + 1, status, provider: ep.provider.clone() });
                         }
-                        continue;
-                    } else {
-                        return Err(ToolError::new("provider_http", format!("{} HTTP {status}: {}", ep.provider, crate::tools::truncate(&raw, 500))));
                     }
                 }
                 Err(e) => {

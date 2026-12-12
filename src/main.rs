@@ -295,7 +295,7 @@ fn select_provider(vault: &Vault, providers: &mut Vec<String>, spec: &str) -> bo
     if ready {
         providers.clear();
         providers.push(spec.to_owned());
-        outln!("provider → {spec}");
+        outln!("provider → {}", models::split(spec).0);
     }
     ready
 }
@@ -684,9 +684,13 @@ fn chain_for(providers: &[String], vault: &Vault, profiles: &airlock::profiles::
     } else { providers.to_vec() };
     airlock::build_chain_with_profiles(&specs, vault, profiles.clone()).map_err(|e| {
         if e.code == "auth" {
-            airlock::error::ToolError::new(e.code.clone(),
-                format!("No provider ready{}. Choose a subscription or API key with airlock login, or specify --provider.",
-                    if specs.is_empty() { String::new() } else { format!(" for {}", specs.join(", ")) }))
+            let ids = specs.iter().map(|spec| models::split(spec).0).collect::<Vec<_>>();
+            let message = if ids.is_empty() {
+                "Choose a subscription or API key with airlock login.".to_owned()
+            } else {
+                format!("No API key for {}. Run airlock login.", ids.join(", "))
+            };
+            airlock::error::ToolError::new(e.code, message)
         } else { e }
     })
 }

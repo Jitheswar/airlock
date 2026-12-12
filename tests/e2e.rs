@@ -547,6 +547,40 @@ fn http_fixture(
 }
 
 #[test]
+fn provider_errors_keep_instructions_and_never_echo_the_response() {
+    let root = tempfile::tempdir().unwrap();
+    let (addr, server) = http_fixture(3, |step, req| {
+        let key = &req.headers["authorization"];
+        match step {
+            0 => (401, "text/plain", format!("Unrecognized key {key}")),
+            1 => (400, "application/json", json!({"error":{
+                "code":"context_length_exceeded","message":format!("input data {key}")
+            }}).to_string()),
+            _ => (503, "text/html", format!("<p>{key}</p>")),
+        }
+    });
+    let spec = format!("openai:local:http://{addr}/v1");
+    for (id, expected) in [
+        ("auth", "HTTP 401. Check the API key"),
+        ("context", "HTTP 400. Shorten the prompt"),
+        ("transient", "HTTP 503. The provider"),
+    ] {
+        let result = airlock_cli(root.path()).args(["run", "task", "--session", id, "--provider", &spec])
+            .env("OPENAI_API_KEY", "private-fixture-token").output().unwrap();
+        assert!(!result.status.success());
+        let errors = String::from_utf8(result.stderr).unwrap();
+        let events = airlock::kv::SessionStore::history(root.path(), id).unwrap();
+        let log = serde_json::to_string(&events).unwrap();
+        for output in [errors, log] {
+            assert!(output.contains(expected), "{output}");
+            assert!(!output.contains("private-fixture-token"));
+        }
+        assert_eq!(events.last().unwrap().data["retryable"], id == "transient");
+    }
+    server.join().unwrap();
+}
+
+#[test]
 fn responses_wire_exec_and_cross_process_steering() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("readme.txt"), "office-hours").unwrap();
