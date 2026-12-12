@@ -72,7 +72,7 @@ Run `airlock providers` to see available providers and credential status. Set th
 
 ### Subscription sign-in
 
-Run `airlock login` in the shell or `/login` in a session. Choose a subscription to open its official sign-in flow. A successful login sets the default provider for future prompts. Pass `--provider` to override it. The provider CLI keeps the credentials. Airlock checks the login method and removes inherited API keys before requesting a response.
+Run `airlock login` in the shell and enter a number, or open `/login` in a session. Entering `/login openai`, `/login anthropic`, or `/login gemini` shows both sign-in methods for that provider. Choose a subscription to open its official sign-in flow. A successful login sets the default provider for future prompts. Pass `--provider` to override it. The provider CLI keeps the credentials. Airlock checks the login method and removes inherited API keys before requesting a response.
 
 | Subscription | Shell command | Required CLI |
 | --- | --- | --- |

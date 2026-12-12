@@ -1,8 +1,8 @@
 use super::{
     bold, dim, ensure_provider_interactive, login, open_default_session, paint, print_notice,
-    print_providers, provider_configured, run_turns_observed, models, session_steering,
+    provider_configured, run_turns_observed, models, session_steering,
     subscription_for, Broker, RunConfig, Sandbox, SandboxLimits, SessionStore, TrustState, Vault,
-    MAX_TURNS, provider_choices,
+    MAX_TURNS,
 };
 use airlock::provider;
 use airlock::session::git_rewind;
@@ -93,7 +93,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/model [provider[:model]]",
         "list or switch models for connected providers",
     ),
-    ("login", "/login <provider>", "sign in with a subscription or save an API key"),
+    ("login", "/login [provider]", "sign in with a subscription or save an API key"),
     ("update", "/update", "update airlock to the latest version"),
     ("exec", "/exec <code>", "run sandbox JS directly, no LLM"),
     (
@@ -127,7 +127,7 @@ struct SlashHelper {
 
 fn completion_items(root: &Path, cmd: &str) -> Vec<String> {
     match cmd {
-        "login" => provider_choices(),
+        "login" => login::choices(),
         "model" | "models" => models::choices(&[], &Vault::new(Vault::default_dir()), false),
         "access" => vec!["host".into(), "full".into()],
         "resume" => airlock::kv::list_sessions(root).unwrap_or_else(|e| {
@@ -315,7 +315,7 @@ pub(super) fn run(
                     Ok(message) => outln!("{message}"),
                     Err(error) => eprintln!("{error}"),
                 },
-                "providers" => print_providers(vault),
+                "providers" => login::print(vault),
                 "model" | "models" => {
                     if arg.is_empty() {
                         outln!(
@@ -345,16 +345,14 @@ pub(super) fn run(
                         "usage: /rewind <turn>  (turns are snapshotted before each mutating step)"
                     ),
                 },
-                "login" => {
-                    if arg.is_empty() {
-                        print_providers(vault);
-                        outln!("usage: /login sub:<provider> or /login <API provider>");
-                    } else if let Err(e) = login(vault, arg) {
-                        eprintln!("{e}");
-                    } else {
-                        models::activate_login(&mut providers, arg);
-                    }
-                }
+                "login" => match login::choose(vault, arg) {
+                    Ok(Some(id)) => match login::connect(vault, &id) {
+                        Ok(()) => models::activate_login(&mut providers, &id),
+                        Err(error) => eprintln!("{error}"),
+                    },
+                    Ok(None) => {}
+                    Err(error) => eprintln!("{error}"),
+                },
                 "steer" => {
                     if arg.is_empty() {
                         outln!("usage: /steer <note> — queued for the next turn boundary");
@@ -418,7 +416,7 @@ pub(super) fn run(
         }
 
         if !ensure_provider_interactive(vault, &mut providers) {
-            eprintln!("No provider selected. Use /model to choose one.");
+            eprintln!("No provider selected. Use /login to connect one.");
             continue;
         }
         let observer: airlock::session::TurnObserver = Arc::new(print_notice);

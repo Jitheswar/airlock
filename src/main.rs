@@ -6,6 +6,7 @@ macro_rules! outln {
     ($($arg:tt)*) => { $crate::write_stdout(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
+mod login;
 mod models;
 mod repl;
 mod tui;
@@ -88,7 +89,7 @@ enum Cmd {
         #[arg(long)]
         daemon: Option<PathBuf>,
     },
-    /// Sign in with a subscription or save an API key
+    /// Sign in with sub:claude, sub:codex or sub:gemini, or save an API key
     Login { provider: Option<String> },
     /// Show providers and which ones are configured
     Providers,
@@ -281,7 +282,7 @@ fn select_provider(vault: &Vault, providers: &mut Vec<String>, spec: &str) -> bo
             Some(_) if provider_configured(vault, id) => true,
             Some(info) => {
                 outln!("Enter an API key or set {}.", info.env_var);
-                match login(vault, id) {
+                match login::connect(vault, id) {
                     Ok(()) => true,
                     Err(e) => { eprintln!("{e}"); false }
                 }
@@ -301,40 +302,14 @@ fn ensure_provider_interactive(vault: &Vault, providers: &mut Vec<String>) -> bo
     if let Some(spec) = providers.first().cloned() {
         return select_provider(vault, providers, &spec);
     }
-    print_providers(vault);
-    match airlock::prompt_reply("Choose a provider [anthropic]: ", false) {
-        Ok(Some(choice)) => select_provider(vault, providers, if choice.is_empty() { "anthropic" } else { &choice }),
+    match login::choose(vault, "") {
+        Ok(Some(choice)) => match login::connect(vault, &choice) {
+            Ok(()) => { models::activate_login(providers, &choice); true }
+            Err(e) => { eprintln!("{e}"); false }
+        },
         Ok(None) => false,
         Err(e) => { eprintln!("Could not read provider: {e}"); false }
     }
-}
-
-fn provider_choices() -> Vec<String> {
-    VENDORS.iter().map(|v| format!("sub:{}", v.id()))
-        .chain(provider::catalogue().iter().map(|p| p.id.to_owned())).collect()
-}
-
-fn print_providers(vault: &Vault) {
-    outln!("Subscriptions");
-    for cli in VENDORS {
-        let state = if cli.executable().is_some() { "installed" } else { "not installed" };
-        outln!("{:<12} {:<13} {}", format!("sub:{}", cli.id()), state, cli.label());
-    }
-    outln!("\nAPI keys");
-    outln!("{:<12} Credential", "Provider");
-    for p in provider::catalogue() {
-        let state = if std::env::var(p.env_var).is_ok_and(|key| !key.trim().is_empty()) {
-            "environment".to_owned()
-        } else {
-            match vault.get(p.id) {
-                Ok(Some(_)) => "stored".to_owned(),
-                Ok(None) => "missing".to_owned(),
-                Err(e) => { eprintln!("{}: {e}", p.id); "unavailable".to_owned() }
-            }
-        };
-        outln!("{:<12} {}", p.id, state);
-    }
-
 }
 
 /// Resolved run-wide configuration shared by one-shot, resume, and REPL turns.
@@ -410,20 +385,14 @@ fn run() -> anyhow::Result<()> {
         }
         Some(Cmd::Bench { .. }) => bench_cmd(&root, &cli, &vault),
         Some(Cmd::Models { all }) => { models::print(&cli.providers, &vault, *all); Ok(()) }
-        Some(Cmd::Providers) => { print_providers(&vault); Ok(()) }
+        Some(Cmd::Providers) => { login::print(&vault); Ok(()) }
         Some(Cmd::Sessions) => {
             for s in airlock::kv::list_sessions(&root)? { outln!("{s}"); }
             Ok(())
         }
         Some(Cmd::Login { provider }) => {
-            if let Some(pid) = provider { return login(&vault, pid); }
-            print_providers(&vault);
-            if std::io::stdin().is_terminal() {
-                let choice = airlock::prompt_reply("Subscription or API provider: ", false)?
-                    .ok_or_else(|| anyhow::anyhow!("Login cancelled"))?;
-                login(&vault, choice.trim())?;
-            } else {
-                outln!("Run airlock login <provider>, e.g. airlock login sub:claude");
+            if let Some(pid) = login::choose(&vault, provider.as_deref().unwrap_or(""))? {
+                login::connect(&vault, &pid)?;
             }
             Ok(())
         }
@@ -596,33 +565,6 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
     }
-}
-
-fn subscription_login(vault: &Vault, spec: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(models::split(spec).1.is_empty(), "Choose a provider in /login and a model in /model.");
-    let vendor = subscription_of_spec(spec).ok_or_else(|| anyhow::anyhow!("Unknown subscription {spec}"))?;
-    vendor.login()?;
-    Ok(vault.select_provider(spec)?)
-}
-
-fn login(vault: &Vault, pid: &str) -> anyhow::Result<()> {
-    if pid.starts_with("sub:") {
-        subscription_login(vault, pid)?;
-        outln!("Signed in. Airlock will use {pid} by default.");
-        return Ok(());
-    }
-    let info = provider::provider_info(pid).ok_or_else(|| anyhow::anyhow!("unknown provider {pid} — try `airlock providers`"))?;
-    let key = if let Ok(key) = std::env::var(info.env_var) {
-        key
-    } else {
-        airlock::prompt_reply(&format!("API key for {pid}: "), true)?
-            .ok_or_else(|| anyhow::anyhow!("Login cancelled"))?
-    };
-    if key.is_empty() { anyhow::bail!("empty API key"); }
-    let backend = vault.store(pid, &key).map_err(|e| anyhow::anyhow!(e))?;
-    vault.select_provider(pid)?;
-    outln!("✓ stored {pid} credential via {backend}");
-    Ok(())
 }
 
 fn use_color() -> bool {

@@ -204,8 +204,15 @@ impl Screen {
                 .options
                 .iter()
                 .filter(|option| {
-                    (picker.command == "/model"
-                        && option.to_lowercase().contains(&filter.to_lowercase()))
+                    (picker.command == "/login"
+                        && (login::label(option)
+                            .to_ascii_lowercase()
+                            .contains(&filter.to_ascii_lowercase())
+                            || option.contains(&filter.to_ascii_lowercase())
+                            || login::methods(filter)
+                                .is_some_and(|methods| methods.contains(option))))
+                        || (picker.command == "/model"
+                            && option.to_lowercase().contains(&filter.to_lowercase()))
                         || option.starts_with(filter)
                         || option
                             .strip_prefix("sub:")
@@ -219,10 +226,7 @@ impl Screen {
                             "Workspace file tools · host policy"
                         }
                     } else if picker.command == "/login" {
-                        match subscription_of_spec(option) {
-                            Some(vendor) => vendor.label(),
-                            None => "API key",
-                        }
+                        login::label(option)
                     } else {
                         ""
                     };
@@ -313,7 +317,8 @@ impl Screen {
                     } else if desc.is_empty() {
                         name
                     } else if menu.width < 40 && command.starts_with("sub:") {
-                        format!("{name}  subscription")
+                        let account = desc.split_whitespace().next().unwrap_or(&name);
+                        format!("{account}  subscription")
                     } else {
                         format!("{name}  {desc}")
                     };
@@ -729,6 +734,7 @@ fn event_loop(
                     }
                     continue;
                 }
+                let from_picker = screen.picker.is_some();
                 let input = screen.take_input();
                 let input = input.trim();
                 match input {
@@ -743,10 +749,19 @@ fn event_loop(
                         // Hand the real terminal to the vendor for browser sign-in.
                         let mut selection = None;
                         if let Some(("/login", arg)) = text.split_once(char::is_whitespace) {
-                            let spec = arg.trim();
+                            let spec = login::alias(arg.trim());
+                            if !from_picker && screen.started.is_none() {
+                                if let Some(options) = login::methods(spec) {
+                                    screen.picker = Some(Picker {
+                                        command: "/login".into(),
+                                        options: options.into(),
+                                    });
+                                    continue;
+                                }
+                            }
                             if subscription_of_spec(spec).is_some() && screen.started.is_none() {
                                 leave_terminal()?;
-                                let result = subscription_login(vault, spec);
+                                let result = login::subscription(vault, spec);
                                 enter_terminal()?;
                                 terminal.clear()?;
                                 if let Err(e) = result {
@@ -814,7 +829,7 @@ impl Workspace<'_> {
         }
         if arg.is_empty() {
             let options = match cmd {
-                "/login" => provider_choices(),
+                "/login" => login::choices(),
                 "/model" => {
                     let choices = models::choices(self.providers, self.vault, false);
                     if choices.is_empty() {
@@ -948,6 +963,7 @@ impl Workspace<'_> {
                 screen.message("Trusted workspace", self.root.display().to_string());
             }
             "/login" => {
+                let arg = arg.strip_prefix("api:").unwrap_or(arg);
                 anyhow::ensure!(
                     provider::provider_info(arg).is_some(),
                     "Unknown provider {arg}"
@@ -1015,8 +1031,8 @@ mod tests {
         for (command, options, expected, filter, selection) in [
             (
                 "/login",
-                provider_choices(),
-                "› sub:claude  subscription",
+                login::choices(),
+                "› Claude  subscription",
                 "cla",
                 "/login sub:claude",
             ),
