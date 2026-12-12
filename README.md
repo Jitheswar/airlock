@@ -78,6 +78,9 @@ Run `airlock login` in the shell or `/login` in a session. Choose a subscription
 | --- | --- | --- |
 | Claude | `airlock login sub:claude` | [Claude Code](https://code.claude.com/docs/en/quickstart) |
 | ChatGPT | `airlock login sub:codex` | [Codex](https://developers.openai.com/codex/auth/) |
+| Google account for Gemini | `airlock login sub:gemini` | [Antigravity CLI (`agy`)](https://antigravity.google/docs/cli/) |
+
+Gemini uses Google sign-in through Antigravity. Its CLI profile is kept under Airlock’s config directory to isolate customizations. Google decides which models and quotas your account can use. The `gemini` API provider remains available separately.
 
 For a previously connected account, use `airlock --provider sub:codex` or run one prompt with `airlock bridge claude "Summarize this project"`. Use one subscription per session. Failover chains are for API providers.
 

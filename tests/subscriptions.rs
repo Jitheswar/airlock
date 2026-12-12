@@ -11,7 +11,13 @@ fn login_lists_subscriptions_before_api_keys() {
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let list = String::from_utf8(result.stdout).unwrap();
-    for name in ["sub:claude", "sub:codex", "ChatGPT subscription"] {
+    for name in [
+        "sub:claude",
+        "sub:codex",
+        "sub:gemini",
+        "ChatGPT subscription",
+        "Gemini subscription",
+    ] {
         assert!(list.find(name).unwrap() < list.find("anthropic").unwrap());
     }
 }
@@ -229,4 +235,84 @@ echo '{"action":"reply","content":"ChatGPT fixture"}'
     let rejected = airlock().env("API_ONLY", "1").args(args).output().unwrap();
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("login sub:codex"));
+}
+
+#[cfg(unix)]
+#[test]
+fn gemini_uses_google_sign_in_and_only_airlock_can_read_the_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("marker"), "read-via-airlock").unwrap();
+    let launcher = dir.path().join("agy");
+    std::fs::write(&launcher, r#"#!/bin/sh
+set -eu
+test -z "${GOOGLE_API_KEY-}${GEMINI_API_KEY-}${GOOGLE_APPLICATION_CREDENTIALS-}${GOOGLE_GENAI_USE_VERTEXAI-}"
+test "$HOME" = "$PROFILE"
+test "$PWD" != "$WORKSPACE"
+case "$*" in
+    login) test "${CANCEL-}" != 1; touch "$HOME/signed-in"; exit 0 ;;
+    "login --status") test -f "$HOME/signed-in"; exit 0 ;;
+esac
+case "$*" in *"--input-format stream-json"*"--output-format stream-json"*"--disable-slash-commands"*"--json-schema"*"--settings"*"--model gemini-4-neon-medium"*) ;; *) exit 31 ;; esac
+case "$*" in *"--dangerously-skip-permissions"*|*"read the marker"*) exit 32 ;; esac
+for deny in 'read_file(*)' 'write_file(*)' 'command(*)' 'mcp(*)' 'read_url(*)'; do
+    case "$*" in *"$deny"*) ;; *) exit 33 ;; esac
+done
+IFS= read -r line
+case "$line" in *'"event":"user"'*'"message":{"content":'*'read the marker'*) ;; *) exit 34 ;; esac
+if IFS= read -r extra; then exit 35; fi
+echo '{"event":"init","init":{"permission_mode":"strict"}}'
+case "$line" in
+    *read-via-airlock*)
+        # A stream of partial events can be larger than the shell output cap.
+        i=0
+        while [ "$i" -lt 1050 ]; do
+            echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"data"}}'
+            i=$((i+1))
+        done
+        echo '{"event":"result","result":{"status":"SUCCESS","structured_output":{"action":"reply","content":"Gemini fixture"}}}' ;;
+    *)
+        echo '{"event":"result","result":{"status":"SUCCESS","structured_output":{"action":"exec","content":"text((await tools.fs.read({path:\u0027marker\u0027})).content)"}}}' ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(dir.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let airlock = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_airlock"));
+        cmd.current_dir(&workspace)
+            .env("PATH", &path)
+            .env("WORKSPACE", &workspace)
+            .env("PROFILE", dir.path().join("airlock/antigravity"))
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("GOOGLE_API_KEY", "fixture")
+            .env("GEMINI_API_KEY", "fixture")
+            .env("GOOGLE_APPLICATION_CREDENTIALS", "unrelated.json")
+            .env("GOOGLE_GENAI_USE_VERTEXAI", "true");
+        cmd
+    };
+    let login = ["login", "sub:gemini"];
+    let cancelled = airlock().env("CANCEL", "1").args(login).output().unwrap();
+    assert!(!cancelled.status.success());
+    let args = [
+        "--provider",
+        "sub:gemini:gemini-4-neon-medium",
+        "read the marker",
+    ];
+    let out = airlock().args(args).output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("login sub:gemini"));
+    let signed_in = airlock().args(login).output().unwrap();
+    assert!(signed_in.status.success(), "{signed_in:?}");
+    let out = airlock().args(args).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "Gemini fixture"
+    );
 }

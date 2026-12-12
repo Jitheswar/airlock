@@ -1,5 +1,7 @@
 //! Treat a signed-in vendor CLI as an inference backend. The CLI sees a
 //! temporary working directory and a schema. Only Runner executes tool calls.
+mod gemini;
+
 use crate::ir::{self, Block, Msg, Role, WireKind};
 use crate::provider::{CompleteOpts, Completion, Usage};
 use crate::{TResult, ToolError};
@@ -14,9 +16,10 @@ use std::time::{Duration, Instant};
 pub enum Vendor {
     Claude,
     Codex,
+    Gemini,
 }
 
-pub const VENDORS: &[Vendor] = &[Vendor::Claude, Vendor::Codex];
+pub const VENDORS: &[Vendor] = &[Vendor::Claude, Vendor::Codex, Vendor::Gemini];
 
 impl Vendor {
     pub fn from_id(id: &str) -> Option<Self> {
@@ -27,17 +30,22 @@ impl Vendor {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Gemini => "gemini",
         }
     }
 
     pub fn binary(self) -> &'static str {
-        self.id()
+        match self {
+            Self::Gemini => "agy",
+            _ => self.id(),
+        }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code subscription",
             Self::Codex => "ChatGPT subscription (Codex)",
+            Self::Gemini => "Gemini subscription (Google)",
         }
     }
 
@@ -45,6 +53,11 @@ impl Vendor {
         match self {
             Self::Claude => &["sonnet", "opus", "haiku"],
             Self::Codex => &["default", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"],
+            Self::Gemini => &[
+                "default",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-neon-medium",
+            ],
         }
     }
 
@@ -82,6 +95,7 @@ impl Vendor {
         let app = match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex CLI",
+            Self::Gemini => "Google Antigravity CLI",
         };
         format!(
             "Install {app} ({}), then run airlock login sub:{}",
@@ -184,8 +198,20 @@ impl Vendor {
             "CLAUDE_CODE_USE_VERTEX",
             "CLAUDE_CODE_USE_FOUNDRY",
             "CLAUDE_CODE_OAUTH_TOKEN",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+            "GEMINI_API_BASE_URL",
+            "GEMINI_CLI_USE_VERTEXAI",
+            "ANTIGRAVITY_API_KEY",
+            "AGY_API_KEY",
         ] {
             cmd.env_remove(name);
+        }
+        if self == Self::Gemini {
+            gemini::configure(&mut cmd)?;
         }
         Ok(cmd)
     }
@@ -195,7 +221,7 @@ impl Vendor {
         let mut cmd = self.command(dir.path())?;
         let args: &[&str] = match self {
             Self::Claude => &["auth", "login", "--claudeai"],
-            Self::Codex => &["login"],
+            Self::Codex | Self::Gemini => &["login"],
         };
         if !cmd.args(args).status().map_err(io_error)?.success() {
             return Err(ToolError::new(
@@ -212,6 +238,7 @@ impl Vendor {
         let args: &[&str] = match self {
             Self::Claude => &["auth", "status", "--json"],
             Self::Codex => &["login", "status"],
+            Self::Gemini => &["login", "--status"],
         };
         let mut cmd = self.command(dir)?;
         cmd.stdin(Stdio::null()).args(args);
@@ -222,6 +249,7 @@ impl Vendor {
                 let auth: Value = serde_json::from_str(&out.stdout).unwrap_or(Value::Null);
                 auth["loggedIn"] == true && auth["authMethod"] == "claude.ai"
             }
+            Self::Gemini => true, // agy login --status reports sign-in by exit code.
             Self::Codex => out.stderr.lines().chain(out.stdout.lines()).any(|line| {
                 let line = line.trim().to_ascii_lowercase();
                 line.starts_with("logged in using chatgpt")
@@ -269,6 +297,7 @@ impl Vendor {
                     SCHEMA,
                 ]);
             }
+            Self::Gemini => gemini::inference(&mut cmd),
             Self::Codex => {
                 let instructions = dir.join("instructions.md");
                 let schema = dir.join("response.json");
@@ -316,10 +345,14 @@ impl Vendor {
     }
 
     fn parse(self, output: &str) -> TResult<Completion> {
-        let envelope: Value = serde_json::from_str(output)
-            .map_err(|_| ToolError::new("provider_parse", "invalid subscription response"))?;
+        let decode = || {
+            serde_json::from_str::<Value>(output)
+                .map_err(|_| ToolError::new("provider_parse", "invalid subscription response"))
+        };
+        let envelope;
         let (action, usage) = match self {
             Self::Claude => {
+                envelope = decode()?;
                 if envelope["is_error"] == true {
                     return Err(ToolError::new("bridge", "Claude Code reported an error"));
                 }
@@ -328,7 +361,11 @@ impl Vendor {
                     Usage::parse(WireKind::Anthropic, &envelope),
                 )
             }
-            Self::Codex => (&envelope, None),
+            Self::Codex => {
+                envelope = decode()?;
+                (&envelope, None)
+            }
+            Self::Gemini => return gemini::parse(output),
         };
         Ok(Completion {
             message: parse_action(action)?,
@@ -371,9 +408,12 @@ impl Subscription {
             let _ = self.verified.set(());
         }
         let mut stdin = tempfile::tempfile().map_err(io_error)?;
-        stdin
-            .write_all(transcript(msgs, signatures).as_bytes())
-            .map_err(io_error)?;
+        let input = transcript(msgs, signatures);
+        if self.vendor == Vendor::Gemini {
+            gemini::write_input(&mut stdin, &input).map_err(io_error)?;
+        } else {
+            stdin.write_all(input.as_bytes()).map_err(io_error)?;
+        }
         stdin.rewind().map_err(io_error)?;
 
         let mut cmd = self.vendor.inference(dir.path())?;
@@ -384,7 +424,9 @@ impl Subscription {
         if self.vendor == Vendor::Codex {
             cmd.arg("-");
         }
-        let out = crate::process::run(cmd, remaining()).map_err(io_error)?;
+        // Streaming JSON includes a separate event for each text fragment.
+        let out =
+            crate::process::run_bounded(cmd, remaining(), 4 * 1024 * 1024).map_err(io_error)?;
         if remaining().is_zero() {
             return Err(ToolError::new(
                 "deadline",

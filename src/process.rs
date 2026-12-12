@@ -13,13 +13,14 @@ struct Capture {
 }
 
 impl Capture {
-    fn collect(&mut self, reader: &mut impl Read) -> io::Result<()> {
+    #[cfg(unix)]
+    fn collect(&mut self, reader: &mut impl Read, limit: usize) -> io::Result<()> {
         let mut buffer = [0; 8192];
         for _ in 0..8 {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let take = n.min(OUTPUT_LIMIT - self.bytes.len());
+                    let take = n.min(limit - self.bytes.len());
                     self.bytes.extend_from_slice(&buffer[..take]);
                     self.omitted += n - take;
                 }
@@ -113,8 +114,12 @@ fn isolate_network(_: &mut Command) -> TResult<()> {
     Err(ToolError::new("network_isolation", "network isolation requires Linux. Explicitly approve a network-enabled command or use an isolated workspace with --boundary external."))
 }
 
+pub(crate) fn run(command: Command, timeout: Duration) -> io::Result<ShellOutput> {
+    run_bounded(command, timeout, OUTPUT_LIMIT)
+}
+
 #[cfg(unix)]
-pub(crate) fn run(mut command: Command, timeout: Duration) -> io::Result<ShellOutput> {
+pub(crate) fn run_bounded(mut command: Command, timeout: Duration, stdout_limit: usize) -> io::Result<ShellOutput> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
     use rustix::process::{kill_process_group, Pid, Signal};
     use std::os::unix::process::CommandExt as _;
@@ -134,8 +139,8 @@ pub(crate) fn run(mut command: Command, timeout: Duration) -> io::Result<ShellOu
         fcntl_setfl(&stdout, fcntl_getfl(&stdout)? | OFlags::NONBLOCK)?;
         fcntl_setfl(&stderr, fcntl_getfl(&stderr)? | OFlags::NONBLOCK)?;
         loop {
-            out.collect(&mut stdout)?;
-            err.collect(&mut stderr)?;
+            out.collect(&mut stdout, stdout_limit)?;
+            err.collect(&mut stderr, OUTPUT_LIMIT)?;
             if child.try_wait()?.is_some() {
                 return Ok(false);
             }
@@ -157,8 +162,8 @@ pub(crate) fn run(mut command: Command, timeout: Duration) -> io::Result<ShellOu
     let timed_out = completion?;
     // Once the group has stopped, only data buffered in the pipes remains.
     for _ in 0..16 {
-        out.collect(&mut stdout)?;
-        err.collect(&mut stderr)?;
+        out.collect(&mut stdout, stdout_limit)?;
+        err.collect(&mut stderr, OUTPUT_LIMIT)?;
     }
     let mut stderr = err.finish();
     if timed_out {
@@ -176,7 +181,7 @@ pub(crate) fn run(mut command: Command, timeout: Duration) -> io::Result<ShellOu
 }
 
 #[cfg(not(unix))]
-pub(crate) fn run(mut command: Command, timeout: Duration) -> io::Result<ShellOutput> {
+pub(crate) fn run_bounded(mut command: Command, timeout: Duration, stdout_limit: usize) -> io::Result<ShellOutput> {
     use std::io::{Seek as _, SeekFrom};
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -213,21 +218,21 @@ pub(crate) fn run(mut command: Command, timeout: Duration) -> io::Result<ShellOu
     };
     #[cfg(windows)]
     drop(job);
-    let read = |file: &mut std::fs::File| -> io::Result<String> {
+    let read = |file: &mut std::fs::File, limit: usize| -> io::Result<String> {
         let mut capture = Capture::default();
         let bytes = file.metadata()?.len() as usize;
         file.seek(SeekFrom::Start(0))?;
-        capture.collect(&mut file.take(OUTPUT_LIMIT as u64))?;
+        file.take(limit as u64).read_to_end(&mut capture.bytes)?;
         capture.omitted = bytes.saturating_sub(capture.bytes.len());
         Ok(capture.finish())
     };
-    let mut err = read(&mut stderr)?;
+    let mut err = read(&mut stderr, OUTPUT_LIMIT)?;
     if timed_out {
         err.insert_str(0, &format!("Timed out after {} ms.\n", timeout.as_millis()));
     }
     Ok(ShellOutput {
         code,
-        stdout: read(&mut stdout)?,
+        stdout: read(&mut stdout, stdout_limit)?,
         stderr: err,
     })
 }
