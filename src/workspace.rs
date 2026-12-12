@@ -170,14 +170,18 @@ fn walk(
 }
 
 impl WorkspaceFile {
+    fn regular_or_missing(&self) -> TResult<bool> {
+        match self.parent.symlink_metadata(&self.name) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(blocked(&self.name)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_error(&self.name, e)),
+        }
+    }
+
     fn open(&self) -> TResult<Option<File>> {
-        let meta = match self.parent.symlink_metadata(&self.name) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io_error(&self.name, e)),
-        };
-        if !meta.is_file() {
-            return Err(blocked(&self.name));
+        if !self.regular_or_missing()? {
+            return Ok(None);
         }
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
@@ -245,6 +249,9 @@ impl WorkspaceFile {
     }
 
     pub fn write(&self, bytes: &[u8], permissions: Option<Permissions>) -> TResult<()> {
+        // Renaming over a symlink would replace the link. Reject it even
+        // when the caller has not opened the destination for reading.
+        self.regular_or_missing()?;
         write_at(
             &self.parent,
             &self.name,
@@ -356,4 +363,26 @@ fn blocked(path: &Path) -> ToolError {
 
 fn io_error(path: &Path, error: io::Error) -> ToolError {
     ToolError::new("io", format!("{}: {error}", path.display()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_rejects_symlink_to_sibling_on_read_and_write() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sibling = tempfile::tempdir().unwrap();
+        let target = sibling.path().join("hello.txt");
+        let link = workspace.path().join("hello.txt");
+        std::fs::write(&target, "hello").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let root = Workspace::open(workspace.path()).unwrap();
+        let file = root.file(Path::new("hello.txt"), false).unwrap();
+        assert_eq!(file.read().unwrap_err().code, "blocked");
+        assert_eq!(file.write(b"changed", None).unwrap_err().code, "blocked");
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "hello");
+    }
 }
