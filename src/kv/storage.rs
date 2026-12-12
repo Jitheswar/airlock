@@ -3,7 +3,7 @@
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,12 +30,12 @@ pub(super) fn directory(parent: &Dir, name: &str, create: bool) -> io::Result<Di
 }
 
 #[derive(Clone)]
-pub(crate) struct StateFile {
+pub(crate) struct StatePath {
     pub(crate) path: PathBuf,
     parent: Option<Arc<Dir>>,
 }
 
-impl StateFile {
+impl StatePath {
     pub(super) fn at(parent: Arc<Dir>, path: PathBuf) -> Self {
         Self {
             parent: Some(parent),
@@ -62,6 +62,33 @@ impl StateFile {
             std::fs::create_dir_all(path)?;
         }
         Dir::open_ambient_dir(path, cap_std::ambient_authority()).map(Arc::new)
+    }
+
+    pub(super) fn open_dir(&self, create: bool) -> io::Result<Dir> {
+        let dir = self.parent(create)?;
+        let name = self
+            .path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        directory(&dir, name, create)
+    }
+
+    pub(crate) fn read(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.open(false)?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        let dir = self.parent(true)?;
+        let name = self.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        crate::workspace::write_at(
+            &dir,
+            Path::new(name),
+            bytes,
+            crate::workspace::WriteMode::Private,
+        )
     }
 
     pub(crate) fn open(&self, writable: bool) -> io::Result<File> {

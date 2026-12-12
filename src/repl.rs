@@ -479,7 +479,7 @@ pub(super) fn run(
                         Broker::new(root.to_path_buf(), airlock::approver_from_policy(&cfg.hitl))
                             .with_boundary(cfg.boundary)
                             .with_policy(cfg.policy.clone());
-                    if let Err(e) = broker.attach_read_ledger(store.dir().join("read-hashes.json"))
+                    if let Err(e) = broker.attach_session(&store)
                     {
                         eprintln!("{e}");
                         continue;

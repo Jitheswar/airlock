@@ -484,7 +484,7 @@ fn run() -> anyhow::Result<()> {
             let broker = Broker::new(root.clone(), airlock::approver_from_policy(&cli.hitl))
                 .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
             let _run = store.lock_run()?;
-            broker.attach_read_ledger(store.dir().join("read-hashes.json"))?;
+            broker.attach_session(&store)?;
             let deadline = airlock::session::TurnClock::new(cfg.deadline_ms).deadline();
             let mut out = Sandbox::new(broker.without_background().with_deadline(deadline), store.kv(), SandboxLimits::default()).run(code);
             apply_exec_meter(&mut out, 1, cfg.deadline_ms, airlock::kv::CONTEXT_HIGH_WATER_CHARS);
@@ -527,7 +527,7 @@ fn run() -> anyhow::Result<()> {
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => SessionStore::create(&root)? };
             let approver = if cfg.hitl == "allow" { airlock::allow_approver() } else { airlock::deny_approver() };
             let broker = Broker::new(root, approver).with_boundary(cfg.boundary).with_policy(cfg.policy);
-            broker.attach_read_ledger(store.dir().join("read-hashes.json"))?;
+            broker.attach_session(&store)?;
             airlock::mcp::serve_stdio(move || (broker.clone(), store.kv(), SandboxLimits::default()))?;
             Ok(())
         }

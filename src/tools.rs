@@ -9,6 +9,7 @@
 use crate::context::ContextManager;
 use crate::error::{err_denied, ToolError, TResult};
 use crate::ir::deterministic_json;
+use crate::kv::{SessionStore, StatePath};
 use crate::policy::{Bucket, PolicyConfig};
 use crate::security::Boundary;
 use crate::steering::ClarificationRequest;
@@ -165,28 +166,28 @@ struct Taint { tainted: bool, sources: Vec<String> }
 /// staleness also survives across REPL prompts within one session.
 #[derive(Default)]
 struct ReadLedger {
-    state: Mutex<(Option<PathBuf>, BTreeMap<PathBuf, String>)>,
+    state: Mutex<(Option<StatePath>, BTreeMap<PathBuf, String>)>,
 }
 
 impl ReadLedger {
-    fn attach(&self, path: PathBuf) -> TResult<()> {
+    fn attach(&self, file: StatePath) -> TResult<()> {
         let mut state = self.state.lock().unwrap();
-        if state.0.as_ref() == Some(&path) { return Ok(()); }
-        let hashes = match std::fs::read(&path) {
+        let path = &file.path;
+        let hashes = match file.read() {
             Ok(data) => serde_json::from_slice(&data).map_err(|e| ToolError::new("read_ledger", format!("{}: {e}", path.display())))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(ToolError::new("read_ledger", format!("{}: {e}", path.display()))),
         };
-        *state = (Some(path), hashes);
+        *state = (Some(file), hashes);
         Ok(())
     }
     fn record(&self, abs: &Path, hash: &str) -> TResult<()> {
         let mut state = self.state.lock().unwrap();
-        let (path, hashes) = &mut *state;
+        let (ledger, hashes) = &mut *state;
         hashes.insert(abs.to_path_buf(), hash.into());
-        if let Some(path) = path {
+        if let Some(file) = ledger {
             let data = serde_json::to_vec(hashes).map_err(|e| ToolError::new("read_ledger", e.to_string()))?;
-            crate::kv::atomic_write(path, &data).map_err(|e| ToolError::new("read_ledger", format!("{}: {e}", path.display())))?;
+            file.write(&data).map_err(|e| ToolError::new("read_ledger", format!("{}: {e}", file.path.display())))?;
         }
         Ok(())
     }
@@ -299,7 +300,12 @@ impl Broker {
         Self { background_allowed: false, ..self }
     }
     /// Persist the read ledger inside a session dir (loaded if present).
-    pub fn attach_read_ledger(&self, path: PathBuf) -> TResult<()> { self.inner.reads.attach(path) }
+    pub fn attach_read_ledger(&self, path: PathBuf) -> TResult<()> {
+        self.inner.reads.attach(StatePath::standalone(path))
+    }
+    pub fn attach_session(&self, store: &SessionStore) -> TResult<()> {
+        self.inner.reads.attach(store.file("read-hashes.json"))
+    }
     /// Recorded content hash for a workspace-relative path, if read this session.
     pub fn recorded_hash(&self, path: &str) -> Option<String> {
         let root = Workspace::open(&self.inner.root).ok()?;

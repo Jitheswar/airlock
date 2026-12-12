@@ -85,7 +85,7 @@ impl DaemonState {
         if let Some(broker) = brokers.get(&session.id) { return Ok(broker.clone()); }
         let broker = Broker::new(self.root.clone(), self.approver.clone())
             .with_boundary(self.boundary).with_policy(self.policy.clone());
-        broker.attach_read_ledger(session.dir().join("read-hashes.json"))?;
+        broker.attach_session(session)?;
         brokers.insert(session.id.clone(), broker.clone());
         Ok(broker)
     }

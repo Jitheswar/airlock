@@ -239,39 +239,62 @@ impl WorkspaceFile {
     }
 
     pub fn write(&self, bytes: &[u8], permissions: Option<Permissions>) -> TResult<()> {
-        let mut random = [0u8; 12];
-        getrandom::fill(&mut random)
-            .map_err(|e| ToolError::new("io", format!("temporary file name: {e}")))?;
-        let suffix = random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        let name = format!(".airlock-write-{suffix}");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        let mut file = self
-            .parent
-            .open_with(&name, &options)
-            .map_err(|e| io_error(&self.name, e))?;
-        let staged = (|| -> io::Result<()> {
-            file.write_all(bytes)?;
-            if let Some(permissions) = permissions {
-                file.set_permissions(permissions)?;
-            }
-            Ok(())
-        })();
-        drop(file);
-        if let Err(e) = staged.and_then(|()| self.parent.rename(&name, &self.parent, &self.name)) {
-            self.parent.remove_file(&name).map_err(|cleanup| {
-                ToolError::new(
-                    "io",
-                    format!("write failed ({e}) and temporary file cleanup failed ({cleanup})"),
-                )
-            })?;
-            return Err(io_error(&self.name, e));
+        write_at(
+            &self.parent,
+            &self.name,
+            bytes,
+            WriteMode::Workspace(permissions),
+        )
+        .map_err(|e| io_error(&self.name, e))
+    }
+}
+
+pub(crate) enum WriteMode {
+    Private,
+    Workspace(Option<Permissions>),
+}
+
+/// Stage beside the destination and replace it using the same directory
+/// handle. Close the staging file before renaming it on Windows.
+pub(crate) fn write_at(
+    dir: &Dir,
+    destination: &Path,
+    bytes: &[u8],
+    mode: WriteMode,
+) -> io::Result<()> {
+    let mut random = [0u8; 12];
+    getrandom::fill(&mut random)
+        .map_err(|e| io::Error::other(format!("temporary file name: {e}")))?;
+    let suffix = random
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let name = format!(".airlock-write-{suffix}");
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if matches!(mode, WriteMode::Private) {
+        use cap_std::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = dir.open_with(&name, &options)?;
+    let staged = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        if let WriteMode::Workspace(Some(permissions)) = mode {
+            file.set_permissions(permissions)?;
         }
         Ok(())
+    })();
+    drop(file);
+    if let Err(e) = staged.and_then(|()| dir.rename(&name, dir, destination)) {
+        dir.remove_file(&name).map_err(|cleanup| {
+            io::Error::other(format!(
+                "write failed ({e}) and temporary file cleanup failed ({cleanup})"
+            ))
+        })?;
+        return Err(e);
     }
+    Ok(())
 }
 
 const PROTECTED_NAMES: &[&str] = &[

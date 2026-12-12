@@ -271,7 +271,7 @@ impl Runner {
                 broker.force_taint(source);
             }
         }
-        broker.attach_read_ledger(self.store.dir().join("read-hashes.json"))?;
+        broker.attach_session(&self.store)?;
         let kv = self.store.kv();
         let cm = ContextManager::resume(kv.clone(), &events)?;
         broker.set_context_manager(cm.clone());

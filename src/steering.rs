@@ -29,7 +29,7 @@ pub struct ClarificationRequest {
 #[derive(Default)]
 struct Inner {
     mem: Mutex<Vec<SteeringNote>>,
-    file: Option<crate::kv::StateFile>,
+    file: Option<crate::kv::StatePath>,
 }
 
 #[derive(Clone, Default)]
@@ -38,9 +38,9 @@ pub struct SteeringQueue { inner: Arc<Inner> }
 impl SteeringQueue {
     pub fn in_memory() -> Self { Self::default() }
     pub fn file_backed(path: PathBuf) -> Self {
-        Self::for_file(crate::kv::StateFile::standalone(path))
+        Self::for_file(crate::kv::StatePath::standalone(path))
     }
-    pub(crate) fn for_file(file: crate::kv::StateFile) -> Self {
+    pub(crate) fn for_file(file: crate::kv::StatePath) -> Self {
         Self { inner: Arc::new(Inner { file: Some(file), ..Inner::default() }) }
     }
     fn inbox(&self) -> TResult<Option<std::fs::File>> {

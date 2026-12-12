@@ -5,9 +5,9 @@
 //! byte-for-byte recoverable via `load`.
 
 mod storage;
-pub(crate) use storage::StateFile;
+pub(crate) use storage::StatePath;
 use cap_std::fs::Dir;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use crate::error::{TResult, ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,15 +41,29 @@ fn hex(s: &[u8]) -> String {
 
 #[derive(Clone)]
 pub struct DiskKv {
-    dir: PathBuf,
+    dir: StatePath,
+    handle: Arc<OnceLock<Arc<Dir>>>,
 }
 
 impl DiskKv {
     pub fn new(session_dir: &Path) -> Self {
-        Self { dir: session_dir.join("kv") }
+        Self::at(StatePath::standalone(session_dir.join("kv")))
     }
-    pub fn dir(&self) -> &Path { &self.dir }
-    fn path_for(&self, key: &str) -> PathBuf { self.dir.join(hex(key.as_bytes())) }
+    fn at(dir: StatePath) -> Self { Self { dir, handle: Default::default() } }
+    pub fn dir(&self) -> &Path { &self.dir.path }
+
+    fn entry(&self, key: &str, create: bool) -> io::Result<StatePath> {
+        // Open lazily so read-only sessions need no spill directory. All
+        // clones subsequently refer to that directory even across a rename.
+        let handle = match self.handle.get() {
+            Some(handle) => handle,
+            None => {
+                let dir = self.dir.open_dir(create)?;
+                self.handle.get_or_init(|| Arc::new(dir))
+            }
+        };
+        Ok(StatePath::at(handle.clone(), self.dir().join(hex(key.as_bytes()))))
+    }
     pub fn put(&self, key: &str, value: &Value) -> TResult<String> {
         let raw = serde_json::to_vec(value).map_err(|e| ToolError::new("kv", e.to_string()))?;
         self.put_bytes(key, &raw)
@@ -58,7 +72,7 @@ impl DiskKv {
         self.put_bytes(key, value.as_bytes())
     }
     pub fn put_bytes(&self, key: &str, bytes: &[u8]) -> TResult<String> {
-        atomic_write(&self.path_for(key), bytes)
+        self.entry(key, true).and_then(|entry| entry.write(bytes))
             .map_err(|e| ToolError::new("kv", format!("write entry {key:?}: {e}")))?;
         Ok(key.to_string())
     }
@@ -71,12 +85,12 @@ impl DiskKv {
         String::from_utf8(b).map_err(|e| ToolError::new("kv", format!("KV entry {key} is not UTF-8: {e}")))
     }
     pub fn get_bytes(&self, key: &str) -> TResult<Vec<u8>> {
-        fs::read(self.path_for(key)).map_err(|e| {
+        self.entry(key, false).and_then(|entry| entry.read()).map_err(|e| {
             let code = if e.kind() == io::ErrorKind::NotFound { "kv_not_found" } else { "kv" };
             ToolError::new(code, format!("read entry {key:?}: {e}")).with_detail("key", json!(key))
         })
     }
-    pub fn has(&self, key: &str) -> bool { self.path_for(key).exists() }
+    pub fn has(&self, key: &str) -> bool { self.entry(key, false).and_then(|entry| entry.open(false)).is_ok() }
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -151,15 +165,15 @@ impl SessionStore {
             }
         }
     }
-    pub(crate) fn file(&self, name: &str) -> StateFile {
-        StateFile::at(self.handle.clone(), self.dir.join(name))
+    pub(crate) fn file(&self, name: &str) -> StatePath {
+        StatePath::at(self.handle.clone(), self.dir.join(name))
     }
     pub fn steering(&self) -> crate::steering::SteeringQueue {
         crate::steering::SteeringQueue::for_file(self.file("steering.jsonl"))
     }
     pub fn dir(&self) -> &Path { &self.dir }
     pub fn events_path(&self) -> PathBuf { self.dir.join("events.jsonl") }
-    pub fn kv(&self) -> DiskKv { DiskKv::new(&self.dir) }
+    pub fn kv(&self) -> DiskKv { DiskKv::at(self.file("kv")) }
 
     pub fn lock_run(&self) -> TResult<RunLock> {
         let lock = self.file("run.lock");
@@ -398,6 +412,58 @@ mod tests {
         let _lock = original.lock_run().unwrap();
         assert_eq!(resumed.lock_run().unwrap_err().code, "session_busy");
         assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_files_and_read_hashes_stay_under_the_original_session() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        let session = SessionStore::open(workspace, "one").unwrap();
+        let moved = workspace.join(".airlock/sessions/moved");
+        let outside = workspace.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(workspace.join("example"), "read me").unwrap();
+        fs::rename(session.dir(), &moved).unwrap();
+        symlink(&outside, session.dir()).unwrap();
+
+        let broker = crate::tools::Broker::new(workspace.into(), crate::deny_approver());
+        broker.attach_session(&session).unwrap();
+        broker.call("fs", "read", &json!({"path":"example"})).unwrap();
+        let ledger = moved.join("read-hashes.json");
+        assert_eq!(fs::metadata(&ledger).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let kv = session.kv();
+        assert!(!kv.has("key"));
+        kv.put_str("key", "first").unwrap();
+        let saved = moved.join("kv").join(content_hash(b"key"));
+        assert_eq!(fs::metadata(&saved).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::rename(moved.join("kv"), moved.join("saved")).unwrap();
+        symlink(&outside, moved.join("kv")).unwrap();
+        kv.put_str("key", "second").unwrap();
+        assert_eq!(kv.get_str("key").unwrap(), "second");
+        assert!(session.kv().put_str("key", "third").is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_context_and_read_hashes_cannot_supply_data() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let session = SessionStore::create(root.path()).unwrap();
+        let other = root.path().join("outside");
+        fs::write(&other, "{}").unwrap();
+        symlink(&other, session.dir().join("read-hashes.json")).unwrap();
+        let broker = crate::tools::Broker::new(root.path().into(), crate::deny_approver());
+        assert_eq!(broker.attach_session(&session).unwrap_err().code, "read_ledger");
+        let kv = session.kv();
+        fs::create_dir(kv.dir()).unwrap();
+        symlink(&other, kv.dir().join(content_hash(b"key"))).unwrap();
+        assert!(!kv.has("key"));
+        assert!(kv.get_str("key").is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "{}");
     }
 
     #[test]
