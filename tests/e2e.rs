@@ -547,6 +547,30 @@ fn http_fixture(
 }
 
 #[test]
+fn local_provider_bypasses_environment_proxies() {
+    let root = tempfile::tempdir().unwrap();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let (addr, server) = http_fixture(2, |_, req| {
+        assert_eq!(req.headers["authorization"], "Bearer local-token");
+        (200, "application/json", json!({"choices":[{"message":{"content":"local"}}]}).to_string())
+    });
+    for host in ["localhost", "127.0.0.1"] {
+        let spec = format!("openai:local:http://{host}:{}/v1", addr.port());
+        let result = airlock_cli(root.path()).args(["--new", "--provider", &spec, "--deadline-secs", "3", "task"])
+            .env("OPENAI_API_KEY", "local-token")
+            .env("HTTP_PROXY", &proxy_url).env("http_proxy", &proxy_url)
+            .env("NO_PROXY", "").env("no_proxy", "")
+            .output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "local");
+    }
+    server.join().unwrap();
+    assert_eq!(proxy.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
 fn provider_errors_keep_instructions_and_never_echo_the_response() {
     let root = tempfile::tempdir().unwrap();
     let (addr, server) = http_fixture(3, |step, req| {

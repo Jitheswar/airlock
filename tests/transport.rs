@@ -7,6 +7,36 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 #[test]
+fn provider_and_mcp_reject_plaintext_remote_and_embedded_credentials() {
+    let transport = ReqwestTransport::default();
+    let auth = ("authorization".to_owned(), "fixture".to_owned());
+    for url in [
+        "http://example.invalid/model",
+        "http://localhost.example.invalid/fixture",
+        "http://127.0.0.1@example.invalid/v1",
+        "https://user:fixture@localhost/v1",
+        "https://example.invalid/v1#fixture",
+        "ftp://localhost/fixture",
+        "file:///fixture",
+    ] {
+        let err = transport
+            .post_json_with_timeout(
+                url,
+                &json!({}),
+                std::slice::from_ref(&auth),
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        let mcp = airlock::mcp::HttpClient::new("test", url, Some(auth.clone()));
+        for error in [err, mcp.list_tools().err().unwrap()] {
+            assert_eq!(error.code, "endpoint");
+            assert!(!error.retryable);
+            assert!(!error.message.contains("fixture"));
+        }
+    }
+}
+
+#[test]
 fn authenticated_posts_never_follow_redirects() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.local_addr().unwrap());

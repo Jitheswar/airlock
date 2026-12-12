@@ -298,10 +298,16 @@ impl HttpClient {
 
     fn post(&self, body: &Value, connection: &mut HttpConnection) -> TResult<Option<Value>> {
         let error = |e: reqwest::Error| rpc_error_to_tool(&e.without_url().to_string());
-        let client = self.client.get_or_init(|| reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none()).timeout(TIMEOUT).build().map_err(error))
-            .as_ref().map_err(Clone::clone)?;
-        let mut request = client.post(&self.url).header("accept", "application/json, text/event-stream");
+        let (url, local) = crate::security::service_url(&self.url)?;
+        let client = self.client.get_or_init(|| {
+            let builder = reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none()).timeout(TIMEOUT);
+            let builder = if local {
+                builder.no_proxy().resolve_to_addrs("localhost", &crate::security::LOCALHOST)
+            } else { builder.https_only(true) };
+            builder.build().map_err(error)
+        }).as_ref().map_err(Clone::clone)?;
+        let mut request = client.post(url).header("accept", "application/json, text/event-stream");
         if let Some(id) = &connection.session { request = request.header("mcp-session-id", id); }
         if let Some(version) = &connection.protocol { request = request.header("mcp-protocol-version", version); }
         if let Some((key, value)) = &self.auth_header { request = request.header(key, value); }

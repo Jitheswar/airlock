@@ -7,7 +7,35 @@
 //! git snapshots, crash ledgers, and the resource meter stay intact.
 
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::Command;
+
+pub(crate) const LOCALHOST: [SocketAddr; 2] = [
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+];
+
+pub(crate) fn loopback_ip(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback())
+}
+
+/// Only a direct connection to the local machine may carry a prompt over HTTP.
+/// Callers pin localhost to LOCALHOST and disable proxies for these requests.
+pub(crate) fn service_url(text: &str) -> crate::TResult<(reqwest::Url, bool)> {
+    use crate::ToolError;
+    let url = reqwest::Url::parse(text)
+        .map_err(|_| ToolError::new("endpoint", "Invalid service URL."))?;
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err(ToolError::new("endpoint", "Remove credentials and fragments from the service URL."));
+    }
+    let local = url.host_str() == Some("localhost") || loopback_ip(&url);
+    if url.scheme() != "https" && !(local && url.scheme() == "http") {
+        return Err(ToolError::new("endpoint", "Use HTTPS for remote services. HTTP is limited to localhost and loopback IP addresses."));
+    }
+    Ok((url, local))
+}
 
 /// Helpers inherit the user's normal environment, minus provider credentials.
 /// This prevents accidental disclosure in child output. Commands still run as

@@ -126,10 +126,7 @@ fn release_server(source: &str) -> Result<(Client, Release)> {
     let client = if url.scheme() == "https" {
         // Enforce TLS on metadata, checksums, archives and every redirect.
         builder.https_only(true)
-    } else if url.scheme() == "http" && url.host_str()
-        .and_then(|host| host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
-        .is_some_and(|ip| ip.is_loopback())
-    {
+    } else if url.scheme() == "http" && crate::security::loopback_ip(&url) {
         // An explicitly configured local mirror must stay on loopback.
         builder.no_proxy().redirect(reqwest::redirect::Policy::none())
     } else {

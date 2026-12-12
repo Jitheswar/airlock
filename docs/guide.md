@@ -35,7 +35,7 @@ The provider's CLI handles sign-in and receives the conversation. Airlock restri
 
 For API access, save a key through `airlock login` or set the provider's environment variable, such as `OPENAI_API_KEY`. Environment variables take precedence. Airlock uses Linux Secret Service when available and an encrypted file otherwise.
 
-Run `airlock providers` to check your setup. Override the default with `--provider`. You can repeat the flag for API fallback or specify a compatible endpoint as `provider:model:base-url`. Subscription sessions use one provider.
+Run `airlock providers` to check your setup. Override the default with `--provider`. You can repeat the flag for API fallback or specify a compatible endpoint as `provider:model:base-url`. Custom endpoints receive your API key and conversation. Use HTTPS for remote services. HTTP works on `localhost` and loopback addresses. Subscription sessions use one provider.
 
 ## Models
 

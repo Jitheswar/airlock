@@ -121,6 +121,7 @@ pub fn build_chain_with_profiles(specs: &[String], vault: &provider::Vault, prof
             .ok_or_else(|| ToolError::new("validation", format!("unknown provider {id:?}; see `airlock providers`")))?;
         let model = if model.is_empty() { info.default_model } else { model }.to_owned();
         let base = base.filter(|base| !base.is_empty()).unwrap_or(info.default_base).to_owned();
+        security::service_url(&base)?;
         let api_key = match std::env::var(info.env_var) {
             Ok(key) if !key.trim().is_empty() => Some(key),
             _ => vault.get(id)?,

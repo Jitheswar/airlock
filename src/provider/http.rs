@@ -96,32 +96,40 @@ fn read_json(status: u16, body: impl Read) -> TResult<(u16, Value, String)> {
 
 #[derive(Default)]
 pub struct ReqwestTransport {
-    connection: OnceLock<TResult<Connection>>,
-}
-
-struct Connection {
-    client: reqwest::Client,
-    runtime: Runtime,
+    local: OnceLock<TResult<reqwest::Client>>,
+    remote: OnceLock<TResult<reqwest::Client>>,
+    runtime: OnceLock<TResult<Runtime>>,
 }
 
 fn http_error(err: reqwest::Error) -> ToolError {
     ToolError::retry("provider_http", err.without_url().to_string())
 }
 
-impl Connection {
-    fn new() -> TResult<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+impl ReqwestTransport {
+    fn new_runtime() -> TResult<Runtime> {
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("airlock-io")
             .enable_all()
             .build()
-            .map_err(|error| ToolError::new("provider_http", error.to_string()))?;
-        // Keep key headers and prompt bodies on the configured endpoint.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(http_error)?;
-        Ok(Self { client, runtime })
+            .map_err(|error| ToolError::new("provider_http", error.to_string()))
+    }
+
+    fn client(&self, local: bool) -> TResult<&reqwest::Client> {
+        let cell = if local { &self.local } else { &self.remote };
+        cell.get_or_init(|| {
+            let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            let builder = if local {
+                builder
+                    .no_proxy()
+                    .resolve_to_addrs("localhost", &crate::security::LOCALHOST)
+            } else {
+                builder.https_only(true)
+            };
+            builder.build().map_err(http_error)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
     }
 }
 
@@ -192,11 +200,6 @@ impl HttpTransport for ReqwestTransport {
         if cancel.is_cancelled() {
             return Err(ToolError::cancelled());
         }
-        let conn = self
-            .connection
-            .get_or_init(Connection::new)
-            .as_ref()
-            .map_err(Clone::clone)?;
         let mut url = std::borrow::Cow::Borrowed(url);
         let mut body = std::borrow::Cow::Borrowed(body);
         if let Some((kind, _)) = stream {
@@ -208,12 +211,17 @@ impl HttpTransport for ReqwestTransport {
                 body.to_mut()["stream"] = true.into();
             }
         }
-        let mut req = conn.client.post(url.as_ref()).timeout(timeout);
+        let (url, local) = crate::security::service_url(&url)?;
+        let runtime = self
+            .runtime
+            .get_or_init(Self::new_runtime)
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let mut req = self.client(local)?.post(url).timeout(timeout);
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let response = conn
-            .runtime
+        let response = runtime
             .block_on(cancel.run_until_cancelled(async { req.json(body.as_ref()).send().await }))
             .ok_or_else(ToolError::cancelled)?
             .map_err(http_error)?;
@@ -233,7 +241,7 @@ impl HttpTransport for ReqwestTransport {
         let body = Body {
             response,
             chunk: Default::default(),
-            runtime: &conn.runtime,
+            runtime,
             cancel,
         };
         let result = if let Some((kind, on_text)) = stream.filter(|_| sse) {
