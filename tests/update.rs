@@ -4,7 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
@@ -15,6 +15,21 @@ use std::process::Command;
 fn stage_executable(source: &Path, dest: &Path) {
     let status = Command::new("cp").arg(source).arg(dest).status().unwrap();
     assert!(status.success());
+}
+
+fn accept_request(server: &TcpListener, path: &str) -> TcpStream {
+    let (socket, _) = server.accept().unwrap();
+    let mut lines = BufReader::new(&socket).lines();
+    assert_eq!(
+        lines.next().unwrap().unwrap(),
+        format!("GET {path} HTTP/1.1")
+    );
+    for line in lines {
+        if line.unwrap().is_empty() {
+            break;
+        }
+    }
+    socket
 }
 
 fn update(root: &Path, exe: &Path) -> String {
@@ -47,17 +62,7 @@ fn update(root: &Path, exe: &Path) -> String {
             ("/latest", metadata.as_bytes()),
             ("/asset", bytes.as_slice()),
         ] {
-            let (mut socket, _) = server.accept().unwrap();
-            let mut lines = BufReader::new(&socket).lines();
-            assert_eq!(
-                lines.next().unwrap().unwrap(),
-                format!("GET {path} HTTP/1.1")
-            );
-            for line in lines {
-                if line.unwrap().is_empty() {
-                    break;
-                }
-            }
+            let mut socket = accept_request(&server, path);
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -129,4 +134,43 @@ fn update_managed_install_flips_current_version() {
         old.join("airlock").exists(),
         "old release kept for rollback"
     );
+}
+
+#[test]
+fn updater_rejects_remote_plaintext_and_local_redirects() {
+    let run = |url: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_airlock"))
+            .args(["update", "--check"])
+            .env("AIRLOCK_RELEASE_API_URL", url)
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for address in [
+        "http://example.invalid/latest",
+        "http://127.0.0.1@example.invalid/",
+        "file:///tmp/release",
+    ] {
+        assert!(run(address).contains("must use HTTPS"));
+    }
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/latest", server.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let mut stream = accept_request(&server, "/latest");
+        write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://example.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let mut stream = accept_request(&server, "/latest");
+        let body = json!({"tag_name":"v999.0.0","assets":[{"name":"SHA256SUMS","browser_download_url":"http://127.0.0.1:1/other"}]}).to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    assert!(run(&url).contains("302"));
+    assert!(run(&url).contains("same loopback server"));
+    worker.join().unwrap();
 }

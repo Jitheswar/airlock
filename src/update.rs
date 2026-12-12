@@ -1,5 +1,6 @@
 use anyhow::{bail, Context as _, Result};
 use reqwest::blocking::{Client, Response};
+use reqwest::Url;
 use semver::Version;
 use serde::Deserialize;
 use std::fs::{self, File};
@@ -35,8 +36,10 @@ fn release_asset_name() -> String {
 }
 
 fn response(client: &Client, url: &str) -> Result<Response> {
-    client.get(url).send().context("could not reach the release server")?
-        .error_for_status().context("release server rejected the request")
+    let response = client.get(url).send().map_err(reqwest::Error::without_url)
+        .context("could not reach the release server")?;
+    if !response.status().is_success() { bail!("release server returned {}", response.status()); }
+    Ok(response)
 }
 
 fn read_body(client: &Client, url: &str, max: u64) -> Result<Vec<u8>> {
@@ -115,15 +118,40 @@ fn managed_root(exe: &Path) -> Option<&Path> {
     (releases.file_name()? == "releases" && root.join(VERSION_FILE).is_file()).then_some(root)
 }
 
+fn release_server(source: &str) -> Result<(Client, Release)> {
+    let url = Url::parse(source).context("invalid release server URL")?;
+    let builder = Client::builder()
+        .user_agent(format!("airlock/{CURRENT}"))
+        .timeout(Duration::from_secs(120));
+    let client = if url.scheme() == "https" {
+        // Enforce TLS on metadata, checksums, archives and every redirect.
+        builder.https_only(true)
+    } else if url.scheme() == "http" && url.host_str()
+        .and_then(|host| host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback())
+    {
+        // An explicitly configured local mirror must stay on loopback.
+        builder.no_proxy().redirect(reqwest::redirect::Policy::none())
+    } else {
+        bail!("release server must use HTTPS or a loopback IP address");
+    }.build()?;
+    let release: Release = serde_json::from_slice(&read_body(&client, url.as_str(), 4 * 1024 * 1024)?)
+        .context("invalid release metadata")?;
+    if url.scheme() == "http" {
+        for asset in &release.assets {
+            let target = Url::parse(&asset.browser_download_url).context("invalid release asset URL")?;
+            if target.origin() != url.origin() {
+                bail!("local release assets must use the same loopback server");
+            }
+        }
+    }
+    Ok((client, release))
+}
+
 pub fn run_update(check: bool) -> Result<String> {
     let url = std::env::var("AIRLOCK_RELEASE_API_URL")
         .unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"));
-    let client = Client::builder()
-        .user_agent(format!("airlock/{CURRENT}"))
-        .timeout(Duration::from_secs(120))
-        .build()?;
-    let release: Release = serde_json::from_slice(&read_body(&client, &url, 4 * 1024 * 1024)?)
-        .context("invalid release metadata")?;
+    let (client, release) = release_server(&url)?;
     let tag = &release.tag_name;
     let version = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).context("invalid release version")?;
     let current = Version::parse(CURRENT)?;
