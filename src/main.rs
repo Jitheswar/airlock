@@ -332,6 +332,13 @@ struct RunConfig {
 const FULL_ACCESS_NOTICE: &str = "FULL ACCESS · commands run as you, with unrestricted files and network, without approvals";
 
 impl RunConfig {
+    fn set_tier(&mut self, mode: &str) -> anyhow::Result<()> {
+        self.tier = if mode == "auto" { None } else {
+            Some(Tier::parse(mode).ok_or_else(|| anyhow::anyhow!("Use /tier auto, heavy, workhorse or bulk"))?)
+        };
+        Ok(())
+    }
+
     fn access(&mut self, mode: &str) -> anyhow::Result<&'static str> {
         self.boundary = match mode {
             "host" => Boundary::Host,
@@ -619,7 +626,8 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
     if let Some(level) = cfg.effort {
         models::effort(level.as_str(), providers, vault)?;
     }
-    let chain = if let Some(vendor) = subscription_for(providers, vault) {
+    let subscription = subscription_for(providers, vault);
+    let chain = if let Some(vendor) = subscription {
         anyhow::ensure!(providers.len() <= 1, "Subscription sessions use one provider. Remove the extra --provider.");
         let model = providers.first().and_then(|s| models::subscription_model(s));
         provider::ProviderChain::subscription(airlock::bridge::Subscription::new(vendor, model)).with_profiles(cfg.profiles.clone())
@@ -637,11 +645,21 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
     let routing = airlock::routing::RoutingPolicy::for_profile(
         profile.prompt_profile, profile.default_effort, caps.may_switch_effort(), cfg.tier, cfg.speed,
     );
+    let effort = cfg.effort.or_else(|| {
+        let vendor = subscription?;
+        models::automatic_effort(&format!("sub:{}", vendor.id()), &profile, cfg.tier)
+    });
     let steering = session_steering(&store);
     let runner = Runner {
         root: root.to_path_buf(), store, broker, chain,
         limits: SandboxLimits::default(), max_turns,
-        deadline_ms: cfg.deadline_ms, ablation: airlock::profiles::Ablation { effort: cfg.effort, ..Default::default() },
+        deadline_ms: cfg.deadline_ms,
+        ablation: airlock::profiles::Ablation {
+            effort,
+            // A deliberate pin overrides a profile that disabled thinking.
+            thinking_mode: cfg.effort.map(|_| airlock::ir::ThinkingMode::Adaptive),
+            ..Default::default()
+        },
         routing, steering, boundary: cfg.boundary, policy: cfg.policy.clone(),
     };
     runner.run_prompt_with_stream(prompt, observer, cfg.stream).map_err(|e| anyhow::anyhow!(e))

@@ -96,6 +96,8 @@ Subscription CLIs receive a text transcript in a temporary directory with native
 
 Use `/effort` to see levels for the current model. Set one with `/effort low`, or restore automatic selection with `/effort auto`. In scripts, use `airlock --provider sub:claude:opus --effort medium "Review this diff"`. An unsupported manual choice fails before a request. Switching to a model that cannot use the pinned level resets it to auto.
 
+Automatic effort follows your model profile. Subscription sessions leave the choice to the vendor CLI until you set a profile effort or a routing tier. The heavy tier raises the initial level to at least high, and bulk caps it at medium. A manual effort takes precedence. APIs that support changing effort between turns can spend less on routine file reads.
+
 The available levels range from `low` through `medium`, `high`, `xhigh` and `max`, depending on the model. For the Gemini 2.5 API, Airlock maps low, medium and high to budgets of 512, 2,048 and 6,144 thinking tokens respectively. Newer Gemini models use named levels.
 
 ## Sessions and controls

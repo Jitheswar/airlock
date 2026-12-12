@@ -289,6 +289,27 @@ printf '{"action":"reply","content":"%s"}\n' "$reply"
         String::from_utf8_lossy(&out.stdout).trim(),
         "ChatGPT fixture"
     );
+    let config = root.path().join("custom.toml");
+    std::fs::write(
+        &config,
+        "[models.\"gpt-6.3-astra\"]\ndefault_effort = \"low\"\n",
+    )
+    .unwrap();
+    for (extra, expected) in [
+        (vec![], "low"),
+        (vec!["--tier", "heavy"], "high"),
+        (vec!["--tier", "heavy", "--effort", "medium"], "medium"),
+    ] {
+        let result = airlock()
+            .env("AIRLOCK_CONFIG", &config)
+            .env_remove("AIRLOCK_TIER")
+            .env("EXPECTED_EFFORT", expected)
+            .args(extra)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
     let rejected = airlock().env("API_ONLY", "1").args(args).output().unwrap();
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("login sub:codex"));

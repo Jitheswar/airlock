@@ -62,6 +62,8 @@ pub struct ModelProfile {
     pub model: String,
     pub thinking_mode: ThinkingMode,
     pub default_effort: Effort,
+    /// Subscriptions defer to their CLI unless the user chose an effort.
+    pub effort_configured: bool,
     pub prompt_profile: PromptProfile,
     pub allow_subagents: bool,
     pub input_per_mtok: Option<f64>,
@@ -94,6 +96,7 @@ impl ModelProfile {
             model: model.into(),
             thinking_mode: ThinkingMode::Adaptive,
             default_effort,
+            effort_configured: false,
             prompt_profile,
             allow_subagents: true,
             input_per_mtok: None,
@@ -150,7 +153,7 @@ pub struct ProfileConfig {
 impl ProfileConfig {
     fn apply_to(&self, p: &mut ModelProfile) {
         if let Some(v) = self.thinking_mode { p.thinking_mode = v; }
-        if let Some(v) = self.default_effort { p.default_effort = v; }
+        if let Some(v) = self.default_effort { p.default_effort = v; p.effort_configured = true; }
         if let Some(v) = self.prompt_profile { p.prompt_profile = v; }
         if let Some(v) = self.allow_subagents { p.allow_subagents = v; }
         if let Some(v) = self.input_per_mtok { p.input_per_mtok = Some(v); }

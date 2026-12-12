@@ -1,5 +1,8 @@
 //! Local model choices. Opening a picker never sends credentials to a model-list endpoint.
 use super::{provider, provider_configured, subscription_of_spec, Vault, Vendor, VENDORS};
+use airlock::ir::Effort;
+use airlock::profiles::ModelProfile;
+use airlock::routing::{RoutingPolicy, Tier};
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum Refresh {
@@ -199,30 +202,39 @@ pub fn active(providers: &[String], vault: &Vault) -> Option<(String, String)> {
     ))
 }
 
+fn available_efforts(id: &str, model: &str) -> Vec<Effort> {
+    subscription_of_spec(id)
+        .and_then(|vendor| airlock::catalog::subscription_efforts(vendor, model))
+        .unwrap_or_else(|| airlock::effort::levels(id, model).to_vec())
+}
+
+/// Used for both the initial status label and the subscription CLI arguments.
+/// An unconfigured subscription keeps the CLI's own default.
+pub fn automatic_effort(id: &str, profile: &ModelProfile, tier: Option<Tier>) -> Option<Effort> {
+    if id.starts_with("sub:") && !profile.effort_configured && tier.is_none() {
+        return None;
+    }
+    let requested = RoutingPolicy::initial_effort(profile.default_effort, tier);
+    available_efforts(id, &profile.model)
+        .into_iter()
+        .rev()
+        .find(|level| *level <= requested)
+}
+
 pub fn effort_choices(providers: &[String], vault: &Vault) -> Vec<String> {
-    let levels = active(providers, vault).map_or_else(Vec::new, |(id, model)| {
-        if let Some(vendor) = subscription_of_spec(&id) {
-            if let Some(levels) = airlock::catalog::subscription_efforts(vendor, &model) {
-                return levels;
-            }
-        }
-        airlock::effort::levels(&id, &model).to_vec()
-    });
+    let levels = active(providers, vault)
+        .map_or_else(Vec::new, |(id, model)| available_efforts(&id, &model));
     std::iter::once("auto")
         .chain(levels.iter().map(|level| level.as_str()))
         .map(str::to_owned)
         .collect()
 }
 
-pub fn effort(
-    input: &str,
-    providers: &[String],
-    vault: &Vault,
-) -> anyhow::Result<Option<airlock::ir::Effort>> {
+pub fn effort(input: &str, providers: &[String], vault: &Vault) -> anyhow::Result<Option<Effort>> {
     if input == "auto" {
         return Ok(None);
     }
-    let level = airlock::ir::Effort::parse(input).ok_or_else(|| {
+    let level = Effort::parse(input).ok_or_else(|| {
         anyhow::anyhow!("Unknown effort {input}. Use /effort to see the available levels.")
     })?;
     let choices = effort_choices(providers, vault);

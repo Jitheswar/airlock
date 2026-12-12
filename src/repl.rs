@@ -35,10 +35,13 @@ pub(super) fn status_label(
     vault: &Vault,
     profiles: &airlock::profiles::Profiles,
     pinned: Option<airlock::ir::Effort>,
+    tier: Option<airlock::routing::Tier>,
 ) -> String {
     let Some((provider, model)) = models::active(providers, vault) else {
         return "airlock".into();
     };
+    let profile = profiles.resolve(&model);
+    let effort = pinned.or_else(|| models::automatic_effort(&provider, &profile, tier));
     if let Some(cli) = provider.strip_prefix("sub:") {
         let name = if model == "default" {
             format!("{cli} subscription")
@@ -47,13 +50,13 @@ pub(super) fn status_label(
         };
         return format!(
             "{name} • {}",
-            pinned.map_or("auto", |effort| effort.as_str())
+            effort.map_or("auto", |effort| effort.as_str())
         );
     }
-    if airlock::effort::levels(&provider, &model).is_empty() {
-        return model;
+    let Some(effort) = effort else { return model };
+    if pinned.is_none() && profile.thinking_mode != airlock::ir::ThinkingMode::Adaptive {
+        return format!("{model} • {}", profile.thinking_mode.as_str());
     }
-    let effort = pinned.unwrap_or_else(|| profiles.resolve(&model).default_effort);
     format!("{model} • {}", effort.as_str())
 }
 
@@ -83,6 +86,11 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "model",
         "/model [provider:model]",
         "list or switch models, or /models refresh [public|codex|gemini]",
+    ),
+    (
+        "tier",
+        "/tier [auto|heavy|workhorse|bulk]",
+        "show or change the routing tier",
     ),
     (
         "effort",
@@ -131,6 +139,9 @@ fn completion_items(root: &Path, providers: &[String], cmd: &str) -> Vec<String>
         "login" => login::choices(),
         "model" | "models" => models::choices(providers, &Vault::new(Vault::default_dir()), false),
         "access" => vec!["host".into(), "full".into()],
+        "tier" => ["auto", "heavy", "workhorse", "bulk"]
+            .map(String::from)
+            .to_vec(),
         "effort" => models::effort_choices(providers, &Vault::new(Vault::default_dir())),
         "resume" => airlock::kv::list_sessions(root).unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -263,7 +274,7 @@ pub(super) fn run(
             };
             format!(
                 "{badge}{} › ",
-                status_label(&providers, vault, &cfg.profiles, cfg.effort)
+                status_label(&providers, vault, &cfg.profiles, cfg.effort, cfg.tier)
             )
         };
         if let Some(helper) = editor.helper_mut() {
@@ -360,6 +371,13 @@ pub(super) fn run(
                     Err(error) => eprintln!("{error}"),
                 },
                 "providers" => login::print(vault),
+                "tier" if arg.is_empty() => {
+                    outln!("Tier {}", cfg.tier.map_or("auto", |t| t.as_str()))
+                }
+                "tier" => match cfg.set_tier(arg) {
+                    Ok(()) => outln!("Tier → {}", cfg.tier.map_or("auto", |t| t.as_str())),
+                    Err(error) => eprintln!("{error}"),
+                },
                 "effort" if arg.is_empty() => {
                     outln!(
                         "Effort {} · available {}",
@@ -378,7 +396,7 @@ pub(super) fn run(
                     if arg.is_empty() {
                         outln!(
                             "Current model {}",
-                            status_label(&providers, vault, &cfg.profiles, cfg.effort)
+                            status_label(&providers, vault, &cfg.profiles, cfg.effort, cfg.tier)
                         );
                         models::print(&providers, vault, false);
                         outln!("Use /model <provider>:<model> to switch.");
@@ -391,7 +409,13 @@ pub(super) fn run(
                                 }
                                 outln!(
                                     "Model → {}",
-                                    status_label(&providers, vault, &cfg.profiles, cfg.effort)
+                                    status_label(
+                                        &providers,
+                                        vault,
+                                        &cfg.profiles,
+                                        cfg.effort,
+                                        cfg.tier
+                                    )
                                 );
                             }
                             Err(error) => eprintln!("{error}"),
@@ -574,7 +598,7 @@ mod tests {
         let dir = std::env::temp_dir().join("airlock-sub-status");
         let vault = crate::provider::Vault::new(dir);
         let profiles = airlock::profiles::Profiles::empty();
-        let label = super::status_label(&["sub:claude".into()], &vault, &profiles, None);
+        let label = super::status_label(&["sub:claude".into()], &vault, &profiles, None, None);
         assert_eq!(label, "claude subscription • auto");
         // explicit sub spec resolves regardless of PATH; API spec does not
         assert_eq!(
@@ -600,6 +624,7 @@ mod tests {
                 &["anthropic:claude-sonnet-4-5".into()],
                 &vault,
                 &profiles,
+                None,
                 None
             ),
             "claude-sonnet-4-5"
@@ -609,15 +634,27 @@ mod tests {
                 &["anthropic:claude-haiku-4-5".into()],
                 &vault,
                 &profiles,
+                None,
                 None
             ),
             "claude-haiku-4-5",
             "models without an effort control should never display one"
         );
         assert_eq!(
-            super::status_label(&["openai".into()], &vault, &profiles, None),
+            super::status_label(&["openai".into()], &vault, &profiles, None, None),
             "gpt-6.1-terra • medium",
             "bare provider uses its default model"
+        );
+        let heavy = Some(airlock::routing::Tier::Heavy);
+        assert_eq!(
+            super::status_label(&["openai".into()], &vault, &profiles, None, heavy),
+            "gpt-6.1-terra • high"
+        );
+        let profiles =
+            airlock::profiles::parse_config("[models.sonnet]\ndefault_effort = \"low\"").unwrap();
+        assert_eq!(
+            super::status_label(&["sub:claude:sonnet".into()], &vault, &profiles, None, None),
+            "sonnet · claude subscription • low"
         );
     }
 }

@@ -35,7 +35,7 @@ pub(super) fn model_id(model: &str, level: Option<crate::ir::Effort>) -> String 
     const FAMILIES: &[&str] = &["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"];
     for family in FAMILIES {
         if model == *family {
-            return format!("{family}-{}", level.map_or("medium", |e| e.as_str()));
+            return level.map_or_else(|| model.to_owned(), |e| format!("{family}-{}", e.as_str()));
         }
         if let Some(variant) = model
             .strip_prefix(family)
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn effort_and_explicit_variants_never_conflict() {
         use crate::ir::Effort;
-        assert_eq!(model_id("gemini-4-neon", None), "gemini-4-neon-medium");
+        assert_eq!(model_id("gemini-4-neon", None), "gemini-4-neon");
         assert_eq!(
             model_id("gemini-4-carbon-high", None),
             "gemini-4-carbon-high"

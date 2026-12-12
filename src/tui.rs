@@ -544,7 +544,7 @@ fn leave_terminal() -> std::io::Result<()> {
 }
 
 fn model_label(providers: &[String], vault: &Vault, cfg: &RunConfig) -> String {
-    repl::status_label(providers, vault, &cfg.profiles, cfg.effort)
+    repl::status_label(providers, vault, &cfg.profiles, cfg.effort, cfg.tier)
 }
 
 pub(super) fn run(
@@ -940,11 +940,7 @@ impl Workspace<'_> {
                 screen.message("Access", message);
             }
             "/tier" => {
-                self.cfg.tier = if arg == "auto" {
-                    None
-                } else {
-                    Some(Tier::parse(arg).ok_or_else(|| anyhow::anyhow!("Unknown tier {arg}"))?)
-                };
+                self.cfg.set_tier(arg)?;
                 screen.message("Tier", arg);
             }
             "/effort" => {
