@@ -1,0 +1,110 @@
+# Airlock guide
+
+[Quick start](../README.md) · [Sign in](#sign-in) · [Models](#models) · [Sessions](#sessions) · [Permissions](#permissions) · [Development](#development)
+
+## Install, update and uninstall
+
+The [installers](../README.md#install) verify the download and check the binary version. Releases support Linux and macOS on x86-64 and ARM64, and Windows on x86-64.
+
+| Task | Linux and macOS | Windows PowerShell |
+| --- | --- | --- |
+| Check for updates | `airlock update --check` | `airlock update --check` |
+| Update | `airlock update` | `airlock update` |
+| Uninstall | `sh install.sh --uninstall` | `.\install.ps1 -Uninstall` |
+| Installer help | `sh install.sh --help` | `.\install.ps1 -Help` |
+
+Reopen your terminal after installing. If it can't find `airlock`, add the directory printed by the installer to your `PATH`.
+
+Set `AIRLOCK_VERSION` to a release tag to pin a version, or to `main` to build from source. Set `AIRLOCK_INSTALL_DIR` to choose a different location. Use the same directory when uninstalling. Settings and sessions stay on disk.
+
+On Linux and macOS, `sh install.sh --install` skips the menu. Use `--menu` to force it. Redirected input or output defaults to an unattended install.
+
+## Sign in
+
+Run `airlock login` to choose a provider. Your choice becomes the default. Use `/login` inside a session to switch.
+
+| Subscription | Required program | Direct sign-in |
+| --- | --- | --- |
+| ChatGPT | [Codex](https://developers.openai.com/codex/auth/) | `airlock login sub:codex` |
+| Claude | [Claude Code](https://code.claude.com/docs/en/quickstart) | `airlock login sub:claude` |
+| Gemini | [Antigravity](https://antigravity.google/docs/cli/) | `airlock login sub:gemini` |
+
+The provider's CLI handles sign-in and receives the conversation. Airlock restricts the CLI’s built-in tools and runs it in a temporary directory. Workspace requests go through Airlock’s permission checks. Gemini uses a separate Antigravity profile under Airlock's config directory.
+
+For API access, save a key through `airlock login` or set the provider's environment variable, such as `OPENAI_API_KEY`. Environment variables take precedence. Airlock uses Linux Secret Service when available and an encrypted file otherwise.
+
+Run `airlock providers` to check your setup. Override the default with `--provider`. You can repeat the flag for API fallback or specify a compatible endpoint as `provider:model:base-url`. Subscription sessions use one provider.
+
+## Models
+
+Open `/models`, type to filter and press Enter. You can also enter a name directly, such as `/model opus` in Claude Code. The picker works offline. Your account determines what you can run.
+
+| In a session | In the shell | Result |
+| --- | --- | --- |
+| `/models` | `airlock models` | Current provider |
+| `/models refresh` | `airlock models --refresh` | Latest public catalog |
+| `/models refresh codex` | `airlock models --refresh codex` | Signed-in ChatGPT models |
+| `/models refresh gemini` | `airlock models --refresh gemini` | Signed-in Gemini models |
+
+Use `airlock models --all` to browse the public catalog, including Claude models. The [bundled list](../data/models.json) comes from [Models.dev](https://models.dev/) under [its license](../data/LICENSE.models.dev). A failed refresh keeps the last working list.
+
+Open `/effort` to see the levels your model supports. Try `/effort low` for a routine task or `/effort auto` to restore the default. Switching to a model that lacks your selected level resets it to auto. A manual level takes precedence over your profile and routing tier.
+
+## Sessions
+
+Run `airlock` in a project to resume its latest session. Use `airlock --new` to start fresh or `--root ./project` to change directories. Session logs live in `.airlock/sessions/` and can contain prompts and tool results. Keep them out of version control.
+
+- Press **Ctrl+P** for commands, **F2** for tool details and **End** to follow new output.
+- Send a note during a task to guide the next step. From a second terminal, run `airlock steer "Focus on the parser"`.
+- At an approval, press **Y** to allow once, **N** to decline, **A** to allow the same action for this session or **E** to give new instructions.
+- Press **Ctrl+C** to cancel the active turn. Pending approvals and queued notes are dismissed. Changes already made remain.
+- Use `/new` or `/resume` to switch conversations. Use `/rewind` to restore a Git snapshot.
+
+For scripts, pass a prompt or pipe text to Airlock. The answer goes to stdout. Add `--verbose` for progress on stderr. Use `airlock repl` for line-oriented commands.
+
+```sh
+git diff | airlock
+airlock --provider sub:claude:opus --effort medium "Review this diff"
+```
+
+## Permissions
+
+**Host** is the default. Airlock's file tools stay in the workspace and block sensitive paths. Shell commands run with your filesystem permissions. Offline commands require Linux network namespaces. Network access normally requires approval.
+
+**Full access** lets the agent edit files anywhere your user can and run commands with network access without approval. Use `airlock --full-access` or `/access full`. Switch back with `/access host`. This affects future actions in the current process.
+
+Use `--boundary external` only when a container or VM already provides isolation. This mode skips internal approvals. Use `airlock trust` only for projects whose configuration you have reviewed. Trust includes child directories.
+
+Git snapshots cover eligible workspace files. Rewind preserves the Git index but can remove new files. It cannot undo external changes or recover excluded files.
+
+## Development
+
+Source builds need Rust 1.91 or newer and a C toolchain.
+
+```sh
+cargo build --release --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+The model has one tool, `exec(code)`. It can combine searches, reads, edits and tests in one JavaScript call. QuickJS runs the code and Airlock checks each operation. Try it without a model in this repository.
+
+```sh
+airlock exec 'const file = await tools.fs.read({path:"README.md", max_bytes:512}); text(file.content)'
+```
+
+Use `tools.search("fs")` to find tools and `tools.describe("fs.read")` to inspect arguments.
+
+Set model defaults in `~/.config/airlock/config.toml` on Unix or in a trusted project's `.harness.toml` or `.airlock/config.toml`. The file selected by `AIRLOCK_CONFIG` takes precedence.
+
+```toml
+[models."gpt-6.1-terra"]
+thinking_mode = "adaptive"
+default_effort = "medium"
+prompt_profile = "minimal"
+allow_subagents = true
+```
+
+Add `input_per_mtok` and `output_per_mtok` for cost estimates. Run `airlock bench --all --json` to analyze recorded sessions. **Live replay uses your provider quota** and runs prompts in a workspace copy. See `airlock bench --help` for replay and comparison options.
+
+Airlock is licensed under MIT.
