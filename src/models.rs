@@ -1,5 +1,5 @@
 //! Local model choices. Opening a picker never sends credentials to a model-list endpoint.
-use super::{provider, provider_configured, subscription_of_spec, Vault, Vendor, VENDORS};
+use super::{provider, provider_configured, subscription_of_spec, Vault, Vendor};
 use airlock::ir::Effort;
 use airlock::profiles::ModelProfile;
 use airlock::routing::{RoutingPolicy, Tier};
@@ -20,12 +20,19 @@ impl Refresh {
         }
     }
 
+    pub fn vendor(self) -> Option<Vendor> {
+        match self {
+            Self::Public => None,
+            Self::Gemini => Some(Vendor::Gemini),
+            Self::Codex => Some(Vendor::Codex),
+        }
+    }
+
     pub fn run(self) -> anyhow::Result<String> {
         use airlock::catalog::{refresh_subscription, Catalog};
-        let count = match self {
-            Self::Public => Catalog::refresh(),
-            Self::Codex => refresh_subscription(Vendor::Codex),
-            Self::Gemini => refresh_subscription(Vendor::Gemini),
+        let count = match self.vendor() {
+            None => Catalog::refresh(),
+            Some(vendor) => refresh_subscription(vendor),
         }?;
         let unit = if count == 1 { "model ID" } else { "model IDs" };
         Ok(format!("Updated {count} {unit} from {}", self.source()))
@@ -71,81 +78,82 @@ pub fn activate_login(providers: &mut Vec<String>, id: &str) {
     }
 }
 
-pub fn choices(providers: &[String], vault: &Vault, all: bool) -> Vec<String> {
-    let active = providers.first().map(|s| split(s));
+/// A picker contains only model IDs. Resolve the selected login separately
+/// so filtering or accepting a row cannot switch the billing method.
+pub fn choices(providers: &[String], vault: &Vault) -> Vec<String> {
+    let Some((id, _)) = active(providers, vault) else {
+        return Vec::new();
+    };
+    choices_for(&id, providers)
+}
+
+fn choices_for(id: &str, providers: &[String]) -> Vec<String> {
     let catalog = airlock::catalog::Catalog::load();
-    let mut result = Vec::new();
-    for vendor in VENDORS {
-        let cli = vendor.id();
-        if all || vendor.executable().is_some() {
-            result.extend(
-                catalog
-                    .subscription_models(*vendor)
-                    .into_iter()
-                    .map(|model| format!("sub:{cli}:{model}")),
-            );
+    let mut models = match subscription_of_spec(id) {
+        Some(vendor) => catalog.subscription_models(vendor),
+        None => catalog.models(id).to_vec(),
+    };
+    if let Some((_, selected)) = providers.first().map(|spec| split(spec)) {
+        if !selected.is_empty() && selected != "default" {
+            models.retain(|m| m != selected);
+            models.insert(0, selected.to_owned());
         }
     }
-    for info in provider::catalogue() {
-        if all || provider_configured(vault, info.id) {
-            result.extend(
-                catalog
-                    .models(info.id)
-                    .iter()
-                    .map(|model| format!("{}:{model}", info.id)),
-            );
-        }
-    }
-    if let Some((id, model)) = active {
-        if !model.is_empty() && result.iter().any(|spec| split(spec).0 == id) {
-            let current = format!("{id}:{model}");
-            result.retain(|s| s != &current);
-            result.insert(0, current);
-        }
-        result.sort_by_key(|spec| split(spec).0 != id);
-    }
-    result
+    models
 }
 
 pub fn print(providers: &[String], vault: &Vault, all: bool) {
-    let options = choices(providers, vault, all);
-    if options.is_empty() {
-        outln!("No models configured. Sign in with airlock login or /login.");
+    if all {
+        let catalog = airlock::catalog::Catalog::load();
+        outln!("{:<30} Provider", "Model");
+        for info in provider::catalogue() {
+            for model in catalog.models(info.id) {
+                outln!("{model:<30} {}", info.id);
+            }
+        }
         return;
     }
-    outln!("{:<30} Provider", "Model");
-    for option in options {
-        let (provider, model) = split(&option);
-        outln!("{model:<30} {provider}");
+    let models = choices(providers, vault);
+    if models.is_empty() {
+        outln!("Choose a provider with airlock login or /login first.");
+    }
+    for model in models {
+        outln!("{model}");
     }
 }
 
 pub fn select(input: &str, providers: &[String], vault: &Vault) -> anyhow::Result<String> {
-    let candidate =
-        if input.starts_with("sub:") || provider::provider_info(split(input).0).is_some() {
-            input.to_owned()
-        } else {
-            let options = choices(providers, vault, false);
-            let mut matches = options.into_iter().filter(|s| split(s).1 == input);
-            let first = matches.next().ok_or_else(|| {
-                anyhow::anyhow!("Unknown model {input}. Use /model provider:model or /login.")
-            })?;
-            anyhow::ensure!(
-                providers
-                    .first()
-                    .is_some_and(|active| split(active).0 == split(&first).0)
-                    || matches.next().is_none(),
-                "Multiple providers have {input}. Use /model provider:{input}."
-            );
-            first
-        };
+    let candidate = if input.starts_with("sub:")
+        || provider::provider_info(split(input).0).is_some()
+    {
+        input.to_owned()
+    } else {
+        let (provider, _) = active(providers, vault)
+            .ok_or_else(|| anyhow::anyhow!("Choose a provider with /login first."))?;
+        let alias =
+            provider == "sub:claude" && matches!(input, "opus" | "sonnet" | "haiku" | "fable");
+        anyhow::ensure!(
+            alias
+                || choices_for(&provider, providers)
+                    .iter()
+                    .any(|model| model == input),
+            "Unknown model {input}. Use /models to choose a model or /login to change providers."
+        );
+        format!("{provider}:{input}")
+    };
     let (id, model) = split(&candidate);
+    anyhow::ensure!(
+        !model.is_empty(),
+        "Use /login to select a provider and /models to choose a model."
+    );
     if let Some(cli) = subscription_of_spec(&candidate) {
         anyhow::ensure!(cli.executable().is_some(), "{}", cli.install_hint());
         return Ok(candidate);
     }
-    let info = provider::provider_info(id)
-        .ok_or_else(|| anyhow::anyhow!("Unknown provider {id}. Use /login."))?;
+    anyhow::ensure!(
+        provider::provider_info(id).is_some(),
+        "Unknown provider {id}. Use /login."
+    );
     anyhow::ensure!(
         provider_configured(vault, id),
         "Sign in with /login {id} before selecting a model."
@@ -158,14 +166,7 @@ pub fn select(input: &str, providers: &[String], vault: &Vault) -> anyhow::Resul
             .find(|s| split(s).0 == id)
             .and_then(|s| provider::split_spec(s).2)
         {
-            return Ok(format!(
-                "{id}:{}:{base}",
-                if model.is_empty() {
-                    info.default_model
-                } else {
-                    model
-                }
-            ));
+            return Ok(format!("{id}:{model}:{base}"));
         }
     }
     Ok(candidate)
@@ -173,7 +174,7 @@ pub fn select(input: &str, providers: &[String], vault: &Vault) -> anyhow::Resul
 
 /// Return the provider and model without exposing custom URLs or credentials.
 pub fn active(providers: &[String], vault: &Vault) -> Option<(String, String)> {
-    if let Some(vendor) = super::subscription_for(providers, vault) {
+    if let Some(vendor) = super::subscription_for(providers) {
         let model = providers
             .first()
             .and_then(|spec| subscription_model(spec))

@@ -96,12 +96,12 @@ enum Cmd {
     Login { provider: Option<String> },
     /// Show providers and which ones are configured
     Providers,
-    /// List models for configured providers
+    /// List model names for the active provider
     Models {
         /// Refresh Models.dev (default) or request the signed-in CLI's models
         #[arg(long, num_args = 0..=1, default_missing_value = "public", value_name = "SOURCE")]
         refresh: Option<models::Refresh>,
-        /// Include providers without credentials
+        /// Browse the public catalog across all providers
         #[arg(long)]
         all: bool,
     },
@@ -245,20 +245,14 @@ fn any_api_configured(vault: &Vault) -> bool {
     provider::catalogue().iter().any(|p| provider_configured(vault, p.id))
 }
 
-/// Never guess which account to use if several subscription CLIs are present.
-fn subscription_for(providers: &[String], vault: &Vault) -> Option<Vendor> {
-    if let Some(first) = providers.first() {
-        return subscription_of_spec(first);
-    }
-    if any_api_configured(vault) { return None; }
-    let mut installed = VENDORS.iter().copied().filter(|v| v.executable().is_some());
-    let only = installed.next()?;
-    installed.next().is_none().then_some(only)
+// Installing a vendor CLI does not select an account or authorize billing.
+fn subscription_for(providers: &[String]) -> Option<Vendor> {
+    providers.first().and_then(|spec| subscription_of_spec(spec))
 }
 
 fn specs_configured(vault: &Vault, specs: &[String]) -> bool {
     if specs.is_empty() {
-        any_api_configured(vault) || subscription_for(specs, vault).is_some()
+        any_api_configured(vault)
     } else {
         specs.iter().any(|sp| {
             if let Some(cli) = subscription_of_spec(sp) {
@@ -397,6 +391,9 @@ fn run() -> anyhow::Result<()> {
         Some(Cmd::Models { all, refresh }) => {
             if let Some(source) = refresh {
                 eprintln!("{}", source.run()?);
+                if let Some(vendor) = source.vendor() {
+                    cli.providers = vec![format!("sub:{}", vendor.id())];
+                }
             }
             models::print(&cli.providers, &vault, *all);
             Ok(())
@@ -626,7 +623,7 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
     if let Some(level) = cfg.effort {
         models::effort(level.as_str(), providers, vault)?;
     }
-    let subscription = subscription_for(providers, vault);
+    let subscription = subscription_for(providers);
     let chain = if let Some(vendor) = subscription {
         anyhow::ensure!(providers.len() <= 1, "Subscription sessions use one provider. Remove the extra --provider.");
         let model = providers.first().and_then(|s| models::subscription_model(s));

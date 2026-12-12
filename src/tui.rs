@@ -325,10 +325,7 @@ impl Screen {
                 .take(rows)
                 .map(|(index, (command, desc))| {
                     let name = safe(command);
-                    let text = if self.picker.as_ref().is_some_and(|p| p.command == "/model") {
-                        let (provider, model) = models::split(&name);
-                        format!("{model}  ·  {provider}")
-                    } else if desc.is_empty() {
+                    let text = if desc.is_empty() {
                         name
                     } else if menu.width < 40 && command.starts_with("sub:") {
                         let account = desc.split_whitespace().next().unwrap_or(&name);
@@ -790,7 +787,6 @@ fn event_loop(
                             continue;
                         }
                         // Hand the real terminal to the vendor for browser sign-in.
-                        let mut selection = None;
                         if let Some(("/login", arg)) = text.split_once(char::is_whitespace) {
                             let spec = login::alias(arg.trim());
                             if !from_picker && screen.started.is_none() {
@@ -811,10 +807,17 @@ fn event_loop(
                                     screen.message("Login", e.to_string());
                                     continue;
                                 }
-                                selection = Some(format!("/model {spec}"));
+                                models::activate_login(&mut providers, spec);
+                                if models::reset_unsupported(&mut cfg, &providers, vault) {
+                                    screen.message("Effort", "Reset to auto for this model");
+                                }
+                                screen.allowed.clear();
+                                model = model_label(&providers, vault, &cfg);
+                                screen
+                                    .message("Login", "Signed in. Use /models to choose a model.");
+                                continue;
                             }
                         }
-                        let text = selection.as_deref().unwrap_or(text);
                         let mut workspace = Workspace {
                             root,
                             cfg: &mut cfg,
@@ -874,7 +877,7 @@ impl Workspace<'_> {
             let options = match cmd {
                 "/login" => login::choices(),
                 "/model" => {
-                    let choices = models::choices(self.providers, self.vault, false);
+                    let choices = models::choices(self.providers, self.vault);
                     if choices.is_empty() {
                         screen.message(
                             "Models",
@@ -1082,10 +1085,10 @@ mod tests {
             ),
             (
                 "/model",
-                models::choices(&[], &vault, true),
-                "› sonnet  ·  sub:claude",
-                "opus",
-                "/model sub:claude:opus",
+                models::choices(&["sub:claude:claude-sonnet-5-5".into()], &vault),
+                "› claude-sonnet-5-5",
+                "opus-5-5",
+                "/model claude-opus-5-5",
             ),
         ] {
             let mut screen = Screen {
@@ -1105,6 +1108,20 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect();
             assert!(first.contains(expected), "{first}");
+            if command == "/model" {
+                let visible: String = frame
+                    .buffer
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                assert!(
+                    !visible.contains("sub:")
+                        && !visible.contains("subscription")
+                        && !visible.contains("default"),
+                    "{visible}"
+                );
+            }
             screen.input = filter.into();
             assert_eq!(screen.take_input(), selection);
         }

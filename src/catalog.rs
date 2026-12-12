@@ -72,16 +72,11 @@ impl Catalog {
 
     pub fn subscription_models(&self, vendor: Vendor) -> Vec<String> {
         let mut models = Vec::new();
-        if vendor != Vendor::Claude {
-            models.push("default".into());
-            if let Some(rows) = subscription::load(vendor) {
-                models.extend(rows.into_iter().map(|m| m.slug));
-                return models;
-            }
+        if let Some(rows) = subscription::load(vendor) {
+            return rows.into_iter().map(|m| m.slug).collect();
         }
         match vendor {
             Vendor::Claude => {
-                models.extend(["sonnet", "opus", "haiku"].map(String::from));
                 models.extend(
                     self.models("anthropic")
                         .iter()

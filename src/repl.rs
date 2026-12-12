@@ -42,16 +42,17 @@ pub(super) fn status_label(
     };
     let profile = profiles.resolve(&model);
     let effort = pinned.or_else(|| models::automatic_effort(&provider, &profile, tier));
-    if let Some(cli) = provider.strip_prefix("sub:") {
+    if let Some(vendor) = super::subscription_of_spec(&provider) {
         let name = if model == "default" {
-            format!("{cli} subscription")
+            match vendor {
+                super::Vendor::Claude => "Claude",
+                super::Vendor::Codex => "ChatGPT",
+                super::Vendor::Gemini => "Gemini",
+            }
         } else {
-            format!("{model} · {cli} subscription")
+            &model
         };
-        return format!(
-            "{name} • {}",
-            effort.map_or("auto", |effort| effort.as_str())
-        );
+        return format!("{name} • {}", effort.map_or("auto", |e| e.as_str()));
     }
     let Some(effort) = effort else { return model };
     if pinned.is_none() && profile.thinking_mode != airlock::ir::ThinkingMode::Adaptive {
@@ -84,7 +85,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "model",
-        "/model [provider:model]",
+        "/model [model]",
         "list or switch models, or /models refresh [public|codex|gemini]",
     ),
     (
@@ -137,7 +138,7 @@ struct SlashHelper {
 fn completion_items(root: &Path, providers: &[String], cmd: &str) -> Vec<String> {
     match cmd {
         "login" => login::choices(),
-        "model" | "models" => models::choices(providers, &Vault::new(Vault::default_dir()), false),
+        "model" | "models" => models::choices(providers, &Vault::new(Vault::default_dir())),
         "access" => vec!["host".into(), "full".into()],
         "tier" => ["auto", "heavy", "workhorse", "bulk"]
             .map(String::from)
@@ -195,15 +196,12 @@ fn slash_complete(
     } else {
         completion_items(root, providers, cmd)
     };
-    if matches!(cmd, "model" | "models") {
+    if matches!(cmd, "model" | "models") && frag.starts_with("refresh") {
         items.extend(["refresh", "refresh codex", "refresh gemini"].map(String::from));
     }
     let cands = items
         .into_iter()
-        .filter(|i| {
-            i.starts_with(frag)
-                || (matches!(cmd, "model" | "models") && models::split(i).1.starts_with(frag))
-        })
+        .filter(|i| i.starts_with(frag))
         .map(|i| Pair {
             display: i.clone(),
             replacement: i,
@@ -399,7 +397,7 @@ pub(super) fn run(
                             status_label(&providers, vault, &cfg.profiles, cfg.effort, cfg.tier)
                         );
                         models::print(&providers, vault, false);
-                        outln!("Use /model <provider>:<model> to switch.");
+                        outln!("Use /model <name> to switch.");
                     } else {
                         match models::select(arg, &providers, vault) {
                             Ok(spec) => {
@@ -599,13 +597,13 @@ mod tests {
         let vault = crate::provider::Vault::new(dir);
         let profiles = airlock::profiles::Profiles::empty();
         let label = super::status_label(&["sub:claude".into()], &vault, &profiles, None, None);
-        assert_eq!(label, "claude subscription • auto");
+        assert_eq!(label, "Claude • auto");
         // explicit sub spec resolves regardless of PATH; API spec does not
         assert_eq!(
-            crate::subscription_for(&["sub:claude".into()], &vault),
+            crate::subscription_for(&["sub:claude".into()]),
             Some(crate::Vendor::Claude)
         );
-        assert_eq!(crate::subscription_for(&["anthropic".into()], &vault), None);
+        assert_eq!(crate::subscription_for(&["anthropic".into()]), None);
     }
 
     #[test]
@@ -654,7 +652,7 @@ mod tests {
             airlock::profiles::parse_config("[models.sonnet]\ndefault_effort = \"low\"").unwrap();
         assert_eq!(
             super::status_label(&["sub:claude:sonnet".into()], &vault, &profiles, None, None),
-            "sonnet · claude subscription • low"
+            "sonnet • low"
         );
     }
 }

@@ -92,19 +92,13 @@ fn model_presets_and_login_targets_are_distinct() {
     assert!(list
         .lines()
         .any(|l| l.split_whitespace().eq(["gpt-6.3-astra", "openai"])));
-    assert!(list
-        .lines()
-        .any(|l| l.split_whitespace().eq(["opus", "sub:claude"])));
-    assert!(!list.contains("API key"));
-    for (model, provider) in [
-        ("gemini-4-carbon", "sub:gemini"),
-        ("claude-opus-5-5", "sub:claude"),
-        ("gpt-6.3-astra", "sub:codex"),
-    ] {
-        assert!(list
-            .lines()
-            .any(|l| l.split_whitespace().eq([model, provider])));
-    }
+    assert!(!list.contains("sub:") && !list.contains("API key") && !list.contains("subscription"));
+    assert_eq!(
+        list.lines()
+            .filter(|l| l.starts_with("gpt-6.3-astra "))
+            .count(),
+        1
+    );
     for (model, provider) in [
         ("gemini-4-neon", "gemini"),
         ("claude-sonnet-5-5", "anthropic"),
@@ -505,12 +499,7 @@ esac
         let result = airlock().args(args).output().unwrap();
         assert!(result.status.success(), "{result:?}");
         let stdout = String::from_utf8(result.stdout).unwrap();
-        assert!(
-            stdout
-                .lines()
-                .any(|l| l.split_whitespace().eq([model, &format!("sub:{vendor}")])),
-            "{stdout}"
-        );
+        assert!(stdout.lines().any(|l| l == model), "{stdout}");
         assert!(!stdout.contains("account-secret"));
         let cache = root
             .path()
@@ -542,6 +531,47 @@ esac
             stdout.contains("Updated 1 model ID from")
                 && stdout.contains("available auto, low, high"),
             "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn model_lists_only_contain_names_for_the_chosen_provider() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_airlock"));
+    cmd.current_dir(root.path())
+        .env("XDG_CONFIG_HOME", root.path())
+        .env("CODEX_HOME", root.path())
+        .env("OPENAI_API_KEY", "fixture")
+        .env("GEMINI_API_KEY", "fixture")
+        .env("ANTHROPIC_API_KEY", "fixture");
+    std::fs::write(
+        root.path().join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-6-live","visibility":"list"}]}"#,
+    )
+    .unwrap();
+    let airlock = root.path().join("airlock");
+    std::fs::create_dir(&airlock).unwrap();
+    cmd.arg("models");
+    for (provider, expected, prefix) in [
+        ("sub:claude", "claude-sonnet-5-5", "claude-"),
+        ("sub:codex", "gpt-6-live", "gpt-6-live"),
+        ("sub:gemini", "gemini-4-neon", "gemini-"),
+        ("anthropic", "claude-sonnet-5-5", "claude-"),
+        ("gemini", "gemini-4-hydrogen", "gemini-"),
+    ] {
+        std::fs::write(airlock.join("active-provider"), provider).unwrap();
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let names = String::from_utf8(output.stdout).unwrap();
+        assert!(names.lines().any(|name| name == expected), "{names}");
+        assert!(
+            names.lines().all(|name| {
+                let belongs = name.starts_with(prefix)
+                    || (provider == "gemini" && name.starts_with("gemma-"));
+                belongs && !name.contains(char::is_whitespace) && !name.contains("sub:")
+            }),
+            "{names}"
         );
     }
 }
