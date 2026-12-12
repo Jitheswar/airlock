@@ -787,7 +787,7 @@ pub fn run_git(root: &Path, args: &[&str]) -> TResult<String> {
 
 fn bounded_git(root: &Path, args: &[&str], deadline: Option<Instant>, cancel: &crate::CancellationToken) -> TResult<String> {
     let mut command = crate::snapshots::git(root);
-    command.args(args).stdin(std::process::Stdio::null());
+    command.args(crate::snapshots::disabled_filters(root)?).args(args).stdin(std::process::Stdio::null());
     let timeout = Duration::from_secs(30);
     let timeout = deadline.map_or(timeout, |end| timeout.min(end.saturating_duration_since(Instant::now())));
     let mut out = crate::process::run_bounded(command, timeout, 1024 * 1024, cancel)

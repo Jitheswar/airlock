@@ -1,7 +1,6 @@
 use crate::kv::SessionStore;
 use crate::{TResult, ToolError};
 use serde_json::json;
-use std::fs;
 use std::io::{self, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -61,6 +60,8 @@ impl Checkpoint {
 struct Repository {
     top: PathBuf,
     scope: Vec<u8>,
+    empty_tree: String,
+    filters: Vec<String>,
 }
 
 pub(crate) fn git(root: &Path) -> Command {
@@ -91,6 +92,27 @@ pub(crate) fn git(root: &Path) -> Command {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
     command
+}
+
+// Even with an empty attribute source, Git honors info/attributes.
+// Inspect names only, never credential values, and disable external filters.
+pub(crate) fn disabled_filters(root: &Path) -> TResult<Vec<String>> {
+    let names = git_output(git(root).args(["config", "--name-only", "--null", "--list"]))?;
+    let mut options = Vec::new();
+    for name in names
+        .split(|b| *b == 0)
+        .filter(|n| n.starts_with(b"filter."))
+    {
+        let name = std::str::from_utf8(name)
+            .map_err(|_| ToolError::new("git", "Invalid Git filter name."))?;
+        let value = match name.rsplit('.').next() {
+            Some("process" | "smudge" | "clean") => "",
+            Some("required") => "false",
+            _ => continue,
+        };
+        options.extend(["-c".into(), format!("{name}={value}")]);
+    }
+    Ok(options)
 }
 
 fn git_output(command: &mut Command) -> TResult<Vec<u8>> {
@@ -139,9 +161,13 @@ impl Repository {
             .ancestors()
             .nth(count)
             .ok_or_else(|| ToolError::new("git", "invalid workspace prefix"))?;
+        // Use the repository's own object format (SHA-1 or SHA-256).
+        let empty = git_output(git(top).args(["hash-object", "-t", "tree", "--stdin"]))?;
         Ok(Some(Self {
             top: top.to_path_buf(),
             scope,
+            empty_tree: String::from_utf8_lossy(&empty).trim().into(),
+            filters: disabled_filters(top)?,
         }))
     }
 
@@ -186,8 +212,25 @@ impl Repository {
         Ok(())
     }
 
+    // Snapshot working bytes, including line endings. Project attributes
+    // must not invoke a filter when taking or restoring a checkpoint.
+    fn raw(&self, root: &Path) -> Command {
+        let mut command = git(root);
+        command
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_ATTR_SOURCE", &self.empty_tree)
+            .args(&self.filters)
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.attributesFile=/dev/null",
+            ]);
+        command
+    }
+
     fn index(&self, path: &Path) -> Command {
-        let mut command = git(&self.top);
+        let mut command = self.raw(&self.top);
         command.env("GIT_INDEX_FILE", path);
         command
     }
@@ -229,41 +272,29 @@ impl Repository {
     }
 
     fn stage_workspace(&self, root: &Path, index: &Path) -> TResult<()> {
-        let source = git_output(git(&self.top).args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "index",
-        ]))?;
-        let source = index_path(source);
-        match fs::copy(source, index) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(scratch_error(e)),
-        }
-        self.restrict_index(index)?;
-        let mut command = git(root);
-        command
-            .env("GIT_INDEX_FILE", index)
-            .args(["add", "--all", "--", "."])
-            .args(crate::workspace::git_exclusions());
-        git_output(&mut command)?;
+        // Seed tracked paths without copying the real index's stat cache.
+        // A cached clean hash can describe normalized bytes. NUL framing
+        // preserves spaces, line breaks and non-UTF-8 paths.
+        let mut tracked = tempfile::tempfile().map_err(scratch_error)?;
+        git_output(
+            self.raw(root)
+                .args(["ls-files", "--stage", "--full-name", "-z", "--", "."])
+                .args(crate::workspace::git_exclusions())
+                .stdout(tracked.try_clone().map_err(scratch_error)?),
+        )?;
+        tracked.rewind().map_err(scratch_error)?;
+        git_output(
+            self.index(index)
+                .args(["update-index", "-z", "--index-info"])
+                .stdin(tracked),
+        )?;
+        git_output(
+            self.raw(root)
+                .env("GIT_INDEX_FILE", index)
+                .args(["add", "--all", "--", "."])
+                .args(crate::workspace::git_exclusions()),
+        )?;
         Ok(())
-    }
-}
-
-fn index_path(mut output: Vec<u8>) -> PathBuf {
-    if output.last() == Some(&b'\n') {
-        output.pop();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt as _;
-        std::ffi::OsString::from_vec(output).into()
-    }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from(String::from_utf8_lossy(&output).trim_end_matches('\r'))
     }
 }
 
@@ -361,11 +392,38 @@ pub fn git_rewind(root: &Path, store: &SessionStore, turn: u64) -> TResult<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn workspace() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         git_output(git(dir.path()).args(["init", "-q"])).unwrap();
         dir
+    }
+
+    #[test]
+    fn restore_raw_tracked_bytes_even_with_normalizing_attributes() {
+        let dir = workspace();
+        let root = dir.path();
+        let store = SessionStore::open(root, "raw").unwrap();
+        fs::write(root.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        let original = b"one\r\ntwo\n";
+        fs::write(root.join("file.txt"), original).unwrap();
+        git_output(git(root).args(["add", "--", "file.txt"])).unwrap();
+        let staged = git_output(git(root).args(["show", ":file.txt"])).unwrap();
+        assert_ne!(staged, original);
+        fs::write(root.join(".git/info/attributes"), "*.txt filter=fixture\n").unwrap();
+        for key in ["filter.fixture.clean", "filter.fixture.smudge"] {
+            git_output(git(root).args(["config", key, "echo called >> marker; cat"])).unwrap();
+        }
+        git_snapshot(root, &store, 0).unwrap().unwrap();
+        fs::write(root.join("file.txt"), "changed").unwrap();
+        git_rewind(root, &store, 0).unwrap();
+        assert_eq!(fs::read(root.join("file.txt")).unwrap(), original);
+        assert_eq!(
+            git_output(git(root).args(["show", ":file.txt"])).unwrap(),
+            staged
+        );
+        assert!(!root.join("marker").exists());
     }
 
     #[test]
