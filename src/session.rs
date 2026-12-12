@@ -14,6 +14,7 @@ use crate::security::Boundary;
 use crate::steering::SteeringQueue;
 use crate::policy::PolicyConfig;
 use crate::tools::Broker;
+use crate::usage_limit::UsageLimit;
 use serde_json::{json, Value};
 #[cfg(test)]
 use std::path::Path;
@@ -93,7 +94,11 @@ fn history_size(messages: &[Msg]) -> usize {
 pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
     let mut out = Vec::new();
     let mut prompt_start = None;
-    for ev in events {
+    for (index, ev) in events.iter().enumerate() {
+        // A terminal can disappear while the worker is parked. A saved
+        // pause is never permission to retry in a later conversation.
+        let abandoned = ev.kind == "usage_limit"
+            && !events.get(index + 1).is_some_and(|next| matches!(next.kind.as_str(), "usage_resumed" | "cancelled"));
         if matches!(ev.kind.as_str(), "user" | "assistant" | "steering" | "clarify") {
             close_unfinished_tool_call(&mut out);
         }
@@ -102,12 +107,17 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
                 prompt_start = Some(out.len());
                 if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) { out.push(Msg::user(t)); }
             }
-            "cancelled" => {
+            kind if kind == "cancelled" || abandoned || (kind == "provider_error" && ev.data["code"] == "usage_limit") => {
                 if let Some(start) = prompt_start.take() {
                     // Unanswered prompts must not become instructions on resume.
                     // Retain executed tools and their results as a complete pair.
                     if out[start..].iter().any(|m| m.role == Role::Tool) {
-                        out.push(Msg::assistant_text("[Turn cancelled by user. Do not resume unless asked.]"));
+                        let message = if kind == "cancelled" {
+                            "[Turn cancelled by user. Do not resume unless asked.]"
+                        } else {
+                            "[Turn stopped at a usage limit. Do not resume unless asked.]"
+                        };
+                        out.push(Msg::assistant_text(message));
                     } else {
                         out.truncate(start);
                     }
@@ -253,6 +263,14 @@ impl Runner {
     }
 
     pub fn run_prompt_with_stream(&self, prompt: &str, observer: Option<TurnObserver>, stream: bool) -> TResult<String> {
+        self.run_prompt_with_wait(prompt, observer, stream, None)
+    }
+
+    /// The wait handler blocks until the user permits one retry or cancels.
+    /// Keep the run lock, context, policy, turn budget and tool results alive.
+    pub fn run_prompt_with_wait(&self, prompt: &str, observer: Option<TurnObserver>, stream: bool,
+        wait: Option<&dyn Fn(UsageLimit) -> bool>,
+    ) -> TResult<String> {
         let _run = self.store.lock_run()?;
         let events = self.store.read_all()?;
         let profile = self.effective_profile();
@@ -291,8 +309,6 @@ impl Runner {
         );
         let mut final_text = String::new();
         let mut signal = TurnSignal::Normal;
-        let deadline = clock.deadline();
-        let broker = broker.with_deadline(deadline);
         let mut estimated_cost = Some(0.0);
         let mut session_cost = events.iter().filter(|e| e.kind == "assistant").try_fold(0.0, |sum, event| {
             event.data["estimated_cost"].as_f64().map(|cost| sum + cost)
@@ -310,23 +326,24 @@ impl Runner {
                 }))?;
                 return Err(ToolError::cancelled());
             }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if clock.deadline().is_some_and(|d| Instant::now() >= d) {
                 self.store.append("deadline", json!({"turn":turn,"elapsed_ms":clock.elapsed_ms()}))?;
                 return Err(ToolError::new("deadline", "prompt deadline reached"));
             }
             Ok(())
         };
 
+        let drain_notes = |history: &mut Vec<Msg>| -> TResult<()> {
+            for note in self.steering.drain()? {
+                self.store.append("steering", json!({"text": note.text}))?;
+                history.push(Msg::user(&format!("[steering] {}", note.text)));
+            }
+            Ok(())
+        };
+
         for turn in start_turn..start_turn.saturating_add(self.max_turns as u64) {
             check_turn(turn, &clock)?;
-            // Drain live steering notes without cancelling in-flight work.
-            let notes: Vec<String> = self.steering.drain()?.into_iter().map(|n| n.text).collect();
-            if !notes.is_empty() {
-                for note in notes {
-                    self.store.append("steering", json!({"text": note}))?;
-                    history.push(Msg::user(&format!("[steering] {note}")));
-                }
-            }
+            drain_notes(&mut history)?;
             let mut msgs = vec![Msg::system(sys_prompt)];
             msgs.extend(history.iter().cloned());
             // Model-managed pruning: replace stale outputs with load() refs.
@@ -347,14 +364,6 @@ impl Runner {
             }
             let turn_no = (turn - start_turn + 1) as usize;
             let route: Route = routing.decide(signal);
-            let complete_opts = CompleteOpts {
-                effort_override: self.ablation.effort,
-                thinking_override: self.ablation.thinking_mode,
-                speed: Some(route.speed),
-                routed_effort: Some(route.effort),
-                cancel: broker.cancellation().clone(),
-                deadline,
-            };
             let observe_text = |text: Option<&str>| {
                 if let Some(obs) = &observer {
                     match text {
@@ -363,15 +372,41 @@ impl Runner {
                     }
                 }
             };
-            let response = match self.chain.complete_observed(
-                &msgs, &signatures, complete_opts,
-                (stream && observer.is_some()).then_some(&observe_text),
-            ) {
-                Ok(response) => response,
-                Err(e) => {
-                    check_turn(turn, &clock)?;
-                    self.store.append(if e.code == "deadline" { "deadline" } else { "provider_error" }, json!(e))?;
-                    return Err(e);
+            let response = loop {
+                let opts = CompleteOpts {
+                    effort_override: self.ablation.effort,
+                    thinking_override: self.ablation.thinking_mode,
+                    speed: Some(route.speed),
+                    routed_effort: Some(route.effort),
+                    cancel: broker.cancellation().clone(),
+                    deadline: clock.deadline(),
+                };
+                let error = match self.chain.complete_observed(
+                    &msgs, &signatures, opts,
+                    (stream && observer.is_some()).then_some(&observe_text),
+                ) {
+                    Ok(response) => break response,
+                    Err(error) => error,
+                };
+                check_turn(turn, &clock)?;
+                let (Some(wait), Some(limit)) = (wait, UsageLimit::from_error(&error)) else {
+                    self.store.append(if error.code == "deadline" { "deadline" } else { "provider_error" }, json!(error))?;
+                    return Err(error);
+                };
+                self.store.append("usage_limit", json!({"turn": turn, "limit": limit}))?;
+                let paused = Instant::now();
+                if !wait(limit) {
+                    broker.cancellation().cancel();
+                }
+                clock.start += paused.elapsed();
+                check_turn(turn, &clock)?;
+                self.store.append("usage_resumed", json!({"turn": turn}))?;
+                // A second terminal may have sent instructions during the wait.
+                let previous = history.len();
+                drain_notes(&mut history)?;
+                if history.len() != previous {
+                    msgs.extend_from_slice(&history[previous..]);
+                    ctx_chars = history_size(&msgs);
                 }
             };
             estimated_cost = estimated_cost.zip(response.estimated_cost).map(|(total, next)| total + next);
@@ -398,7 +433,8 @@ impl Runner {
             history.push(assistant);
             let Some((call_id, code)) = exec else { completed = true; break; };
             if let Some(obs) = &observer { obs(&TurnNotice::Message(final_text.clone())); }
-            let mut outcome = Sandbox::new(broker.clone(), kv.clone(), self.limits.clone()).run(&code);
+            let step = broker.clone().with_deadline(clock.deadline());
+            let mut outcome = Sandbox::new(step, kv.clone(), self.limits.clone()).run(&code);
             let status = clock.status(turn_no);
             outcome.status_line = Some(status.clone());
             outcome.ledger.push(status);
@@ -653,7 +689,8 @@ mod tests {
             let i = reqs.len() - 1;
             let v = self.bodies.lock().unwrap().get(i).cloned()
                 .unwrap_or_else(|| json!({"choices":[{"message":{"content":"final"}}]}));
-            Ok((200, v.clone(), v.to_string()))
+            let status = if v["error"]["type"] == "usage_limit_reached" { 429 } else { 200 };
+            Ok((status, v.clone(), v.to_string()))
         }
     }
     fn exec_response(code: &str) -> Value {
@@ -671,6 +708,56 @@ mod tests {
             max_turns: 6, deadline_ms: 0, ablation: Ablation::default(),
             routing: Default::default(), steering: Default::default(),
             boundary: Default::default(), policy: Default::default() }
+    }
+
+    #[test]
+    fn waiting_retries_only_the_interrupted_request_without_spending_another_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path(), "pause").unwrap();
+        let broker = Broker::new(dir.path().to_owned(), StdArc::new(|_| false));
+        let limited = json!({"error":{"type":"usage_limit_reached","resets_in_seconds":200}});
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
+            exec_response("text('once')"), limited.clone(), limited, text_response("done")
+        ]), requests: Mutex::new(vec![]) });
+        let chain = seq_chain(mock.clone(), "m", Default::default(), crate::profiles::Profiles::empty());
+        let mut runner = full_runner(dir.path(), store.clone(), broker, chain);
+        runner.max_turns = 2;
+        let waits = std::cell::Cell::new(0);
+        let wait = |limit: UsageLimit| {
+            assert!(limit.reset_at.is_some());
+            assert!(store.lock_run().is_err());
+            waits.set(waits.get() + 1);
+            if waits.get() == 2 { runner.steering.submit_text("keep edits small").unwrap(); }
+            true
+        };
+        assert_eq!(runner.run_prompt_with_wait("start", None, false, Some(&wait)).unwrap(), "done");
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1], requests[2]);
+        assert!(requests[3].to_string().contains("keep edits small"));
+        let events = store.read_all().unwrap();
+        for (kind, expected) in [("user",1),("tool",1),("assistant",2),("usage_limit",2),("usage_resumed",2),("completed",1)] {
+            assert_eq!(events.iter().filter(|e| e.kind == kind).count(), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn cancelling_a_wait_never_retries_or_replays_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path(), "cancel-wait").unwrap();
+        let broker = Broker::new(dir.path().to_owned(), StdArc::new(|_| false));
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
+            json!({"error":{"type":"usage_limit_reached"}})
+        ]), requests: Mutex::new(vec![]) });
+        let chain = seq_chain(mock.clone(), "m", Default::default(), crate::profiles::Profiles::empty());
+        let runner = full_runner(dir.path(), store.clone(), broker, chain);
+        let error = runner.run_prompt_with_wait("do not retry", None, false, Some(&|_| false)).unwrap_err();
+        assert_eq!(error.code, "cancelled");
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+        let events = store.read_all().unwrap();
+        assert_eq!(events.last().unwrap().kind, "cancelled");
+        assert!(events_to_history(&events).is_empty());
+        assert!(events_to_history(&events[..events.len() - 1]).is_empty(), "terminal closed before cancel");
     }
 
     #[test]
