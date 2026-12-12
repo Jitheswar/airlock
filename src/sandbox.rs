@@ -17,7 +17,7 @@ use crate::tools::Broker;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct SandboxLimits {
@@ -51,7 +51,7 @@ struct SharedInner {
     done: Vec<String>,
     calls: Vec<String>,
     handoff: Option<Value>,
-    paused_ms: u128,
+    paused: Duration,
     caught: Option<String>,
 }
 
@@ -59,8 +59,12 @@ struct Shared { inner: Mutex<SharedInner> }
 
 impl Shared {
     fn new() -> Self { Self { inner: Mutex::new(SharedInner::default()) } }
-    fn paused_ms(&self) -> u128 { self.inner.lock().unwrap().paused_ms }
-    fn add_pause(&self, ms: u128) { self.inner.lock().unwrap().paused_ms += ms; }
+    // The interrupt, promise loop and meter must charge the same amount.
+    // Subtract at full precision so repeated short pauses do not accumulate.
+    fn active_ms(&self, elapsed: Duration) -> u64 {
+        elapsed.saturating_sub(self.inner.lock().unwrap().paused).as_millis() as u64
+    }
+    fn add_pause(&self, duration: Duration) { self.inner.lock().unwrap().paused += duration; }
 }
 
 #[derive(Clone)]
@@ -235,7 +239,7 @@ impl Sandbox {
             runtime.set_interrupt_handler(Some(Box::new(move || {
                 ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= limits.cpu_ticks
                     || deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    || start.elapsed().as_millis().saturating_sub(shared.paused_ms()) >= limits.wall_ms as u128
+                    || shared.active_ms(start.elapsed()) >= limits.wall_ms
             })));
         }
         let ctx = match Context::full(&runtime) {
@@ -249,7 +253,7 @@ impl Sandbox {
         let broker = self.broker.clone().with_approver(Arc::new(move |request| {
             let start = Instant::now();
             let approved = old_approver(request);
-            pause.add_pause(start.elapsed().as_millis());
+            pause.add_pause(start.elapsed());
             approved
         }));
         let reg_err = ctx.with(|ctx| -> Result<(), rquickjs::Error> {
@@ -278,7 +282,7 @@ impl Sandbox {
                 g.set("__host_wait", Func::from(move |handle: String| {
                     let t = Instant::now();
                     let v = b.wait_handle(&handle);
-                    sh.add_pause(t.elapsed().as_millis());
+                    sh.add_pause(t.elapsed());
                     if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
                         sh.inner.lock().unwrap().done.push(format!("[JOB_WAIT] {handle}"));
                     }
@@ -426,8 +430,8 @@ impl Sandbox {
                         Err(e) => Ok(Some(map_js_error(&format!("{e:?}")))),
                     };
                 }
-                let elapsed = start.elapsed().as_millis().saturating_sub(shared2.paused_ms());
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) || elapsed >= limits2.wall_ms as u128 {
+                let elapsed = shared2.active_ms(start.elapsed());
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) || elapsed >= limits2.wall_ms {
                     return Ok(Some("wall clock limit exceeded".into()));
                 }
                 if ticks2.load(std::sync::atomic::Ordering::Relaxed) >= limits2.cpu_ticks {
@@ -447,9 +451,7 @@ impl Sandbox {
                 err = Some(map_js_error(&raw_stack));
             }
         }
-        let paused = shared.paused_ms() as u64;
-        let elapsed_ms = (start.elapsed().as_millis() as u64).saturating_sub(paused);
-        self.finish(&shared, err, elapsed_ms)
+        self.finish(&shared, err, shared.active_ms(start.elapsed()))
     }
 
     fn finish(&self, shared: &Shared, error: Option<String>, elapsed_ms: u64) -> SandboxOutcome {
@@ -747,17 +749,35 @@ mod tests {
     }
 
     #[test]
+    fn wall_clock_subtracts_pauses_before_rounding_at_the_limit() {
+        let clock = Shared::new();
+        clock.add_pause(Duration::from_micros(399_500));
+        clock.add_pause(Duration::from_micros(500));
+        assert_eq!(clock.active_ms(Duration::from_micros(519_999)), 119);
+        assert_eq!(clock.active_ms(Duration::from_millis(520)), 120);
+    }
+
+    #[test]
     fn wall_clock_excludes_hitl_pause() {
         let (root, b, kv) = setup();
         b.force_taint("test-untrusted");
-        // approver sleeps longer than the wall budget; execution must still succeed
-        let slow: crate::tools::Approver = Arc::new(|_req| { std::thread::sleep(std::time::Duration::from_millis(400)); true });
-        let b2 = b.with_approver(slow);
-        let limits = SandboxLimits { heap_bytes: 16 * 1024 * 1024, cpu_ticks: 2_000_000, wall_ms: 120, max_stack: 1024 * 1024 };
-        let sb = Sandbox::new(b2, kv, limits);
+        // Check time actually deducted, independent of filesystem latency.
+        let waited = Arc::new(Mutex::new(None));
+        let approval = waited.clone();
+        let broker = b.with_approver(Arc::new(move |_| {
+            let start = Instant::now();
+            std::thread::sleep(Duration::from_millis(30));
+            *approval.lock().unwrap() = Some(start.elapsed());
+            true
+        }));
+        let sb = Sandbox::new(broker, kv, SandboxLimits::default());
+        let start = Instant::now();
         let out = sb.run(r#"await tools.fs.edit({path:"hello.txt", search:"world", replace:"paused-ok"}); text("survived");"#);
+        let total = start.elapsed();
+        let pause = waited.lock().unwrap().expect("approval requested");
         assert!(out.error.is_none(), "ledger: {:?}", out.ledger);
         assert!(out.texts.join("").contains("survived"));
+        assert!(Duration::from_millis(out.elapsed_ms) + pause <= total);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
