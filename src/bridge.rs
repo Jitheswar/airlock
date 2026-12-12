@@ -49,18 +49,6 @@ impl Vendor {
         }
     }
 
-    pub fn models(self) -> &'static [&'static str] {
-        match self {
-            Self::Claude => &["sonnet", "opus", "haiku"],
-            Self::Codex => &["default", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"],
-            Self::Gemini => &[
-                "default",
-                "gemini-4-hydrogen-medium",
-                "gemini-4-neon-medium",
-            ],
-        }
-    }
-
     // Never let a relative PATH entry or Windows' current-directory search
     // route subscription credentials to an executable in an untrusted repo.
     pub fn executable(self) -> Option<PathBuf> {
@@ -419,7 +407,12 @@ impl Subscription {
         let mut cmd = self.vendor.inference(dir.path())?;
         cmd.stdin(stdin);
         if let Some(model) = &self.model {
-            cmd.args(["--model", model]);
+            if self.vendor == Vendor::Gemini {
+                cmd.arg("--model")
+                    .arg(gemini::model_id(model, opts.effort_override));
+            } else {
+                cmd.args(["--model", model]);
+            }
         }
         if let Some(level) = opts.effort_override {
             match self.vendor {
@@ -427,7 +420,8 @@ impl Subscription {
                     cmd.args(["--effort", level.as_str()]);
                 }
                 Vendor::Codex => {
-                    cmd.arg("-c").arg(format!("model_reasoning_effort={:?}", level.as_str()));
+                    cmd.arg("-c")
+                        .arg(format!("model_reasoning_effort={:?}", level.as_str()));
                 }
             }
         }

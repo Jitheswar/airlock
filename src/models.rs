@@ -36,9 +36,9 @@ pub fn choices(providers: &[String], vault: &Vault, all: bool) -> Vec<String> {
         let cli = vendor.id();
         if all || vendor.executable().is_some() {
             result.extend(
-                vendor
-                    .models()
-                    .iter()
+                catalog
+                    .subscription_models(*vendor)
+                    .into_iter()
                     .map(|model| format!("sub:{cli}:{model}")),
             );
         }

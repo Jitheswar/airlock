@@ -1,5 +1,6 @@
 //! Public model IDs for local, zero-request pickers. Only an explicit refresh
 //! contacts Models.dev. Never import endpoints, auth settings or commands.
+use crate::bridge::Vendor;
 use crate::provider::{catalogue, Vault};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -61,9 +62,89 @@ fn bounded(mut reader: impl Read, limit: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Codex already publishes an account-specific list locally. Read only
+/// visible slugs and ignore credentials, model instructions and hidden rows.
+fn codex_models(home: &Path) -> Option<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Cache {
+        models: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        slug: String,
+        visibility: String,
+    }
+    if !home.is_absolute() {
+        return None;
+    }
+    let file = std::fs::File::open(home.join("models_cache.json")).ok()?;
+    let bytes = bounded(file, 4 * 1024 * 1024).ok()?;
+    let cache: Cache = serde_json::from_slice(&bytes).ok()?;
+    let mut models = Vec::new();
+    for m in cache.models {
+        if m.visibility == "list" && safe_id("codex", &m.slug) && !models.contains(&m.slug) {
+            models.push(m.slug);
+            if models.len() == 128 {
+                break;
+            }
+        }
+    }
+    (!models.is_empty()).then_some(models)
+}
+
 impl Catalog {
     pub fn models(&self, id: &str) -> &[String] {
         self.0.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn subscription_models(&self, vendor: Vendor) -> Vec<String> {
+        let mut models = Vec::new();
+        match vendor {
+            Vendor::Claude => {
+                models.extend(["sonnet", "opus", "haiku"].map(String::from));
+                models.extend(
+                    self.models("anthropic")
+                        .iter()
+                        .filter(|id| id.starts_with("claude-"))
+                        .cloned(),
+                );
+            }
+            Vendor::Codex => {
+                models.push("default".into());
+                let home = std::env::var_os("CODEX_HOME")
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::home_dir().map(|p| p.join(".codex")));
+                if let Some(slugs) = home.as_deref().and_then(codex_models) {
+                    models.extend(slugs);
+                } else {
+                    models.extend(
+                        self.models("openai")
+                            .iter()
+                            .filter(|id| {
+                                (id.starts_with("gpt-6") || id.contains("-codex"))
+                                    && !id.ends_with("-healthcare")
+                            })
+                            .cloned(),
+                    );
+                }
+            }
+            Vendor::Gemini => {
+                models.push("default".into());
+                models.extend(
+                    self.models("gemini")
+                        .iter()
+                        .filter(|id| {
+                            matches!(
+                                id.as_str(),
+                                "gemini-4-neon" | "gemini-4-carbon" | "gemini-4-hydrogen"
+                            )
+                        })
+                        .cloned(),
+                );
+            }
+        }
+        models
     }
 
     fn validate(&self) -> anyhow::Result<()> {
@@ -166,6 +247,24 @@ impl Catalog {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn codex_cache_lists_only_safe_visible_subscriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models_cache.json");
+        assert_eq!(codex_models(dir.path()), None);
+        let models = json!({"models":[
+            {"slug":"future-model","visibility":"list"},
+            {"slug":"future-model","visibility":"list"},
+            {"slug":"hidden","visibility":"hide"},
+            {"slug":"--config","visibility":"list"},
+            {"slug":"key:other-host","visibility":"list"}
+        ]});
+        std::fs::write(&path, models.to_string()).unwrap();
+        assert_eq!(codex_models(dir.path()).unwrap(), ["future-model"]);
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(codex_models(dir.path()), None);
+    }
 
     #[test]
     fn bundled_ids_are_valid() {

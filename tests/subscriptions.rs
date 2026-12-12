@@ -83,6 +83,7 @@ fn model_presets_and_login_targets_are_distinct() {
     let output = Command::new(env!("CARGO_BIN_EXE_airlock"))
         .current_dir(root.path())
         .env("XDG_CONFIG_HOME", root.path())
+        .env("CODEX_HOME", root.path())
         .args(["models", "--all"])
         .output()
         .unwrap();
@@ -95,6 +96,15 @@ fn model_presets_and_login_targets_are_distinct() {
         .lines()
         .any(|l| l.split_whitespace().eq(["opus", "sub:claude"])));
     assert!(!list.contains("API key"));
+    for (model, provider) in [
+        ("gemini-4-carbon", "sub:gemini"),
+        ("claude-opus-5-5", "sub:claude"),
+        ("gpt-6.3-astra", "sub:codex"),
+    ] {
+        assert!(list
+            .lines()
+            .any(|l| l.split_whitespace().eq([model, provider])));
+    }
     for (model, provider) in [
         ("gemini-4-neon", "gemini"),
         ("claude-sonnet-5-5", "anthropic"),
@@ -302,7 +312,7 @@ case "$*" in
     login) test "${CANCEL-}" != 1; touch "$HOME/signed-in"; exit 0 ;;
     "login --status") test -f "$HOME/signed-in"; exit 0 ;;
 esac
-case "$*" in *"--input-format stream-json"*"--output-format stream-json"*"--disable-slash-commands"*"--json-schema"*"--settings"*"--model gemini-4-neon-medium --effort xhigh"*) ;; *) exit 31 ;; esac
+case "$*" in *"--input-format stream-json"*"--output-format stream-json"*"--disable-slash-commands"*"--json-schema"*"--settings"*"--model gemini-4-neon-xhigh --effort xhigh"*) ;; *) exit 31 ;; esac
 case "$*" in *"--dangerously-skip-permissions"*|*"read the marker"*) exit 32 ;; esac
 for deny in 'read_file(*)' 'write_file(*)' 'command(*)' 'mcp(*)' 'read_url(*)'; do
     case "$*" in *"$deny"*) ;; *) exit 33 ;; esac

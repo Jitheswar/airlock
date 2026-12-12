@@ -29,6 +29,26 @@ pub(super) fn configure(cmd: &mut Command) -> TResult<()> {
     Ok(())
 }
 
+/// Antigravity publishes an ID per reasoning variant. Keep the model
+/// picker independent of the effort control and resolve both together.
+pub(super) fn model_id(model: &str, level: Option<crate::ir::Effort>) -> String {
+    const FAMILIES: &[&str] = &["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"];
+    for family in FAMILIES {
+        if model == *family {
+            return format!("{family}-{}", level.map_or("medium", |e| e.as_str()));
+        }
+        if let Some(variant) = model
+            .strip_prefix(family)
+            .and_then(|suffix| suffix.strip_prefix('-'))
+        {
+            if let (Some(requested), Some(_)) = (level, crate::ir::Effort::parse(variant)) {
+                return format!("{family}-{}", requested.as_str());
+            }
+        }
+    }
+    model.to_owned()
+}
+
 pub(super) fn inference(cmd: &mut Command) {
     // These are per-invocation restrictions even in Airlock full access.
     // Only the Airlock broker can grant extra capabilities to an exec.
@@ -108,6 +128,21 @@ fn usage(data: &Value) -> Option<Usage> {
 mod tests {
     use super::*;
     const RESULT: &str = r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"action":"reply","content":"ok"},"usage":{"input_tokens":120,"cache_read_tokens":36,"output_tokens":20,"thinking_tokens":50}}}"#;
+
+    #[test]
+    fn effort_and_explicit_variants_never_conflict() {
+        use crate::ir::Effort;
+        assert_eq!(model_id("gemini-4-neon", None), "gemini-4-neon-medium");
+        assert_eq!(
+            model_id("gemini-4-carbon-high", None),
+            "gemini-4-carbon-high"
+        );
+        assert_eq!(
+            model_id("gemini-4-neon-medium", Some(Effort::XHigh)),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(model_id("custom-model", None), "custom-model");
+    }
 
     #[test]
     fn require_one_terminal_result_and_reject_native_actions() {
