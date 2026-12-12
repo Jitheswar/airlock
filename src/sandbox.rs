@@ -68,7 +68,7 @@ struct Shared { inner: Mutex<SharedInner> }
 impl Shared {
     fn new() -> Self { Self { inner: Mutex::new(SharedInner::default()) } }
     // QuickJS cannot account for allocations retained in Rust or on disk.
-    // Charge every crossing, including empty writes and direct __host_* calls.
+    // Charge every crossing, including empty writes and calls that are never awaited.
     // Once exhausted, catching the JS error cannot authorize more mutations.
     fn charge(&self, bytes: usize, per_call: usize) -> crate::TResult<()> {
         let mut state = self.inner.lock().unwrap();
@@ -126,6 +126,7 @@ pub struct Sandbox {
 }
 
 const PRELUDE: &str = r#"
+(function(host) {
 "use strict";
 const __byId = new Map();
 function __make(ns, fn) {
@@ -133,13 +134,14 @@ function __make(ns, fn) {
     if (ns === "sh" && fn === "run" && (typeof args === "string" || arguments.length > 1)) {
       args = Array.from(arguments);
     }
-    const id = __host_register(ns, fn, JSON.stringify(args === undefined ? null : args));
+    const id = host.register(ns, fn, JSON.stringify(args === undefined ? null : args));
+    if (id === 0) throw new Error("Tool call budget exhausted");
     let p = null;
     const thenable = {
       __hid: id,
       then(onF, onR) {
         if (!p) {
-          const raw = JSON.parse(__host_exec(id));
+          const raw = JSON.parse(host.exec(id));
           p = raw.ok ? Promise.resolve(raw.value)
                      : Promise.reject(Object.assign(new Error(raw.error.message), raw.error));
         }
@@ -157,7 +159,7 @@ globalThis.wait = function(h) {
   if (h && typeof h === "object" && h.__hid !== undefined) return h;
   if (typeof h === "number" && __byId.has(h)) return __byId.get(h);
   if (typeof h === "string" && h.startsWith("job-")) {
-    const raw = JSON.parse(__host_wait(h));
+    const raw = JSON.parse(host.wait(h));
     return raw.ok ? Promise.resolve(raw.value)
                   : Promise.reject(Object.assign(new Error(raw.error.message), raw.error));
   }
@@ -168,24 +170,24 @@ function __readResult(encoded) {
   if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
   return result.value;
 }
-globalThis.text = function(s) { __readResult(__host_text(String(s))); };
-globalThis.image = function(b64, mime) { __readResult(__host_media("image", String(b64), String(mime || "image/png"))); };
-globalThis.audio = function(b64, mime) { __readResult(__host_media("audio", String(b64), String(mime || "audio/mpeg"))); };
-globalThis.store = function(k, v) { __readResult(__host_store(String(k), JSON.stringify(v === undefined ? null : v))); };
+globalThis.text = function(s) { __readResult(host.text(String(s))); };
+globalThis.image = function(b64, mime) { __readResult(host.media("image", String(b64), String(mime || "image/png"))); };
+globalThis.audio = function(b64, mime) { __readResult(host.media("audio", String(b64), String(mime || "audio/mpeg"))); };
+globalThis.store = function(k, v) { __readResult(host.store(String(k), JSON.stringify(v === undefined ? null : v))); };
 globalThis.load = function(k) {
-  const data = __readResult(__host_load(String(k)));
+  const data = __readResult(host.load(String(k)));
   return data.found ? data.value : undefined;
 };
-globalThis.setPlan = function(s) { __host_plan(String(s)); };
+globalThis.setPlan = function(s) { host.plan(String(s)); };
 globalThis.context = {
-  list() { return JSON.parse(__host_context_list()); },
-  prune(ids, replacement) { return JSON.parse(__host_context_prune(JSON.stringify(ids || []), replacement === undefined ? null : String(replacement))); }
+  list() { return JSON.parse(host.context_list()); },
+  prune(ids, replacement) { return JSON.parse(host.context_prune(JSON.stringify(ids || []), replacement === undefined ? null : String(replacement))); }
 };
-globalThis.clarify = function(question, background) { __host_clarify(String(question), JSON.stringify(background || [])); };
-globalThis.handoff = function(o) { __host_handoff(JSON.stringify(o === undefined ? {} : o)); };
-globalThis.tools.search = function(q) { return JSON.parse(__host_search(String(q || ""))); };
-globalThis.tools.describe = function(name) { return __host_describe(String(name)); };
-for (const [ns, names] of Object.entries(JSON.parse(__host_toolmap()))) {
+globalThis.clarify = function(question, background) { host.clarify(String(question), JSON.stringify(background || [])); };
+globalThis.handoff = function(o) { host.handoff(JSON.stringify(o === undefined ? {} : o)); };
+globalThis.tools.search = function(q) { return JSON.parse(host.search(String(q || ""))); };
+globalThis.tools.describe = function(name) { return host.describe(String(name)); };
+for (const [ns, names] of Object.entries(JSON.parse(host.toolmap()))) {
   const group = Object.create(null);
   for (const name of names) group[name] = __make(ns, name);
   tools[ns] = group;
@@ -202,6 +204,7 @@ globalThis.tools = new Proxy(tools, {
     return target[ns];
   }
 });
+})
 "#;
 
 impl Sandbox {
@@ -297,10 +300,11 @@ impl Sandbox {
             approved
         }));
         let reg_err = ctx.with(|ctx| -> Result<(), rquickjs::Error> {
-            let g = ctx.globals();
+            // Give the bootstrap private callbacks. Only its public API enters globalThis.
+            let g = rquickjs::Object::new(ctx.clone())?;
             {
                 let sh = shared.clone();
-                g.set("__host_register", Func::from(move |ns: String, name: String, args_json: String| {
+                g.set("register", Func::from(move |ns: String, name: String, args_json: String| {
                     if sh.charge(ns.len() + name.len(), 256).is_err() || sh.charge(args_json.len(), MIB).is_err() {
                         return 0;
                     }
@@ -316,7 +320,7 @@ impl Sandbox {
                 // sandbox wall clock, just like a HITL approval pause.
                 let sh = shared.clone();
                 let b = broker.clone();
-                g.set("__host_wait", Func::from(move |handle: String| {
+                g.set("wait", Func::from(move |handle: String| {
                     if let Err(e) = sh.charge(handle.len(), 256) { return host_result(Err(e)); }
                     let t = Instant::now();
                     let v = b.wait_handle(&handle);
@@ -330,7 +334,7 @@ impl Sandbox {
             {
                 let b = broker.clone();
                 let sh = shared.clone();
-                g.set("__host_context_list", Func::from(move || {
+                g.set("context_list", Func::from(move || {
                     if sh.charge(0, 0).is_err() { return "[]".into(); }
                     match b.context_manager() {
                         Some(cm) => serde_json::to_string(&cm.list()).unwrap_or_else(|_| "[]".into()),
@@ -339,7 +343,7 @@ impl Sandbox {
                 }))?;
                 let b = broker.clone();
                 let sh = shared.clone();
-                g.set("__host_context_prune", Func::from(move |ids_json: String, replacement: Option<String>| {
+                g.set("context_prune", Func::from(move |ids_json: String, replacement: Option<String>| {
                     if let Err(e) = sh.charge(ids_json.len(), 16 * 1024)
                         .and_then(|_| sh.charge(replacement.as_ref().map_or(0, String::len), 1024)) {
                         return host_result(Err(e));
@@ -357,7 +361,7 @@ impl Sandbox {
             {
                 let b = broker.clone();
                 let sh = shared.clone();
-                g.set("__host_clarify", Func::from(move |question: String, bg_json: String| {
+                g.set("clarify", Func::from(move |question: String, bg_json: String| {
                     if let Err(e) = sh.charge(question.len() + bg_json.len(), 8192) { return host_result(Err(e)); }
                     let bg: Vec<String> = serde_json::from_str(&bg_json).unwrap_or_default();
                     b.request_clarification(&question, &bg);
@@ -366,7 +370,7 @@ impl Sandbox {
             }
             {
                 let sh = shared.clone();
-                g.set("__host_handoff", Func::from(move |json_text: String| {
+                g.set("handoff", Func::from(move |json_text: String| {
                     if sh.charge(json_text.len(), 32 * 1024).is_err() { return; }
                     let mut v: Value = serde_json::from_str(&json_text).unwrap_or(Value::Null);
                     crate::security::scrub(&mut v);
@@ -380,7 +384,7 @@ impl Sandbox {
                 }
                 let toolmap = json!(names).to_string();
                 let sh = shared.clone();
-                g.set("__host_toolmap", Func::from(move || {
+                g.set("toolmap", Func::from(move || {
                     if sh.charge(toolmap.len(), MIB).is_err() { return "{}".into(); }
                     toolmap.clone()
                 }))?;
@@ -388,18 +392,18 @@ impl Sandbox {
             {
                 let hb = broker.clone();
                 let hs = shared.clone();
-                g.set("__host_exec", Func::from(move |id: i64| {
+                g.set("exec", Func::from(move |id: i64| {
                     hs.reply(host_result(host_exec(&hb, &hs, id)))
                 }))?;
             }
             {
                 let sh = shared.clone();
                 let kv2 = kv.clone();
-                g.set("__host_text", Func::from(move |s: String| host_result(emit_text(&sh, &kv2, s))))?;
+                g.set("text", Func::from(move |s: String| host_result(emit_text(&sh, &kv2, s))))?;
             }
             {
                 let sh = shared.clone();
-                g.set("__host_media", Func::from(move |kind: String, b64: String, mime: String| {
+                g.set("media", Func::from(move |kind: String, b64: String, mime: String| {
                     if let Err(e) = sh.charge(kind.len() + mime.len(), 256)
                         .and_then(|_| sh.charge(b64.len(), 4 * MIB)) { return host_result(Err(e)); }
                     let mut state = sh.inner.lock().unwrap();
@@ -419,7 +423,7 @@ impl Sandbox {
             {
                 let sh = shared.clone();
                 let kv_s = kv.clone();
-                g.set("__host_store", Func::from(move |key: String, value: String| {
+                g.set("store", Func::from(move |key: String, value: String| {
                     host_result((|| {
                         sh.charge(key.len(), 1024)?;
                         sh.charge(value.len(), MIB)?;
@@ -437,7 +441,7 @@ impl Sandbox {
             {
                 let kv2 = kv.clone();
                 let sh = shared.clone();
-                g.set("__host_load", Func::from(move |key: String| {
+                g.set("load", Func::from(move |key: String| {
                     if let Err(e) = sh.charge(key.len(), 1024) { return host_result(Err(e)); }
                     let data = if key.starts_with("spill/") {
                         kv2.get_str(&key).map(Value::String)
@@ -456,7 +460,7 @@ impl Sandbox {
             }
             {
                 let sh = shared.clone();
-                g.set("__host_plan", Func::from(move |s: String| {
+                g.set("plan", Func::from(move |s: String| {
                     if sh.charge(s.len(), 4096).is_err() { return; }
                     sh.inner.lock().unwrap().plan = Some(crate::security::redact(&s).into_owned());
                 }))?;
@@ -464,13 +468,13 @@ impl Sandbox {
             {
                 let b2 = broker.clone();
                 let sh = shared.clone();
-                g.set("__host_search", Func::from(move |q: String| {
+                g.set("search", Func::from(move |q: String| {
                     if sh.charge(q.len(), 4096).is_err() { return "[]".into(); }
                     serde_json::to_string(&b2.search(&q)).unwrap_or_else(|_| "[]".into())
                 }))?;
                 let b3 = broker.clone();
                 let sh = shared.clone();
-                g.set("__host_describe", Func::from(move |name: String| -> String {
+                g.set("describe", Func::from(move |name: String| -> String {
                     if sh.charge(name.len(), 256).is_err() { return String::new(); }
                     match b3.describe(&name) {
                         Ok(d) => d,
@@ -478,13 +482,9 @@ impl Sandbox {
                     }
                 }))?;
             }
-            Ok(())
+            ctx.eval::<rquickjs::Function, _>(PRELUDE)?.call((g,))
         });
-        if let Err(e) = reg_err { return self.fail(&format!("host registration: {e}")); }
-
-        if let Err(e) = ctx.with(|ctx| ctx.eval::<(), _>(PRELUDE)) {
-            return self.fail(&format!("sandbox bootstrap: {e}"));
-        }
+        if let Err(e) = reg_err { return self.fail(&format!("sandbox bootstrap: {e}")); }
 
         // Let QuickJS return the actual thrown value. A leading newline
         // makes guest line numbers independent of the async wrapper.
@@ -602,6 +602,8 @@ mod tests {
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         let out = sb.run(r#"text(typeof process + "/" + typeof require + "/" + typeof fetch);"#);
         assert_eq!(out.texts.join(""), "undefined/undefined/undefined");
+        let internal = sb.run("text(Object.getOwnPropertyNames(globalThis).filter(k=>k.startsWith('__host_')).length); text(typeof host); text(typeof __byId)");
+        assert_eq!(internal.texts, ["0", "undefined", "undefined"]);
         let out2 = sb.run(r#"await import("fs"); text("no");"#);
         assert!(out2.error.is_some(), "import must fail: {:?}", out2.ledger);
     }
@@ -724,7 +726,7 @@ mod tests {
         for code in [
             "for(let i=0;i<2000;i++)tools.fs.write({path:'skip',content:'unused'})",
             "for(let i=0;i<2000;i++)try { text('') } catch {}",
-            "const s='a'.repeat(500000); for(let i=0;i<30;i++) __host_register('x','y',s)",
+            "const s='a'.repeat(500000); while(true) tools.fs.write({path:'skip',content:s})",
             "try {store('too-big','x'.repeat(1100000))} catch {}",
             "setPlan('x'.repeat(5000))",
         ] {
