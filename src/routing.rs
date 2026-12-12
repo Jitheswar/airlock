@@ -61,13 +61,19 @@ impl RoutingPolicy {
     pub fn for_profile(prompt_profile: crate::profiles::PromptProfile, effort: Effort,
                        cache_safe: bool, tier: Option<Tier>, speed: Speed) -> Self {
         let frontier = prompt_profile == crate::profiles::PromptProfile::Minimal;
+        // Choosing the shorter prompt must not silently buy more reasoning.
+        // Only an explicit tier can raise or cap the model's configured effort.
+        let base = Self::initial_effort(effort, tier);
         let tier = tier.unwrap_or(if frontier { Tier::Heavy } else { Tier::Workhorse });
-        let base = match tier {
-            Tier::Heavy => effort.max(Effort::High),
-            Tier::Workhorse => effort,
-            Tier::Bulk => effort.min(Effort::Medium),
-        };
         Self::new(tier, speed, base, cache_safe, frontier)
+    }
+
+    pub fn initial_effort(effort: Effort, tier: Option<Tier>) -> Effort {
+        match tier {
+            Some(Tier::Heavy) => effort.max(Effort::High),
+            Some(Tier::Bulk) => effort.min(Effort::Medium),
+            Some(Tier::Workhorse) | None => effort,
+        }
     }
 
     /// Dial effort from a turn signal. Mechanical reads drop to low; crash
@@ -120,6 +126,8 @@ mod tests {
         let heavy = RoutingPolicy::for_profile(PromptProfile::Minimal, Effort::Medium, true, None, Speed::Standard);
         assert_eq!(heavy.tier, Tier::Heavy);
         assert!(heavy.self_manage_context);
+        assert_eq!(heavy.base_effort, Effort::Medium);
+        assert_eq!(RoutingPolicy::initial_effort(Effort::Low, Some(Tier::Heavy)), Effort::High);
         let guided = RoutingPolicy::for_profile(PromptProfile::Guided, Effort::Medium, true, None, Speed::Standard);
         assert_eq!(guided.tier, Tier::Workhorse);
         assert!(!guided.self_manage_context);

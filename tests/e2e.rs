@@ -1042,3 +1042,23 @@ fn gemini_replays_the_signed_function_call_and_selected_effort() {
     assert!(result.status.success(), "{result:?}");
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "final answer");
 }
+
+#[test]
+fn minimal_prompt_preserves_the_model_budget_until_an_explicit_override() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("profiles.toml");
+    std::fs::write(&config, "[models.claude-sonnet-5-5]\ndefault_effort = \"low\"\n").unwrap();
+    let (addr, server) = http_fixture(3, |step, req| {
+        assert_eq!(req.body["system"][0]["text"], airlock::ir::SYSTEM_PROMPT);
+        assert_eq!(req.body["output_config"]["effort"], ["low", "high", "medium"][step]);
+        (200, "application/json", json!({"content":[{"type":"text","text":"done"}]}).to_string())
+    });
+    let spec = format!("anthropic:claude-sonnet-5-5:http://{addr}/v1");
+    for extra in [vec![], vec!["--tier", "heavy"], vec!["--tier", "heavy", "--effort", "medium"]] {
+        let output = airlock_cli(root.path()).env("ANTHROPIC_API_KEY", "fixture")
+            .env("AIRLOCK_CONFIG", &config).env_remove("AIRLOCK_TIER")
+            .args(["--new", "--provider", &spec]).args(extra).arg("short answer").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    server.join().unwrap();
+}

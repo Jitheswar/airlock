@@ -76,19 +76,20 @@ impl ModelProfile {
     /// though it shares the frontier `gpt-5` prefix.
     pub fn tier_default(model: &str) -> Self {
         let m = model.to_ascii_lowercase();
-        let small = ["haiku", "mini", "flash", "lightning", "lite", "-air", "small", "fast"]
-            .iter().any(|p| m.contains(p));
-        let frontier = ["claude-opus", "claude-sonnet", "opus-4", "sonnet-4", "claude-4",
-                        "gpt-5", "gpt-4o", "o3", "o4-mini", "gemini-2.5-pro", "gemini-3",
-                        "grok-4", "deepseek-r", "kimi-k2"]
-            .iter().any(|p| m.contains(p));
-        let (prompt_profile, default_effort) = if small {
-            (PromptProfile::Guided, Effort::Low)
-        } else if frontier {
-            (PromptProfile::Minimal, Effort::Medium)
-        } else {
-            (PromptProfile::Guided, Effort::Medium)
-        };
+        // Match whole name components. "mini" occurs inside both "gemini"
+        // and "minimax", neither of which marks a small model by itself.
+        let small = m.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+            matches!(word, "haiku" | "mini" | "flash" | "flashx" | "lightning" |
+                "lite" | "air" | "small" | "fast")
+        });
+        let frontier = matches!(m.as_str(), "opus" | "sonnet" | "fable")
+            || ["claude-opus", "claude-sonnet", "claude-fable", "claude-mythos",
+                "opus-4", "sonnet-4", "claude-4", "gpt-5", "gpt-6", "gpt-4o", "o3",
+                "gemini-2.5-pro", "gemini-3", "gemini-4", "grok-4", "deepseek-r", "kimi-k2"]
+                .iter().any(|p| m.contains(p));
+        let prompt_profile = if frontier && !small { PromptProfile::Minimal } else { PromptProfile::Guided };
+        // Keep Gemini's low-cost default independent of prompt length.
+        let default_effort = if small || m.contains("gemini-") { Effort::Low } else { Effort::Medium };
         Self {
             model: model.into(),
             thinking_mode: ThinkingMode::Adaptive,
@@ -293,6 +294,12 @@ mod tests {
         assert_eq!(Profiles::empty().resolve("gpt-5-mini").default_effort, Effort::Low);
         assert_eq!(Profiles::empty().resolve("claude-haiku-4-5").default_effort, Effort::Low);
         assert_eq!(Profiles::empty().resolve("gemini-2.5-flash").prompt_profile, PromptProfile::Guided);
+        for name in ["openai/gpt-6.3-astra", "gemini-4-neon", "gemini-2.5-pro", "claude-fable-5-2", "opus", "sonnet"] {
+            assert_eq!(Profiles::empty().resolve(name).prompt_profile, PromptProfile::Minimal, "{name}");
+        }
+        assert_eq!(Profiles::empty().resolve("gemini-4-hydrogen").default_effort, Effort::Low);
+        assert_eq!(Profiles::empty().resolve("gemini-3.8-flash").prompt_profile, PromptProfile::Guided);
+        assert_eq!(Profiles::empty().resolve("MiniMax-M4").default_effort, Effort::Medium);
         // unknown models get the safe guided treatment
         assert_eq!(Profiles::empty().resolve("some-random-model").prompt_profile, PromptProfile::Guided);
     }
