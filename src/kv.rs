@@ -268,18 +268,28 @@ pub fn sanitize_id(id: &str) -> TResult<()> {
     Ok(())
 }
 
+/// Newest activity first. An empty session (for example, a local `exec`)
+/// must not displace the last conversation. IDs break ties on coarse clocks.
 pub fn list_sessions(root: &Path) -> TResult<Vec<String>> {
     let Some(base) = sessions_dir(root, false)? else { return Ok(Vec::new()); };
     let mut sessions = Vec::new();
     for entry in fs::read_dir(&base).map_err(|e| session_io(&base, e))? {
         let entry = entry.map_err(|e| session_io(&base, e))?;
-        if !entry.file_type().map_err(|e| session_io(&entry.path(), e))?.is_dir() { continue; }
-        if let Ok(id) = entry.file_name().into_string() {
-            if sanitize_id(&id).is_ok() { sessions.push(id); }
+        let Ok(id) = entry.file_name().into_string() else { continue };
+        if sanitize_id(&id).is_err() || !entry.file_type().map_err(|e| session_io(&entry.path(), e))?.is_dir() {
+            continue;
         }
+        let log = entry.path().join("events.jsonl");
+        let (has_events, modified) = match fs::symlink_metadata(&log) {
+            Ok(meta) if meta.is_file() => (meta.len() > 0, meta.modified()),
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (false, entry.metadata().and_then(|m| m.modified())),
+            Err(e) => return Err(session_io(&log, e)),
+        };
+        sessions.push((has_events, modified.unwrap_or(UNIX_EPOCH), id));
     }
-    sessions.sort();
-    Ok(sessions)
+    sessions.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(sessions.into_iter().map(|(_, _, id)| id).collect())
 }
 
 /// Restorable Observation Masking over canonical message JSON-ish values.

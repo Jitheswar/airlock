@@ -52,7 +52,7 @@ Open `/effort` to see the levels your model supports. Try `/effort low` for a ro
 
 ## Sessions
 
-Run `airlock` in a project to resume its latest session. Use `airlock --new` to start fresh or `--root ./project` to change directories. Session logs live in `.airlock/sessions/` and can contain prompts and tool results. Keep them out of version control.
+Run `airlock` in a project to resume the most recently active conversation. Empty sessions appear last in `/resume`. Use `airlock --new` to start fresh or `--root ./project` to change directories. Session logs live in `.airlock/sessions/` and can contain prompts and tool results. Keep them out of version control.
 
 - Press **Ctrl+P** for commands, **F2** for tool details and **End** to follow new output.
 - Send a note during a task to guide the next step. From a second terminal, run `airlock steer "Focus on the parser"`.

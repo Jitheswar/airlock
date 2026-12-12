@@ -211,7 +211,14 @@ fn root_path(cli: &Cli) -> anyhow::Result<PathBuf> {
 }
 
 fn latest_session(root: &Path) -> TResult<Option<String>> {
-    Ok(airlock::kv::list_sessions(root)?.into_iter().last())
+    Ok(airlock::kv::list_sessions(root)?.into_iter().next())
+}
+
+fn requested_session(root: &Path, id: Option<&str>) -> anyhow::Result<String> {
+    match id {
+        Some(id) if id != "latest" => Ok(id.to_owned()),
+        _ => latest_session(root)?.ok_or_else(|| anyhow::anyhow!("no sessions yet")),
+    }
 }
 
 fn open_default_session(root: &Path, fresh: bool) -> anyhow::Result<SessionStore> {
@@ -443,7 +450,7 @@ fn run() -> anyhow::Result<()> {
                 #[cfg(not(unix))]
                 { let _ = socket; anyhow::bail!("Unix sockets are unavailable on Windows"); }
             }
-            let id = session.clone().or(latest_session(&root)?).ok_or_else(|| anyhow::anyhow!("no sessions yet"))?;
+            let id = requested_session(&root, session.as_deref())?;
             let store = SessionStore::resume(&root, &id)?;
             session_steering(&store).submit_text(note)?;
             outln!("Steering note queued for {id}.");
@@ -494,13 +501,13 @@ fn run() -> anyhow::Result<()> {
         }
         Some(Cmd::Resume { session, prompt, max_turns }) => {
             let cfg = build_run_config(&root, &cli)?;
-            let id = if session == "latest" { latest_session(&root)?.ok_or_else(|| anyhow::anyhow!("no sessions yet"))? } else { session.clone() };
+            let id = requested_session(&root, Some(session))?;
             let store = SessionStore::resume(&root, &id)?;
             outln!("{}", run_turns(&root, &cfg, store, prompt, &cli.providers, *max_turns, &vault)?);
             Ok(())
         }
         Some(Cmd::Rewind { turn, session }) => {
-            let id = session.clone().or(latest_session(&root)?).ok_or_else(|| anyhow::anyhow!("no session"))?;
+            let id = requested_session(&root, session.as_deref())?;
             let store = SessionStore::resume(&root, &id)?;
             let tree = git_rewind(&root, &store, *turn).map_err(|e| anyhow::anyhow!(e))?;
             outln!("rewound session {id} to turn {turn} (tree {tree})");
@@ -745,13 +752,7 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
         }
         if gathered.is_empty() { anyhow::bail!("no sessions found under {}", root.join(".airlock/sessions").display()); }
     } else {
-        let id = match &session_opt {
-            Some(x) if x == "latest" => latest_session(root)?
-                .ok_or_else(|| anyhow::anyhow!("no sessions yet — run `airlock \"<prompt>\"` once, then bench replays it"))?,
-            Some(x) => x.clone(),
-            None => latest_session(root)?
-                .ok_or_else(|| anyhow::anyhow!("no sessions yet — run `airlock \"<prompt>\"` once, then bench replays it"))?,
-        };
+        let id = requested_session(root, session_opt.as_deref())?;
         let store = SessionStore::resume(root, &id)?;
         gathered.push((id, store.read_all()?));
     }

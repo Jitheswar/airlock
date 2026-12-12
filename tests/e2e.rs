@@ -908,3 +908,34 @@ fn minimal_prompt_preserves_the_model_budget_until_an_explicit_override() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn latest_follows_conversation_activity_and_ignores_empty_sessions() {
+    use airlock::kv::SessionStore;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let write = |id, seconds| {
+        let store = SessionStore::open(root, id).unwrap();
+        store.append("user", json!({"text":id})).unwrap();
+        std::fs::File::options().write(true).open(store.events_path()).unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+        store
+    };
+    let old = write("z-old", 1_700_000_000);
+    let new = write("a-recent", 1_710_000_000);
+    SessionStore::open(root, "zz-empty").unwrap();
+    let list = airlock_cli(root).arg("sessions").output().unwrap();
+    assert_eq!(String::from_utf8(list.stdout).unwrap().lines().collect::<Vec<_>>(),
+        ["a-recent", "z-old", "zz-empty"]);
+    let steer = airlock_cli(root).args(["steer", "follow up"]).output().unwrap();
+    assert!(steer.status.success(), "{steer:?}");
+    assert!(new.dir().join("steering.jsonl").exists());
+    assert!(!old.dir().join("steering.jsonl").exists());
+
+    old.append("user", json!({"text":"back to this topic"})).unwrap();
+    let follow = airlock_cli(root).args(["steer", "--session", "latest", "now here"]).output().unwrap();
+    assert!(follow.status.success(), "{follow:?}");
+    assert!(old.dir().join("steering.jsonl").exists());
+}
