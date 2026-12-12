@@ -38,10 +38,24 @@ For a single task, try `airlock "Review my changes for bugs"`.
 | --- | --- |
 | `/login` | Change provider or sign-in method |
 | `/models` | Pick a model from your current provider |
-| `/effort` | Adjust how much reasoning the model uses |
+| `/tier` | Choose a starting effort for the task |
+| `/effort` | Pin a specific reasoning level |
 | `/access` | Switch between host and full access |
 | `Ctrl+C` | Stop the current task, or quit when idle |
 
 **Full access** lets the agent run commands as you, use the network, and edit files outside your project without asking. Use `/access host` to switch back.
+
+## Tiers
+
+Tiers adjust reasoning on your current model where supported.
+
+| Tier | What it does |
+| --- | --- |
+| `auto` | Uses your profile or the provider's default. Start here. |
+| `workhorse` | Uses Airlock's normal effort for the model, usually medium. |
+| `heavy` | Starts at high or higher for tricky bugs and design work. |
+| `bulk` | Starts at medium or lower for repetitive tasks. |
+
+Try `/tier heavy` or start with `airlock --tier heavy`. A manual `/effort` overrides the tier until you choose `/effort auto`.
 
 [User guide](docs/guide.md) · [Releases](https://github.com/Jitheswar/airlock/releases) · [Development](docs/guide.md#development)

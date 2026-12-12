@@ -30,7 +30,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Choose a model"),
     ("/login", "Subscription or API key"),
     ("/access", "Change access for this process"),
-    ("/tier", "Choose routing tier"),
+    ("/tier", "Choose a starting effort"),
     ("/effort", "Choose reasoning effort"),
     ("/resume", "Open a saved session"),
     ("/new", "Start a fresh session"),
@@ -281,6 +281,14 @@ impl Screen {
                         }
                     } else if picker.command == "/login" {
                         login::label(option)
+                    } else if picker.command == "/tier" {
+                        match option.as_str() {
+                            "auto" => "Profile or provider default",
+                            "workhorse" => "Normal effort for this model",
+                            "heavy" => "Start at high or higher",
+                            "bulk" => "Start at medium or lower",
+                            _ => "",
+                        }
                     } else {
                         ""
                     };
@@ -972,15 +980,19 @@ impl Workspace<'_> {
                 _ => Vec::new(),
             };
             if !options.is_empty() {
-                if cmd == "/effort" {
-                    if options.len() == 1 {
+                if cmd == "/effort" || cmd == "/tier" {
+                    if cmd == "/effort" && options.len() == 1 {
                         screen.message(
                             "Effort",
                             "This model manages its own effort. Use /model to switch.",
                         );
                         return Ok(());
                     }
-                    let current = self.cfg.effort.map_or("auto", |level| level.as_str());
+                    let current = if cmd == "/tier" {
+                        self.cfg.tier.map_or("auto", |tier| tier.as_str())
+                    } else {
+                        self.cfg.effort.map_or("auto", |level| level.as_str())
+                    };
                     screen.selected = options.iter().position(|opt| opt == current).unwrap_or(0);
                 }
                 screen.picker = Some(Picker {
@@ -1008,7 +1020,17 @@ impl Workspace<'_> {
             }
             "/tier" => {
                 self.cfg.set_tier(arg)?;
-                screen.message("Tier", arg);
+                if let Some(level) = self.cfg.effort {
+                    screen.message(
+                        "Tier",
+                        format!(
+                            "{arg} · Effort pinned to {}. Use /effort auto to apply the tier.",
+                            level.as_str()
+                        ),
+                    );
+                } else {
+                    screen.message("Tier", arg);
+                }
             }
             "/effort" => {
                 self.cfg.effort = models::effort(arg, self.providers, self.vault)?;
