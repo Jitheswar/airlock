@@ -120,6 +120,7 @@ fn parse_action(value: &Value) -> TResult<Msg> {
             Ok(Msg {
                 role: Role::Assistant,
                 content: vec![Block::ToolCall {
+                    gemini: None,
                     id: format!("call_{id:016x}"),
                     name: "exec".into(),
                     args: json!({"code": content}),

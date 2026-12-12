@@ -29,8 +29,20 @@ pub enum Block {
     Text { text: String },
     Image { data_b64: String, mime: String },
     Audio { data_b64: String, mime: String },
-    ToolCall { id: String, name: String, args: Value },
+    ToolCall {
+        id: String, name: String, args: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gemini: Option<GeminiCall>,
+    },
     ToolResult { tool_call_id: String, content: Value, #[serde(default)] is_error: bool },
+}
+
+/// Opaque Gemini continuation data belongs to the call, never to the JS
+/// arguments. Other provider compilers deliberately ignore this metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeminiCall {
+    signature: Option<String>,
+    has_id: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,7 +298,7 @@ fn compile_anthropic(msgs: &[Msg], opts: &CompileOpts) -> Value {
                 Block::Text { text } => content.push(json!({"type":"text","text":text})),
                 Block::Image { data_b64, mime } => content.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data_b64}})),
                 Block::Audio { .. } => content.push(json!({"type":"text","text":"[audio omitted: Anthropic wire format]"})),
-                Block::ToolCall { id, name, args } => content.push(json!({"type":"tool_use","id":id,"name":name,"input":args})),
+                Block::ToolCall { id, name, args, .. } => content.push(json!({"type":"tool_use","id":id,"name":name,"input":args})),
                 Block::ToolResult { tool_call_id, content: c, is_error } => {
                     let mut parts = vec![json!({"type":"text","text":tool_result_text(c)})];
                     for (mime, data) in tool_media(c, "image") {
@@ -391,7 +403,7 @@ fn compile_openai(msgs: &[Msg], opts: &CompileOpts) -> Value {
             Role::Assistant => {
                 let mut msg = json!({"role":"assistant","content": m.text_only()});
                 let calls: Vec<Value> = m.content.iter().filter_map(|b| match b {
-                    Block::ToolCall { id, name, args } => Some(json!({
+                    Block::ToolCall { id, name, args, .. } => Some(json!({
                         "id": id, "type":"function",
                         "function": {"name": name, "arguments": deterministic_json(args)}})),
                     _ => None,
@@ -456,7 +468,7 @@ fn compile_responses(msgs: &[Msg], opts: &CompileOpts) -> Value {
                 Block::Image { data_b64, mime } if role == "user" => input.push(json!({
                     "role":"user", "content":[{"type":"input_image","image_url":format!("data:{mime};base64,{data_b64}"),"detail":"auto"}]
                 })),
-                Block::ToolCall { id, name, args } => input.push(json!({
+                Block::ToolCall { id, name, args, .. } => input.push(json!({
                     "type":"function_call","call_id":id,"name":name,"arguments":deterministic_json(args)
                 })),
                 Block::ToolResult { tool_call_id, content, .. } => {
@@ -500,6 +512,7 @@ fn compile_gemini(msgs: &[Msg], opts: &CompileOpts) -> Value {
     let (sys, rest) = system_and_rest(msgs);
     let prefix = static_prefix(&opts.tool_signatures);
     let mut contents = Vec::new();
+    let mut local_id = None;
     for m in rest {
         let role = match m.role { Role::Assistant => "model", _ => "user" };
         let mut parts: Vec<Value> = Vec::new();
@@ -508,11 +521,21 @@ fn compile_gemini(msgs: &[Msg], opts: &CompileOpts) -> Value {
                 Block::Text { text } => parts.push(json!({"text": text})),
                 Block::Image { data_b64, mime } => parts.push(json!({"inlineData":{"mimeType":mime,"data":data_b64}})),
                 Block::Audio { data_b64, mime } => parts.push(json!({"inlineData":{"mimeType":mime,"data":data_b64}})),
-                Block::ToolCall { id, name, args } => parts.push(json!({"functionCall":{"name":name,"args":args,"id":id}})),
-                Block::ToolResult { content, .. } => {
+                Block::ToolCall { id, name, args, gemini } => {
+                    let mut part = json!({"functionCall":{"name":name,"args":args}});
+                    local_id = gemini.as_ref().filter(|call| !call.has_id).map(|_| id);
+                    if local_id.is_none() { part["functionCall"]["id"] = json!(id); }
+                    if let Some(sig) = gemini.as_ref().and_then(|call| call.signature.as_ref()) {
+                        part["thoughtSignature"] = json!(sig);
+                    }
+                    parts.push(part);
+                }
+                Block::ToolResult { tool_call_id, content, .. } => {
                     let mut resp = json!({"result": tool_result_metadata(content)});
                     if let Some(sig) = tool_result_signal(content) { resp["signal"] = json!(sig); }
-                    parts.push(json!({"functionResponse":{"name":"exec","response":resp}}));
+                    let mut part = json!({"functionResponse":{"name":"exec","response":resp}});
+                    if local_id.take() != Some(tool_call_id) { part["functionResponse"]["id"] = json!(tool_call_id); }
+                    parts.push(part);
                     for kind in ["image", "audio"] {
                         for (mime, data) in tool_media(content, kind) {
                             parts.push(json!({"inlineData":{"mimeType":mime,"data":data}}));
@@ -545,7 +568,7 @@ fn compile_gemini(msgs: &[Msg], opts: &CompileOpts) -> Value {
     json!({
         "systemInstruction": {"parts":[{"text": format!("{sys}\n{prefix}")}]},
         "contents": contents,
-        "tools": [{"functionDeclarations":[{"name":"exec","description":SYSTEM_PROMPT_TOOL_DESC,"parameters":crate::schema::exec_tool_schema()}]}],
+        "tools": [{"functionDeclarations":[{"name":"exec","description":SYSTEM_PROMPT_TOOL_DESC,"parametersJsonSchema":crate::schema::exec_tool_schema()}]}],
         "generationConfig": {"maxOutputTokens": opts.max_tokens, "thinkingConfig": thinking},
     })
 }
@@ -560,6 +583,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                 match b.get("type").and_then(|t| t.as_str()) {
                     Some("text") => blocks.push(Block::Text { text: b.get("text").and_then(|t| t.as_str()).unwrap_or("").into() }),
                     Some("tool_use") => blocks.push(Block::ToolCall {
+                        gemini: None,
                         id: b.get("id").and_then(|t| t.as_str()).unwrap_or("call_0").into(),
                         name: b["name"].as_str()?.into(),
                         args: b.get("input").cloned().unwrap_or(json!({})),
@@ -581,6 +605,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                     let f = c.get("function").cloned().unwrap_or(json!({}));
                     let args: Value = serde_json::from_str(f["arguments"].as_str()?).ok()?;
                     blocks.push(Block::ToolCall {
+                        gemini: None,
                         id: c.get("id").and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| format!("call_{i}")),
                         name: f["name"].as_str()?.into(),
                         args,
@@ -601,6 +626,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
                         }
                     }
                     Some("function_call") => blocks.push(Block::ToolCall {
+                        gemini: None,
                         id: item["call_id"].as_str()?.to_owned(),
                         name: item["name"].as_str()?.to_owned(),
                         args: serde_json::from_str(item["arguments"].as_str()?).ok()?,
@@ -613,13 +639,23 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
         WireKind::Gemini => {
             let parts = body.get("candidates")?.as_array()?.first()?.get("content")?.get("parts")?.as_array()?;
             let mut blocks = Vec::new();
-            for (i, p) in parts.iter().enumerate() {
-                if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+            for p in parts {
+                if p["thought"] == true { continue; }
+                if let Some(t) = p.get("text").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
                     blocks.push(Block::Text { text: t.into() });
                 }
                 if let Some(fc) = p.get("functionCall") {
+                    let native_id = fc.get("id").and_then(Value::as_str);
+                    let id = match native_id {
+                        Some(id) => id.to_owned(),
+                        None => format!("call_{:016x}", getrandom::u64().ok()?),
+                    };
                     blocks.push(Block::ToolCall {
-                        id: fc.get("id").and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| format!("call_{i}")),
+                        gemini: Some(GeminiCall {
+                            signature: p["thoughtSignature"].as_str().map(str::to_owned),
+                            has_id: native_id.is_some(),
+                        }),
+                        id,
                         name: fc["name"].as_str()?.into(),
                         args: fc.get("args").cloned().unwrap_or(json!({})),
                     });
@@ -632,7 +668,7 @@ pub fn parse_response(kind: WireKind, body: &Value) -> Option<Msg> {
 
 pub fn extract_exec_code(msg: &Msg) -> crate::TResult<Option<(String, String)>> {
     let mut calls = msg.content.iter().filter_map(|block| match block {
-        Block::ToolCall { id, name, args } => Some((id, name, args)),
+        Block::ToolCall { id, name, args, .. } => Some((id, name, args)),
         _ => None,
     });
     let Some((id, name, args)) = calls.next() else { return Ok(None); };
@@ -748,6 +784,28 @@ mod tests {
         assert_eq!(wire(WireKind::Anthropic, "claude-opus-4-6", Effort::XHigh)["output_config"]["effort"], "high");
         assert_eq!(wire(WireKind::Gemini, "gemini-2.5-flash", Effort::Low)["generationConfig"]["thinkingConfig"], json!({"thinkingBudget":512}));
         assert_eq!(wire(WireKind::Gemini, "gemini-4-neon", Effort::XHigh)["generationConfig"]["thinkingConfig"], json!({"thinkingLevel":"XHIGH"}));
+    }
+
+    #[test]
+    fn signed_gemini_calls_roundtrip_with_and_without_native_ids() {
+        for native in [true, false] {
+            let mut part = json!({"thoughtSignature":"opaque-signature","functionCall":{"name":"exec","args":{"code":"text(1)"}}});
+            if native { part["functionCall"]["id"] = json!("from-provider"); }
+            let body = json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"internal"},part]}}]});
+            let msg = parse_response(WireKind::Gemini, &body).unwrap();
+            let restored = Msg::from_value(&msg.to_value()).unwrap();
+            assert_eq!(restored.text_only(), "");
+            let (id, code) = extract_exec_code(&restored).unwrap().unwrap();
+            assert_eq!(code, "text(1)");
+            let history = [Msg::user("hi"), restored, Msg::tool_result(&id,json!("1"),false)];
+            let opts = CompileOpts::default();
+            let wire = compile(WireKind::Gemini, &history, &opts);
+            assert_eq!(wire["contents"][1]["parts"][0], part);
+            assert_eq!(wire["contents"][2]["parts"][0]["functionResponse"]["id"], part["functionCall"]["id"]);
+            for kind in [WireKind::Anthropic, WireKind::OpenAiCompat, WireKind::OpenAiResponses] {
+                assert!(!compile(kind, &history, &opts).to_string().contains("opaque-signature"));
+            }
+        }
     }
 
     #[test]

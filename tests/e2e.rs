@@ -1012,3 +1012,33 @@ fn cli_exits_cleanly_when_output_pipe_closes() {
     assert!(output.status.success(), "{output:?}");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
 }
+
+#[test]
+fn gemini_replays_the_signed_function_call_and_selected_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let (addr, server) = http_fixture(2, |step, req| {
+        assert_eq!(req.path, "/v1beta/models/gemini-4-neon:generateContent");
+        assert_eq!(req.headers["x-goog-api-key"], "fixture");
+        assert_eq!(req.body["generationConfig"]["thinkingConfig"], json!({"thinkingLevel":"XHIGH"}));
+        let exec = &req.body["tools"][0]["functionDeclarations"][0];
+        assert_eq!(exec["name"], "exec");
+        assert_eq!(exec["parametersJsonSchema"]["additionalProperties"], false);
+        let call = json!({"functionCall":{"name":"exec","id":"gemini-call","args":{"code":"text('local observation')"}},"thoughtSignature":"opaque=="});
+        let parts = if step == 0 {
+            json!([call])
+        } else {
+            assert_eq!(req.body["contents"][1]["parts"][0], call);
+            let answer = &req.body["contents"][2]["parts"][0]["functionResponse"];
+            assert_eq!(answer["id"], "gemini-call");
+            assert!(answer["response"].to_string().contains("local observation"));
+            json!([{"thought":true,"text":"hidden"},{"text":"final answer"}])
+        };
+        (200, "application/json", json!({"candidates":[{"content":{"parts":parts}}]}).to_string())
+    });
+    let spec = format!("gemini:gemini-4-neon:http://{addr}/v1beta");
+    let result = airlock_cli(root.path()).env("GEMINI_API_KEY", "fixture")
+        .args(["--provider", &spec, "--effort", "xhigh", "use exec"]).output().unwrap();
+    server.join().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "final answer");
+}
