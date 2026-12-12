@@ -38,7 +38,7 @@ fn tool_results_and_spills_never_echo_known_credentials() {
     "#;
     let output = cli(root)
         .env("EXAMPLE_ACCESS_TOKEN", marker)
-        .args(["exec", code])
+        .args(["exec", "--session", "check-secrets", code])
         .output()
         .unwrap();
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -58,12 +58,7 @@ fn tool_results_and_spills_never_echo_known_credentials() {
     };
     check(&output.stdout);
     check(&output.stderr);
-    let session = std::fs::read_dir(root.join(".airlock/sessions"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let session = root.join(".airlock/sessions/check-secrets");
     let mut scanned = 0;
     for item in std::fs::read_dir(session.join("kv")).unwrap() {
         check(&std::fs::read(item.unwrap().path()).unwrap());
