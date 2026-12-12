@@ -21,7 +21,6 @@ use airlock::kv::SessionStore;
 use airlock::policy::PolicyConfig;
 use airlock::routing::Tier;
 use airlock::security::Boundary;
-use airlock::steering::SteeringQueue;
 use airlock::trust::TrustState;
 use airlock::provider::{self, Vault};
 use airlock::sandbox::{Sandbox, SandboxLimits};
@@ -452,7 +451,7 @@ fn run() -> anyhow::Result<()> {
             }
             let id = requested_session(&root, session.as_deref())?;
             let store = SessionStore::resume(&root, &id)?;
-            session_steering(&store).submit_text(note)?;
+            store.steering().submit_text(note)?;
             outln!("Steering note queued for {id}.");
             Ok(())
         }
@@ -656,7 +655,7 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
         let vendor = subscription?;
         models::automatic_effort(&format!("sub:{}", vendor.id()), &profile, cfg.tier)
     });
-    let steering = session_steering(&store);
+    let steering = store.steering();
     let runner = Runner {
         root: root.to_path_buf(), store, broker, chain,
         limits: SandboxLimits::default(), max_turns,
@@ -803,10 +802,6 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
 
 fn run_turns(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault) -> anyhow::Result<String> {
     run_turns_observed(root, cfg, store, prompt, providers, max_turns, vault, None)
-}
-
-fn session_steering(store: &SessionStore) -> SteeringQueue {
-    SteeringQueue::file_backed(store.dir().join("steering.jsonl"))
 }
 
 #[cfg(unix)]

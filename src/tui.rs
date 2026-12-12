@@ -751,7 +751,7 @@ fn event_loop(
             KeyCode::Enter if screen.editing_approval => {
                 let note = screen.input.trim();
                 if !note.is_empty() {
-                    match session_steering(&store).submit_text(note) {
+                    match store.steering().submit_text(note) {
                         Ok(()) => {
                             let note = std::mem::take(&mut screen.input);
                             screen.message("Queued steering", note);
@@ -896,7 +896,7 @@ fn event_loop(
                         }
                     }
                     text if screen.active.is_some() => {
-                        match session_steering(&store).submit_text(text) {
+                        match store.steering().submit_text(text) {
                             Ok(()) => screen.message("Queued steering", text),
                             Err(error) => screen.message("Error", error.to_string()),
                         }

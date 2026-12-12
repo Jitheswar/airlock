@@ -4,6 +4,10 @@
 //! errors and user/system rules are never masked, and every masked value is
 //! byte-for-byte recoverable via `load`.
 
+mod storage;
+pub(crate) use storage::StateFile;
+use cap_std::fs::Dir;
+use std::sync::Arc;
 use crate::error::{TResult, ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -89,6 +93,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub struct SessionStore {
     pub id: String,
     dir: PathBuf,
+    handle: Arc<Dir>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,52 +117,66 @@ impl Drop for RunLock {
 
 impl SessionStore {
     pub fn open(root: &Path, id: &str) -> TResult<Self> {
-        sanitize_id(id)?;
-        let dir = sessions_dir(root, true)?.expect("created sessions directory").join(id);
-        ensure_directory(&dir, true)?;
-        Ok(Self { id: id.into(), dir })
+        Self::load(root, id, true)
     }
     pub fn resume(root: &Path, id: &str) -> TResult<Self> {
+        Self::load(root, id, false)
+    }
+    fn load(root: &Path, id: &str, create: bool) -> TResult<Self> {
         sanitize_id(id)?;
-        let missing = || ToolError::new("not_found", format!("no session {id:?}; use /sessions or airlock sessions"));
-        let dir = sessions_dir(root, false)?.ok_or_else(missing)?.join(id);
-        if !ensure_directory(&dir, false)? { return Err(missing()); }
-        Ok(Self { id: id.into(), dir })
+        let dir = sessions_path(root).join(id);
+        let handle = sessions_dir(root, create)
+            .and_then(|base| storage::directory(&base, id, create))
+            .map_err(|e| {
+                if !create && e.kind() == io::ErrorKind::NotFound {
+                    ToolError::new("not_found", format!("no session {id:?}; use /sessions or airlock sessions"))
+                } else { session_io(&dir, e) }
+            })?;
+        Ok(Self { id: id.into(), dir, handle: Arc::new(handle) })
     }
     pub fn create(root: &Path) -> TResult<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let sessions = sessions_dir(root, true)?.expect("created sessions directory");
+        let base = sessions_path(root);
+        let sessions = sessions_dir(root, true).map_err(|e| session_io(&base, e))?;
         loop {
             let id = format!("s{}-{:08x}-{:016x}", now_ms(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-            let dir = sessions.join(&id);
-            match fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self { id, dir }),
+            let dir = base.join(&id);
+            match storage::create_directory(&sessions, &id) {
+                Ok(()) => {
+                    let handle = storage::directory(&sessions, &id, false).map_err(|e| session_io(&dir, e))?;
+                    return Ok(Self { id, dir, handle: Arc::new(handle) });
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(session_io(&dir, e)),
             }
         }
+    }
+    pub(crate) fn file(&self, name: &str) -> StateFile {
+        StateFile::at(self.handle.clone(), self.dir.join(name))
+    }
+    pub fn steering(&self) -> crate::steering::SteeringQueue {
+        crate::steering::SteeringQueue::for_file(self.file("steering.jsonl"))
     }
     pub fn dir(&self) -> &Path { &self.dir }
     pub fn events_path(&self) -> PathBuf { self.dir.join("events.jsonl") }
     pub fn kv(&self) -> DiskKv { DiskKv::new(&self.dir) }
 
     pub fn lock_run(&self) -> TResult<RunLock> {
-        let path = self.dir.join("run.lock");
-        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(&path).map_err(|e| session_io(&path, e))?;
+        let lock = self.file("run.lock");
+        let path = lock.path.as_path();
+        let file = lock.open(true).map_err(|e| session_io(path, e))?;
         match file.try_lock() {
             Ok(()) => Ok(RunLock(file)),
             Err(fs::TryLockError::WouldBlock) => Err(ToolError::retry(
                 "session_busy", format!("session {} is in use; wait or start a new session", self.id),
             )),
-            Err(fs::TryLockError::Error(e)) => Err(session_io(&path, e)),
+            Err(fs::TryLockError::Error(e)) => Err(session_io(path, e)),
         }
     }
 
     pub fn append(&self, kind: &str, data: Value) -> TResult<Event> {
         let path = self.events_path();
-        let mut file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(&path).map_err(|e| session_io(&path, e))?;
+        let mut file = self.file("events.jsonl").open(true).map_err(|e| session_io(&path, e))?;
         file.lock().map_err(|e| session_io(&path, e))?;
         let (seq, end, terminated) = log_tail(&mut file).map_err(|e| session_io(&path, e))?;
         let ev = Event { seq, ts_ms: now_ms(), kind: kind.into(), data };
@@ -175,7 +194,7 @@ impl SessionStore {
     }
     pub fn read_all(&self) -> TResult<Vec<Event>> {
         let path = self.events_path();
-        let file = match fs::File::open(&path) {
+        let file = match self.file("events.jsonl").open(false) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(session_io(&path, e)),
@@ -198,27 +217,12 @@ impl SessionStore {
 
 }
 
-fn sessions_dir(root: &Path, create: bool) -> TResult<Option<PathBuf>> {
-    let state = root.join(".airlock");
-    if !ensure_directory(&state, create)? { return Ok(None); }
-    let sessions = state.join("sessions");
-    Ok(ensure_directory(&sessions, create)?.then_some(sessions))
-}
+fn sessions_path(root: &Path) -> PathBuf { root.join(".airlock/sessions") }
 
-fn ensure_directory(path: &Path, create: bool) -> TResult<bool> {
-    if create {
-        match fs::create_dir(path) {
-            Ok(()) => return Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(session_io(path, e)),
-        }
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Ok(true),
-        Ok(_) => Err(ToolError::new("session", format!("{} must be a real directory", path.display()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(session_io(path, e)),
-    }
+fn sessions_dir(root: &Path, create: bool) -> io::Result<Dir> {
+    let workspace = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let state = storage::directory(&workspace, ".airlock", create)?;
+    storage::directory(&state, "sessions", create)
 }
 
 fn session_io(path: &Path, error: io::Error) -> ToolError {
@@ -271,22 +275,27 @@ pub fn sanitize_id(id: &str) -> TResult<()> {
 /// Newest activity first. An empty session (for example, a local `exec`)
 /// must not displace the last conversation. IDs break ties on coarse clocks.
 pub fn list_sessions(root: &Path) -> TResult<Vec<String>> {
-    let Some(base) = sessions_dir(root, false)? else { return Ok(Vec::new()); };
+    let base = sessions_path(root);
+    let dir = match sessions_dir(root, false) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(session_io(&base, e)),
+    };
     let mut sessions = Vec::new();
-    for entry in fs::read_dir(&base).map_err(|e| session_io(&base, e))? {
+    for entry in dir.entries().map_err(|e| session_io(&base, e))? {
         let entry = entry.map_err(|e| session_io(&base, e))?;
         let Ok(id) = entry.file_name().into_string() else { continue };
-        if sanitize_id(&id).is_err() || !entry.file_type().map_err(|e| session_io(&entry.path(), e))?.is_dir() {
+        if sanitize_id(&id).is_err() || !entry.file_type().map_err(|e| session_io(&base, e))?.is_dir() {
             continue;
         }
-        let log = entry.path().join("events.jsonl");
-        let (has_events, modified) = match fs::symlink_metadata(&log) {
+        let session = storage::directory(&dir, &id, false).map_err(|e| session_io(&base.join(&id), e))?;
+        let (has_events, modified) = match session.symlink_metadata("events.jsonl") {
             Ok(meta) if meta.is_file() => (meta.len() > 0, meta.modified()),
             Ok(_) => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => (false, entry.metadata().and_then(|m| m.modified())),
-            Err(e) => return Err(session_io(&log, e)),
+            Err(e) => return Err(session_io(&base.join(&id), e)),
         };
-        sessions.push((has_events, modified.unwrap_or(UNIX_EPOCH), id));
+        sessions.push((has_events, modified.map(|v| v.into_std()).unwrap_or(UNIX_EPOCH), id));
     }
     sessions.sort_unstable_by(|a, b| b.cmp(a));
     Ok(sessions.into_iter().map(|(_, _, id)| id).collect())
@@ -335,6 +344,62 @@ pub fn mask_observations(messages: &mut [Value], kv: &DiskKv, keep_recent: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn session_files_are_private_and_do_not_follow_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = SessionStore::create(root).unwrap();
+        store.append("user", json!({"text":"hello"})).unwrap();
+        store.steering().submit_text("note").unwrap();
+        drop(store.lock_run().unwrap());
+        let private = |path: &Path| assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        private(&root.join(".airlock"));
+        private(&root.join(".airlock/sessions"));
+        private(store.dir());
+        let target = root.join("outside");
+        fs::write(&target, b"").unwrap();
+        for name in ["events.jsonl", "run.lock", "steering.jsonl"] {
+            let file = store.dir().join(name);
+            private(&file);
+            fs::remove_file(&file).unwrap();
+            symlink(&target, &file).unwrap();
+        }
+        assert!(store.read_all().is_err());
+        assert!(store.append("user", json!({"text":"no"})).is_err());
+        assert!(store.steering().submit_text("no").is_err());
+        assert!(store.steering().drain().is_err());
+        assert!(store.lock_run().is_err());
+        fs::remove_file(store.events_path()).unwrap();
+        fs::hard_link(&target, store.events_path()).unwrap();
+        assert!(store.append("user", json!({"text":"no"})).is_err());
+        assert!(fs::read(&target).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn renaming_the_session_cannot_redirect_writes() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        let original = SessionStore::open(workspace, "original").unwrap();
+        let renamed = workspace.join(".airlock/sessions/renamed");
+        let other = workspace.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::rename(original.dir(), &renamed).unwrap();
+        symlink(&other, original.dir()).unwrap();
+        assert!(SessionStore::open(workspace, "original").is_err());
+        original.append("user", json!({"text":"first"})).unwrap();
+        original.steering().submit_text("second").unwrap();
+        let resumed = SessionStore::resume(workspace, "renamed").unwrap();
+        assert_eq!(resumed.read_all().unwrap()[0].data["text"], "first");
+        assert_eq!(resumed.steering().drain().unwrap()[0].text, "second");
+        let _lock = original.lock_run().unwrap();
+        assert_eq!(resumed.lock_run().unwrap_err().code, "session_busy");
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    }
+
     #[test]
     fn releasing_a_run_unlocks_even_with_a_duplicate_descriptor() {
         let root = tempfile::tempdir().unwrap();

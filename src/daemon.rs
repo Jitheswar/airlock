@@ -12,7 +12,7 @@ use crate::security::Boundary;
 use crate::tools::Approver;
 use crate::sandbox::{Sandbox, SandboxLimits};
 use crate::session::{apply_exec_meter, render_ledger_value};
-use crate::steering::{SteeringNote, SteeringQueue};
+use crate::steering::SteeringNote;
 use crate::tools::Broker;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -98,7 +98,7 @@ impl DaemonState {
         let id = params["session"].as_str().unwrap_or("cli");
         sanitize_id(id)?;
         let store = SessionStore::open(&self.root, id)?;
-        let steering = SteeringQueue::file_backed(store.dir().join("steering.jsonl"));
+        let steering = store.steering();
         match method {
             "steer" => {
                 let text = required_string(params, "note")?.to_owned();

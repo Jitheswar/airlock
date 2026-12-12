@@ -1,6 +1,6 @@
 use super::{
     bold, dim, ensure_provider_interactive, login, models, open_default_session, paint,
-    print_notice, run_turns_observed, session_steering, Broker, RunConfig, Sandbox, SandboxLimits,
+    print_notice, run_turns_observed, Broker, RunConfig, Sandbox, SandboxLimits,
     SessionStore, TrustState, Vault, MAX_TURNS,
 };
 use airlock::session::git_rewind;
@@ -448,7 +448,7 @@ pub(super) fn run(
                     if arg.is_empty() {
                         outln!("usage: /steer <note> — queued for the next turn boundary");
                     } else {
-                        match session_steering(&store).submit_text(arg) {
+                        match store.steering().submit_text(arg) {
                             Ok(()) => outln!("Steering note queued."),
                             Err(e) => eprintln!("{e}"),
                         }

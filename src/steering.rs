@@ -29,7 +29,7 @@ pub struct ClarificationRequest {
 #[derive(Default)]
 struct Inner {
     mem: Mutex<Vec<SteeringNote>>,
-    file: Option<PathBuf>,
+    file: Option<crate::kv::StateFile>,
 }
 
 #[derive(Clone, Default)]
@@ -38,15 +38,14 @@ pub struct SteeringQueue { inner: Arc<Inner> }
 impl SteeringQueue {
     pub fn in_memory() -> Self { Self::default() }
     pub fn file_backed(path: PathBuf) -> Self {
-        Self { inner: Arc::new(Inner { file: Some(path), ..Inner::default() }) }
+        Self::for_file(crate::kv::StateFile::standalone(path))
+    }
+    pub(crate) fn for_file(file: crate::kv::StateFile) -> Self {
+        Self { inner: Arc::new(Inner { file: Some(file), ..Inner::default() }) }
     }
     fn inbox(&self) -> TResult<Option<std::fs::File>> {
-        let Some(path) = self.inner.file.as_ref() else { return Ok(None); };
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(inbox_io)?;
-        }
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(path).map_err(inbox_io)?;
+        let Some(inbox) = self.inner.file.as_ref() else { return Ok(None); };
+        let file = inbox.open(true).map_err(inbox_io)?;
         file.lock().map_err(inbox_io)?;
         Ok(Some(file))
     }
