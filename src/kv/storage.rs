@@ -3,7 +3,7 @@
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,6 +27,26 @@ pub(super) fn directory(parent: &Dir, name: &str, create: bool) -> io::Result<Di
         }
     }
     parent.open_dir_nofollow(name)
+}
+
+/// Keep prompts, tool output and this ignore file out of ordinary Git adds.
+/// Only create a new rule inside sessions. Never edit a project's rules.
+pub(super) fn ignore_sessions(sessions: &Dir) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    match sessions.open_with(".gitignore", &options) {
+        Ok(mut file) => file.write_all(b"*\n"),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Clone)]

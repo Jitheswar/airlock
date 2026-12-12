@@ -746,14 +746,14 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
     } else if all {
         if live { anyhow::bail!("--live replays one session; pass --session <id> or --events <path> (use --all for analysis across sessions)"); }
         for id in airlock::kv::list_sessions(root)? {
-            let store = SessionStore::resume(root, &id)?;
-            gathered.push((id, store.read_all()?));
+            let events = SessionStore::history(root, &id)?;
+            gathered.push((id, events));
         }
         if gathered.is_empty() { anyhow::bail!("no sessions found under {}", root.join(".airlock/sessions").display()); }
     } else {
         let id = requested_session(root, session_opt.as_deref())?;
-        let store = SessionStore::resume(root, &id)?;
-        gathered.push((id, store.read_all()?));
+        let events = SessionStore::history(root, &id)?;
+        gathered.push((id, events));
     }
 
     if live {

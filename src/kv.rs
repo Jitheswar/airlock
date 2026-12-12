@@ -129,18 +129,29 @@ impl Drop for RunLock {
     }
 }
 
+enum SessionMode { Open, Resume, Inspect }
+
 impl SessionStore {
     pub fn open(root: &Path, id: &str) -> TResult<Self> {
-        Self::load(root, id, true)
+        Self::load(root, id, SessionMode::Open)
     }
     pub fn resume(root: &Path, id: &str) -> TResult<Self> {
-        Self::load(root, id, false)
+        Self::load(root, id, SessionMode::Resume)
     }
-    fn load(root: &Path, id: &str, create: bool) -> TResult<Self> {
+    /// Read a saved conversation without changing the workspace.
+    pub fn history(root: &Path, id: &str) -> TResult<Vec<Event>> {
+        Self::load(root, id, SessionMode::Inspect)?.read_all()
+    }
+    fn load(root: &Path, id: &str, mode: SessionMode) -> TResult<Self> {
         sanitize_id(id)?;
+        let create = matches!(mode, SessionMode::Open);
         let dir = sessions_path(root).join(id);
         let handle = sessions_dir(root, create)
-            .and_then(|base| storage::directory(&base, id, create))
+            .and_then(|base| {
+                let handle = storage::directory(&base, id, create)?;
+                if !matches!(mode, SessionMode::Inspect) { storage::ignore_sessions(&base)?; }
+                Ok(handle)
+            })
             .map_err(|e| {
                 if !create && e.kind() == io::ErrorKind::NotFound {
                     ToolError::new("not_found", format!("no session {id:?}; use /sessions or airlock sessions"))
@@ -152,6 +163,7 @@ impl SessionStore {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let base = sessions_path(root);
         let sessions = sessions_dir(root, true).map_err(|e| session_io(&base, e))?;
+        storage::ignore_sessions(&sessions).map_err(|e| session_io(&base.join(".gitignore"), e))?;
         loop {
             let id = format!("s{}-{:08x}-{:016x}", now_ms(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
             let dir = base.join(&id);
@@ -358,6 +370,26 @@ pub fn mask_observations(messages: &mut [Value], kv: &DiskKv, keep_recent: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resuming_a_legacy_session_adds_only_a_missing_ignore_rule() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let base = sessions_path(root);
+        fs::create_dir_all(base.join("legacy")).unwrap();
+        let ignore = base.join(".gitignore");
+        assert!(SessionStore::history(root, "legacy").unwrap().is_empty());
+        assert!(SessionStore::resume(root, "unknown").is_err());
+        assert_eq!(list_sessions(root).unwrap(), ["legacy"]);
+        assert!(!ignore.exists());
+        SessionStore::resume(root, "legacy").unwrap();
+        assert_eq!(fs::read(&ignore).unwrap(), b"*\n");
+        fs::write(&ignore, "*\n# custom\n").unwrap();
+        SessionStore::open(root, "other").unwrap();
+        SessionStore::create(root).unwrap();
+        assert_eq!(fs::read(&ignore).unwrap(), b"*\n# custom\n");
+    }
+
     #[cfg(unix)]
     #[test]
     fn session_files_are_private_and_do_not_follow_links() {
@@ -371,6 +403,7 @@ mod tests {
         let private = |path: &Path| assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
         private(&root.join(".airlock"));
         private(&root.join(".airlock/sessions"));
+        private(&root.join(".airlock/sessions/.gitignore"));
         private(store.dir());
         let target = root.join("outside");
         fs::write(&target, b"").unwrap();

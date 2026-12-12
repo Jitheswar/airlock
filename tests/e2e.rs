@@ -287,7 +287,28 @@ fn repl_sessions_status_and_multiline_work_over_piped_input() {
     assert!(output.contains("no session \"missing\""), "{output}");
     assert!(errors.contains("not a git repository"), "{errors}");
     assert!(!output.contains("Working tree clean."));
-    assert_eq!(std::fs::read_dir(root.path().join(".airlock/sessions")).unwrap().count(), 2);
+    assert_eq!(airlock::kv::list_sessions(root.path()).unwrap().len(), 2);
+}
+
+#[test]
+fn git_add_excludes_sessions_but_keeps_project_config() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(root).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join(".gitignore"), "*.local\n").unwrap();
+    let session = airlock::kv::SessionStore::create(root).unwrap();
+    session.append("user", json!({"text":"private prompt"})).unwrap();
+    session.kv().put_str("result", "private output").unwrap();
+    session.steering().submit_text("private note").unwrap();
+    std::fs::write(root.join(".airlock/config.toml"), "# project settings\n").unwrap();
+    git(&["add", "."]);
+    assert_eq!(git(&["ls-files"]), ".airlock/config.toml\n.gitignore\n");
+    assert_eq!(std::fs::read_to_string(root.join(".gitignore")).unwrap(), "*.local\n");
 }
 
 #[cfg(unix)]
