@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use crate::profiles::{ModelProfile, Profiles};
 use std::time::{Duration, Instant};
 
@@ -158,105 +158,8 @@ impl Endpoint {
     }
 }
 
-pub trait HttpTransport: Send + Sync {
-    fn post_json(&self, url: &str, body: &Value, headers: &[(String, String)]) -> TResult<(u16, Value, String)>;
-
-    fn post_json_with_timeout(&self, url: &str, body: &Value, headers: &[(String, String)], _: Duration) -> TResult<(u16, Value, String)> {
-        self.post_json(url, body, headers)
-    }
-    fn post_stream(&self, request: StreamRequest<'_>) -> TResult<(u16, Value, String)> {
-        self.post_json_with_timeout(request.url, request.body, request.headers, request.timeout)
-    }
-
-}
-
-pub struct StreamRequest<'a> {
-    pub url: &'a str,
-    pub kind: WireKind,
-    pub body: &'a Value,
-    pub headers: &'a [(String, String)],
-    pub timeout: Duration,
-    pub on_text: &'a dyn Fn(&str),
-}
-
-#[derive(Default)]
-pub struct ReqwestTransport {
-    client: OnceLock<TResult<reqwest::blocking::Client>>,
-}
-
-const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
-
-fn response_too_large() -> ToolError {
-    ToolError::new("provider_size", "provider response exceeded 16 MiB")
-}
-
-fn read_json(status: u16, body: impl Read) -> TResult<(u16, Value, String)> {
-    let success = (200..300).contains(&status);
-    let limit = if success { MAX_RESPONSE_BYTES + 1 } else { 4096 };
-    let mut bytes = Vec::new();
-    body.take(limit).read_to_end(&mut bytes)
-        .map_err(|_| ToolError::retry("provider_http", "failed to read provider response"))?;
-    if !success {
-        return Ok((status, Value::Null, String::from_utf8_lossy(&bytes).into_owned()));
-    }
-    if bytes.len() as u64 > MAX_RESPONSE_BYTES { return Err(response_too_large()); }
-    let text = String::from_utf8(bytes).map_err(|_| ToolError::retry("provider_http", "invalid UTF-8 response"))?;
-    let parsed = serde_json::from_str(&text).unwrap_or(Value::Null);
-    Ok((status, parsed, text))
-}
-
-impl ReqwestTransport {
-    fn send(&self, url: &str, body: &Value, headers: &[(String, String)], timeout: Duration)
-        -> TResult<reqwest::blocking::Response>
-    {
-        let error = |e: reqwest::Error| ToolError::retry("provider_http", e.without_url().to_string());
-        // Custom key headers and prompt bodies must stay on the configured endpoint.
-        let client = self.client.get_or_init(|| reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none()).build().map_err(error))
-            .as_ref().map_err(Clone::clone)?;
-        let mut req = client.post(url).timeout(timeout);
-        for (k, v) in headers { req = req.header(k.as_str(), v.as_str()); }
-        let response = req.json(body).send().map_err(error)?;
-        if response.status().is_redirection() {
-            return Err(ToolError::new("provider_redirect", "configure the final provider URL directly"));
-        }
-        Ok(response)
-    }
-}
-
-impl HttpTransport for ReqwestTransport {
-    fn post_json(&self, url: &str, body: &Value, headers: &[(String, String)]) -> TResult<(u16, Value, String)> {
-        self.post_json_with_timeout(url, body, headers, Duration::from_secs(600))
-    }
-    fn post_json_with_timeout(&self, url: &str, body: &Value, headers: &[(String, String)], timeout: Duration) -> TResult<(u16, Value, String)> {
-        let response = self.send(url, body, headers, timeout)?;
-        let status = response.status().as_u16();
-        read_json(status, response)
-    }
-
-    fn post_stream(&self, request: StreamRequest<'_>) -> TResult<(u16, Value, String)> {
-        let mut body = request.body.clone();
-        let url = if request.kind == WireKind::Gemini {
-            request.url.replace(":generateContent", ":streamGenerateContent?alt=sse")
-        } else {
-            body["stream"] = true.into();
-            request.url.to_owned()
-        };
-        let response = self.send(&url, &body, request.headers, request.timeout)?;
-        let status = response.status().as_u16();
-        if response.status().is_success()
-            && response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("text/event-stream"))
-        {
-            let mut reader = std::io::BufReader::new(response).take(MAX_RESPONSE_BYTES + 1);
-            let parsed = crate::provider_stream::read(&mut reader, request.kind, request.on_text);
-            if reader.limit() == 0 { return Err(response_too_large()); }
-            return parsed.map(|parsed| (status, parsed, String::new()));
-        }
-        read_json(status, response)
-    }
-
-}
+mod http;
+pub use http::{HttpTransport, ReqwestTransport, StreamRequest};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Usage {
@@ -313,7 +216,7 @@ pub struct CompleteOpts {
     pub speed: Option<Speed>,
     pub deadline: Option<Instant>,
     pub routed_effort: Option<Effort>,
-
+    pub cancel: crate::CancellationToken,
 }
 
 pub struct ProviderChain {
@@ -372,6 +275,7 @@ impl ProviderChain {
     }
 
     pub(crate) fn complete_observed(&self, msgs: &[Msg], signatures: &[String], opts: CompleteOpts, observer: Option<&StreamObserver<'_>>) -> TResult<Completion> {
+        if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
         if let Some(sub) = &self.subscription {
             if let Some(observer) = observer { observer(None); }
             return sub.complete(msgs, signatures, opts);
@@ -379,6 +283,7 @@ impl ProviderChain {
         let mut hits = Vec::new();
         let mut last_err: Option<ToolError> = None;
         for (idx, ep) in self.endpoints.iter().enumerate() {
+            if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
             let mut timeout = Duration::from_secs(600);
             if let Some(deadline) = opts.deadline {
                 timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
@@ -395,15 +300,11 @@ impl ProviderChain {
                 speed: opts.speed.unwrap_or_default(),
             };
             let body = compile(ep.kind, msgs, &wire);
-            let result = if let Some(observer) = observer {
-                observer(None);
-                self.transport.post_stream(StreamRequest {
-                    url: &ep.url(), kind: ep.kind, body: &body, headers: &ep.headers(), timeout,
-                    on_text: &|text| observer(Some(text)),
-                })
-            } else {
-                self.transport.post_json_with_timeout(&ep.url(), &body, &ep.headers(), timeout)
-            };
+            if let Some(observer) = observer { observer(None); }
+            let emit = |text: &str| { if let Some(observer) = observer { observer(Some(text)); } };
+            let stream = observer.map(|_| (ep.kind, &emit as &dyn Fn(&str)));
+            let result = self.transport.post_turn(&ep.url(), &body, &ep.headers(), timeout, stream, &opts.cancel);
+            if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
             match result {
                 Ok((status, parsed, raw)) => {
                     if (200..300).contains(&status) {
@@ -629,14 +530,6 @@ mod tests {
         assert_eq!(vault.active_provider().unwrap(), None);
         std::fs::write(dir.path().join("active-provider"), "openai:gpt-5:http://bad").unwrap();
         assert!(vault.active_provider().is_err());
-    }
-
-    #[test]
-    fn bound_json_responses_and_keep_only_an_error_preview() {
-        let error = read_json(200, std::io::repeat(b' ')).unwrap_err();
-        assert_eq!(error.code, "provider_size");
-        let (status, _, raw) = read_json(503, std::io::repeat(b'x')).unwrap();
-        assert_eq!((status, raw.len()), (503, 4096));
     }
 
     struct MockT(Vec<(u16, Value)>);

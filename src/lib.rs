@@ -35,6 +35,7 @@ mod workspace;
 pub mod daemon;
 
 pub use error::{ToolError, TResult};
+pub use tokio_util::sync::CancellationToken;
 
 use std::io::Write;
 use std::path::PathBuf;

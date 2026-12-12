@@ -326,6 +326,7 @@ impl Runner {
                 thinking_override: self.ablation.thinking_mode,
                 speed: Some(route.speed),
                 routed_effort: Some(route.effort),
+                cancel: Default::default(),
                 deadline,
             };
             let observe_text = |text: Option<&str>| {

@@ -16,6 +16,7 @@ pub struct ToolError {
 }
 
 impl ToolError {
+    pub(crate) fn cancelled() -> Self { Self::new("cancelled", "Turn cancelled") }
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self { code: code.into(), message: message.into(), retryable: false, details: BTreeMap::new() }
     }
