@@ -135,13 +135,24 @@ fn socket_error(path: &Path, e: impl std::fmt::Display) -> ToolError {
 }
 
 pub fn serve(socket_path: &Path, state: Arc<DaemonState>) -> TResult<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let fail = |e| socket_error(socket_path, e);
-    if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(fail)?;
-    }
-    let socket_lock = socket_path.with_extension("socket-lock");
-    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(socket_lock).map_err(fail)?;
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    crate::kv::ensure_private_dir(parent).map_err(fail)?;
+    let mut lock_name = socket_path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let socket_lock = PathBuf::from(lock_name);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(socket_lock)
+        .map_err(fail)?;
     lock.try_lock().map_err(|e| socket_error(socket_path, e))?;
     match fs::symlink_metadata(socket_path) {
         Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(socket_path) {
@@ -153,8 +164,16 @@ pub fn serve(socket_path: &Path, state: Arc<DaemonState>) -> TResult<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(fail(e)),
     }
-    let listener = UnixListener::bind(socket_path).map_err(fail)?;
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).map_err(fail)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".airlock-sock-")
+        .tempdir_in(parent)
+        .map_err(fail)?;
+    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700)).map_err(fail)?;
+    let staged_socket = staging.path().join("s");
+    let listener = UnixListener::bind(&staged_socket).map_err(fail)?;
+    fs::set_permissions(&staged_socket, fs::Permissions::from_mode(0o600)).map_err(fail)?;
+    fs::rename(&staged_socket, socket_path).map_err(fail)?;
+    drop(staging);
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
@@ -261,6 +280,7 @@ mod tests {
         std::thread::spawn(move || { let _ = serve(&sock2, state); });
         // wait for socket
         for _ in 0..100 { if sock.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert_eq!(fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
         let health = client_request(&sock, &json!({"method":"health","id":1}), |_| false).unwrap();
         assert_eq!(health["ok"], true);
         let exec = client_request(&sock, &json!({"method":"exec","id":2,"params":{"code":"const r=await tools.fs.read({path:\"x.txt\"}); text(r.content);","session":"d1"}}), |_| false).unwrap();

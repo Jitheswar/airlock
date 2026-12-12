@@ -291,7 +291,7 @@ pub(crate) fn write_at(
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    if matches!(mode, WriteMode::Private) {
+    if matches!(mode, WriteMode::Private | WriteMode::Workspace(Some(_))) {
         use cap_std::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
@@ -301,6 +301,7 @@ pub(crate) fn write_at(
         if let WriteMode::Workspace(Some(permissions)) = mode {
             file.set_permissions(permissions)?;
         }
+        file.sync_all()?;
         Ok(())
     })();
     drop(file);

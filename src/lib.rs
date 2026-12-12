@@ -143,11 +143,25 @@ pub fn build_chain_with_profiles(specs: &[String], vault: &provider::Vault, prof
     Ok(provider::ProviderChain::new(eps).with_profiles(profiles))
 }
 
+pub(crate) fn fallback_home_dir() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| {
+        #[cfg(unix)]
+        {
+            let uid = rustix::process::getuid().as_raw();
+            std::env::temp_dir().join(format!("airlock-{uid}"))
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir().join("airlock-user")
+        }
+    })
+}
+
 pub fn default_socket_path() -> PathBuf {
     if let Ok(x) = std::env::var("XDG_RUNTIME_DIR") {
         if !x.is_empty() { return PathBuf::from(x).join("airlock.sock"); }
     }
-    std::env::home_dir().unwrap_or_else(std::env::temp_dir).join(".local").join("share").join("airlock").join("airlockd.sock")
+    fallback_home_dir().join(".local").join("share").join("airlock").join("airlockd.sock")
 }
 
 #[cfg(test)]

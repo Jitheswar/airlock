@@ -15,8 +15,7 @@ pub struct TrustState {
 pub fn trust_file() -> PathBuf {
     std::env::var_os("AIRLOCK_TRUST_FILE").filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::home_dir().unwrap_or_else(std::env::temp_dir)
-            .join(".harness").join("trusted_dirs.json"))
+        .unwrap_or_else(|| crate::fallback_home_dir().join(".harness").join("trusted_dirs.json"))
 }
 
 fn canon(p: &Path) -> PathBuf { std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) }
@@ -34,15 +33,21 @@ impl TrustState {
         let path = trust_file();
         let lock = path.with_extension("lock");
         if let Some(parent) = lock.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| ToolError::new("trust", e.to_string()))?;
+            crate::kv::ensure_private_dir(parent).map_err(|e| ToolError::new("trust", e.to_string()))?;
         }
-        let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false)
-            .open(&lock).map_err(|e| ToolError::new("trust", format!("{}: {e}", lock.display())))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock).map_err(|e| ToolError::new("trust", format!("{}: {e}", lock.display())))?;
         file.lock().map_err(|e| ToolError::new("trust", format!("{}: {e}", lock.display())))?;
         let mut state = Self::load()?;
         edit(&mut state);
         let serialized = serde_json::to_vec_pretty(&state).map_err(|e| ToolError::new("trust", e.to_string()))?;
-        crate::kv::atomic_write(&path, &serialized).map_err(|e| ToolError::new("trust", format!("{}: {e}", path.display())))?;
+        crate::kv::atomic_write_private(&path, &serialized).map_err(|e| ToolError::new("trust", format!("{}: {e}", path.display())))?;
         Ok(state)
     }
     pub fn is_trusted(&self, path: &Path) -> bool {

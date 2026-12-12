@@ -428,23 +428,85 @@ impl Vault {
         if let Some(config) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             return PathBuf::from(config).join("airlock");
         }
-        std::env::home_dir().unwrap_or_else(std::env::temp_dir).join(".config").join("airlock")
+        crate::fallback_home_dir().join(".config").join("airlock")
+    }
+    fn valid_keychain_name(name: &str) -> bool {
+        !name.is_empty() && !name.starts_with('-') && !name.bytes().any(|b| b == 0)
     }
     fn kc_store(&self, name: &str, secret: &str) -> bool {
-        let mut c = match crate::security::child_command("secret-tool").args(["store", "--label", "airlock", "service", "airlock", "account", name])
-            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() { Ok(c) => c, Err(_) => return false };
-        let written = c.stdin.take().is_some_and(|mut pipe| pipe.write_all(secret.as_bytes()).is_ok());
-        let status = c.wait();
-        written && status.is_ok_and(|s| s.success())
+        if !Self::valid_keychain_name(name) {
+            return false;
+        }
+        let mut c = match crate::security::child_command("secret-tool")
+            .args(["store", "--label", "airlock", "service", "airlock", "account", name])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let written = c
+            .stdin
+            .take()
+            .is_some_and(|mut pipe| pipe.write_all(secret.as_bytes()).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match c.try_wait() {
+                Ok(Some(status)) => return written && status.success(),
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    return false;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    return false;
+                }
+            }
+        }
     }
     fn kc_get(&self, name: &str) -> Option<String> {
-        let out = crate::security::child_command("secret-tool").args(["lookup", "service", "airlock", "account", name])
-            .output().ok()?;
-        if out.status.success() { Some(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\n', '\r']).to_string()) } else { None }
+        if !Self::valid_keychain_name(name) {
+            return None;
+        }
+        let mut cmd = crate::security::child_command("secret-tool");
+        cmd.args(["lookup", "service", "airlock", "account", name])
+            .stdin(Stdio::null());
+        let out = crate::process::run_raw(
+            cmd,
+            std::time::Duration::from_secs(5),
+            64 * 1024,
+            &Default::default(),
+        )
+        .ok()?;
+        if !out.timed_out && out.code == 0 {
+            Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_string(),
+            )
+        } else {
+            None
+        }
     }
     fn kc_delete(&self, name: &str) -> bool {
-        crate::security::child_command("secret-tool").args(["clear", "service", "airlock", "account", name])
-            .stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+        if !Self::valid_keychain_name(name) {
+            return false;
+        }
+        let mut cmd = crate::security::child_command("secret-tool");
+        cmd.args(["clear", "service", "airlock", "account", name])
+            .stdin(Stdio::null());
+        crate::process::run_raw(
+            cmd,
+            std::time::Duration::from_secs(5),
+            64 * 1024,
+            &Default::default(),
+        )
+        .is_ok_and(|out| !out.timed_out && out.code == 0)
     }
     fn master_key(&self, create: bool) -> TResult<[u8; 32]> {
         let path = self.dir.join("master.key");
@@ -453,7 +515,7 @@ impl Vault {
             Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
                 let mut key = [0; 32];
                 getrandom::fill(&mut key).map_err(|e| ToolError::new("vault", format!("random key: {e}")))?;
-                crate::kv::atomic_write(&path, &key).map_err(vault_io)?;
+                crate::kv::atomic_write_private(&path, &key).map_err(vault_io)?;
                 Ok(key)
             }
             Err(e) => Err(ToolError::new("vault", format!("read {}: {e}", path.display()))),
@@ -472,17 +534,17 @@ impl Vault {
     }
     fn save_enc(&self, m: &HashMap<String, String>) -> TResult<()> {
         let bytes = serde_json::to_vec(m).map_err(|e| ToolError::new("vault", e.to_string()))?;
-        crate::kv::atomic_write(&self.enc_file(), &bytes).map_err(vault_io)
+        crate::kv::atomic_write_private(&self.enc_file(), &bytes).map_err(vault_io)
     }
     fn lock_vault(&self) -> TResult<std::fs::File> {
-        std::fs::create_dir_all(&self.dir).map_err(vault_io)?;
+        crate::kv::ensure_private_dir(&self.dir).map_err(vault_io)?;
         let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(self.dir.join("vault.lock")).map_err(vault_io)?;
         lock.lock().map_err(vault_io)?;
         Ok(lock)
     }
     fn enc_put(&self, name: &str, secret: &str) -> TResult<()> {
-        use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm};
+        use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm};
         let _lock = self.lock_vault()?;
         let mut m = self.load_enc()?;
         let key = self.master_key(m.is_empty())?;
@@ -490,7 +552,7 @@ impl Vault {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| ToolError::new("vault", format!("random nonce: {e}")))?;
         let nonce_arr = aes_gcm::Nonce::try_from(&nonce[..]).map_err(|e| ToolError::new("vault", format!("nonce: {e}")))?;
-        let ct = cipher.encrypt(&nonce_arr, secret.as_bytes())
+        let ct = cipher.encrypt(&nonce_arr, Payload { msg: secret.as_bytes(), aad: name.as_bytes() })
             .map_err(|e| ToolError::new("vault", format!("encrypt: {e}")))?;
         use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
         let mut blob = nonce.to_vec(); blob.extend_from_slice(&ct);
@@ -498,7 +560,7 @@ impl Vault {
         self.save_enc(&m)
     }
     fn enc_get(&self, name: &str) -> TResult<Option<String>> {
-        use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm};
+        use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm};
         use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
         let entries = self.load_enc()?;
         let Some(entry) = entries.get(name) else { return Ok(None); };
@@ -508,7 +570,10 @@ impl Vault {
         let key = self.master_key(false)?;
         let cipher = Aes256Gcm::new((&key).into());
         let nonce = aes_gcm::Nonce::try_from(nonce).map_err(|_| invalid())?;
-        let plaintext = cipher.decrypt(&nonce, ciphertext).map_err(|_| invalid())?;
+        let plaintext = cipher
+            .decrypt(&nonce, Payload { msg: ciphertext, aad: name.as_bytes() })
+            .or_else(|_| cipher.decrypt(&nonce, ciphertext))
+            .map_err(|_| invalid())?;
         String::from_utf8(plaintext).map(Some).map_err(|_| invalid())
     }
     // Persist only a catalogue identifier. A config file must never be able to
@@ -522,7 +587,7 @@ impl Vault {
 
     pub fn select_provider(&self, id: &str) -> TResult<()> {
         Self::login_target(id)?;
-        crate::kv::atomic_write(&self.dir.join("active-provider"), id.as_bytes()).map_err(vault_io)
+        crate::kv::atomic_write_private(&self.dir.join("active-provider"), id.as_bytes()).map_err(vault_io)
     }
 
     pub fn active_provider(&self) -> TResult<Option<String>> {
@@ -532,6 +597,7 @@ impl Vault {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(vault_io(e)),
         };
+        let id = id.trim().to_owned();
         Self::login_target(&id)?;
         Ok(Some(id))
     }
@@ -543,8 +609,18 @@ impl Vault {
         Ok(())
     }
     pub fn store(&self, name: &str, secret: &str) -> TResult<&'static str> {
-        if cfg!(target_os = "linux") && self.kc_store(name, secret) { return Ok("os-keychain"); }
+        if cfg!(target_os = "linux") && self.kc_store(name, secret) {
+            let _lock = self.lock_vault()?;
+            let mut entries = self.load_enc()?;
+            if entries.remove(name).is_some() {
+                self.save_enc(&entries)?;
+            }
+            return Ok("os-keychain");
+        }
         self.enc_put(name, secret)?;
+        if cfg!(target_os = "linux") {
+            let _ = self.kc_delete(name);
+        }
         Ok("aes-256-gcm-file")
     }
     pub fn get(&self, name: &str) -> TResult<Option<String>> {
@@ -657,12 +733,37 @@ mod tests {
     fn vault_aes_gcm_roundtrip() {
         let fixture = tempfile::tempdir().unwrap();
         let dir = fixture.path().to_owned();
-        let v = Vault::new(dir);
+        let v = Vault::new(dir.clone());
         // force file backend path regardless of host keychain presence by direct enc methods
         v.enc_put("test", "s3cret").unwrap();
         assert_eq!(v.enc_get("test").unwrap().as_deref(), Some("s3cret"));
         // ciphertext on disk must not contain plaintext
         let raw = std::fs::read_to_string(v.enc_file()).unwrap();
         assert!(!raw.contains("s3cret"));
+        // AAD binds entry to provider name: swapping ciphertext across keys must fail
+        let mut map: HashMap<String, String> = serde_json::from_str(&raw).unwrap();
+        let swapped = map.get("test").unwrap().clone();
+        map.insert("other".into(), swapped);
+        std::fs::write(v.enc_file(), serde_json::to_vec(&map).unwrap()).unwrap();
+        assert!(v.enc_get("other").is_err());
+
+        // Legacy entries written without AAD still decrypt cleanly
+        {
+            use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm};
+            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+            let key = v.master_key(false).unwrap();
+            let cipher = Aes256Gcm::new((&key).into());
+            let nonce = [7u8; 12];
+            let ct = cipher.encrypt((&nonce).into(), b"legacy-key".as_slice()).unwrap();
+            let mut blob = nonce.to_vec();
+            blob.extend_from_slice(&ct);
+            map.insert("legacy".into(), B64.encode(blob));
+            std::fs::write(v.enc_file(), serde_json::to_vec(&map).unwrap()).unwrap();
+            assert_eq!(v.enc_get("legacy").unwrap().as_deref(), Some("legacy-key"));
+        }
+
+        // Trailing newline in active-provider is tolerated cleanly
+        std::fs::write(dir.join("active-provider"), "openai\n").unwrap();
+        assert_eq!(v.active_provider().unwrap().as_deref(), Some("openai"));
     }
 }
