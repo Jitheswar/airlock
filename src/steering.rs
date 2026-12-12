@@ -56,6 +56,9 @@ impl SteeringQueue {
         if note.text.trim().is_empty() {
             return Err(ToolError::new("validation", "steering note must be non-empty"));
         }
+        if note.text.len() > 64 * 1024 {
+            return Err(ToolError::new("validation", "steering note exceeds 64 KiB"));
+        }
         if let Some(mut file) = self.inbox()? {
             let end = file.seek(SeekFrom::End(0)).map_err(inbox_io)?;
             let mut line = serde_json::to_vec(&note).map_err(|e| ToolError::new("steering", e.to_string()))?;
@@ -75,12 +78,23 @@ impl SteeringQueue {
     }
 
     pub fn drain(&self) -> TResult<Vec<SteeringNote>> {
-        if let Some(file) = self.inbox()? {
-            let notes = read_notes(&file)?;
-            if !notes.is_empty() { file.set_len(0).map_err(inbox_io)?; }
+        self.drain_with(|_| Ok(()))
+    }
+
+    pub fn drain_with(&self, f: impl FnOnce(&[SteeringNote]) -> TResult<()>) -> TResult<Vec<SteeringNote>> {
+        if let Some(mut file) = self.inbox()? {
+            let notes = read_notes(&mut file)?;
+            if !notes.is_empty() {
+                f(&notes)?;
+                file.set_len(0).map_err(inbox_io)?;
+            }
             Ok(notes)
         } else {
-            Ok(std::mem::take(&mut *self.inner.mem.lock().unwrap()))
+            let mut mem = self.inner.mem.lock().unwrap();
+            if !mem.is_empty() {
+                f(&mem)?;
+            }
+            Ok(std::mem::take(&mut *mem))
         }
     }
 
@@ -97,8 +111,8 @@ impl SteeringQueue {
     }
 
     pub fn pending(&self) -> TResult<usize> {
-        if let Some(file) = self.inbox()? {
-            Ok(read_notes(&file)?.len())
+        if let Some(mut file) = self.inbox()? {
+            Ok(read_notes(&mut file)?.len())
         } else {
             Ok(self.inner.mem.lock().unwrap().len())
         }
@@ -109,13 +123,37 @@ fn inbox_io(e: io::Error) -> ToolError {
     ToolError::new("steering", format!("steering inbox: {e}"))
 }
 
-fn read_notes(file: &std::fs::File) -> TResult<Vec<SteeringNote>> {
-    io::BufReader::new(file).lines().enumerate().map(|(i, line)| {
-        let mut note: SteeringNote = serde_json::from_str(&line.map_err(inbox_io)?)
-            .map_err(|e| ToolError::new("steering", format!("inbox record {} is invalid: {e}", i + 1)))?;
-        crate::security::clean(&mut note.text);
-        Ok(note)
-    }).collect()
+fn read_notes(file: &mut std::fs::File) -> TResult<Vec<SteeringNote>> {
+    file.seek(SeekFrom::Start(0)).map_err(inbox_io)?;
+    let mut reader = io::BufReader::new(file);
+    let mut notes = Vec::new();
+    let mut line = String::new();
+    let mut idx = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(inbox_io)?;
+        if n == 0 {
+            break;
+        }
+        idx += 1;
+        let has_newline = line.ends_with('\n');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<SteeringNote>(trimmed) {
+            Ok(mut note) => {
+                crate::security::clean(&mut note.text);
+                note.allow_background.iter_mut().for_each(crate::security::clean);
+                notes.push(note);
+            }
+            Err(_) if !has_newline => break,
+            Err(e) => {
+                return Err(ToolError::new("steering", format!("inbox record {idx} is invalid: {e}")));
+            }
+        }
+    }
+    Ok(notes)
 }
 
 #[cfg(test)]
@@ -149,4 +187,17 @@ mod tests {
         assert_eq!(a.pending().unwrap(), 0);
     }
 
+    #[test]
+    fn drain_with_preserves_notes_when_callback_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = SteeringQueue::file_backed(dir.path().join("steer.jsonl"));
+        q.submit_text("keep me").unwrap();
+        let err = q.drain_with(|_| Err(ToolError::new("io", "disk full"))).unwrap_err();
+        assert_eq!(err.code, "io");
+        assert_eq!(q.pending().unwrap(), 1);
+        let drained = q.drain_with(|_| Ok(())).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].text, "keep me");
+        assert_eq!(q.pending().unwrap(), 0);
+    }
 }

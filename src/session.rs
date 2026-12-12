@@ -100,7 +100,7 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
         // pause is never permission to retry in a later conversation.
         let abandoned = ev.kind == "usage_limit"
             && !events.get(index + 1).is_some_and(|next| matches!(next.kind.as_str(), "usage_resumed" | "cancelled"));
-        if matches!(ev.kind.as_str(), "user" | "assistant" | "steering" | "clarify" | "rewind") {
+        if matches!(ev.kind.as_str(), "user" | "assistant" | "steering" | "clarify" | "rewind" | "invalid_tool_call") {
             close_unfinished_tool_call(&mut out);
         }
         match ev.kind.as_str() {
@@ -108,17 +108,19 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
                 prompt_start = Some(out.len());
                 if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) { out.push(Msg::user(t)); }
             }
-            kind if kind == "cancelled" || kind == "context_limit" || abandoned || (kind == "provider_error" && ev.data["code"] == "usage_limit") => {
+            kind if matches!(kind, "cancelled" | "context_limit" | "deadline" | "turn_limit" | "truncated" | "provider_error") || abandoned => {
                 if let Some(start) = prompt_start.take() {
                     // Unanswered prompts must not become instructions on resume.
                     // Retain executed tools and their results as a complete pair.
                     if out[start..].iter().any(|m| m.role == Role::Tool) {
-                        let message = if kind == "context_limit" {
-                            "[Turn stopped at the context limit. Check current files before continuing.]"
-                        } else if kind == "cancelled" {
-                            "[Turn cancelled by user. Do not resume unless asked.]"
-                        } else {
-                            "[Turn stopped at a usage limit. Do not resume unless asked.]"
+                        let message = match kind {
+                            "context_limit" => "[Turn stopped at the context limit. Check current files before continuing.]",
+                            "cancelled" => "[Turn cancelled by user. Do not resume unless asked.]",
+                            "deadline" => "[Turn stopped at the run deadline. Check current files before continuing.]",
+                            "turn_limit" => "[Turn stopped at the turn limit. Continue carefully.]",
+                            "truncated" => "[Previous response was truncated at max output tokens.]",
+                            "provider_error" if ev.data["code"] != "usage_limit" => "[Previous turn stopped due to a provider error.]",
+                            _ => "[Turn stopped at a usage limit. Do not resume unless asked.]",
                         };
                         out.push(Msg::assistant_text(message));
                     } else {
@@ -141,7 +143,7 @@ pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
                 if let Some(q) = ev.data.get("question").and_then(|v| v.as_str()) {
                     let bg = ev.data.get("background").and_then(|v| v.as_array())
                         .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                    out.push(Msg::user(&format!("[clarification requested] {q} — background tasks allowed to continue: {}",
+                    out.push(Msg::assistant_text(&format!("[clarification requested] {q} — background tasks allowed to continue: {}",
                         if bg.is_empty() { "none" } else { &bg })));
                 }
             }
@@ -241,6 +243,15 @@ pub struct Runner {
     pub policy: PolicyConfig,
 }
 
+fn add_cost(acc: Option<f64>, next: Option<f64>) -> Option<f64> {
+    match (acc, next) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 impl Runner {
     pub fn signatures_for_prompt(&self) -> Vec<String> {
         let tools = self.broker.all_tools();
@@ -291,7 +302,16 @@ impl Runner {
             RoutingPolicy::for_profile(profile.prompt_profile, profile.default_effort,
                 caps.may_switch_effort(), None, crate::ir::Speed::Standard)
         } else { self.routing.clone() };
-        let broker = self.broker.clone().with_boundary(self.boundary)
+        let hitl_pause = Arc::new(std::sync::Mutex::new(std::time::Duration::ZERO));
+        let raw_approver = self.broker.approver();
+        let pause_tracker = hitl_pause.clone();
+        let timed_approver = Arc::new(move |req: &crate::tools::HitlRequest| {
+            let started = Instant::now();
+            let approved = raw_approver(req);
+            *pause_tracker.lock().unwrap() += started.elapsed();
+            approved
+        });
+        let broker = self.broker.clone().with_approver(timed_approver).with_boundary(self.boundary)
             .with_policy(self.policy.clone()).with_subagents(profile.allow_subagents);
         for event in &events {
             for source in event.data["taint"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -315,20 +335,25 @@ impl Runner {
         let start_turn = crate::snapshots::next_turn(&events);
         let mut final_text = String::new();
         let mut signal = TurnSignal::Normal;
-        let mut estimated_cost = Some(0.0);
-        let mut session_cost = events.iter().filter(|e| e.kind == "assistant").try_fold(0.0, |sum, event| {
-            event.data["estimated_cost"].as_f64().map(|cost| sum + cost)
-        });
+        let mut estimated_cost: Option<f64> = None;
+        let mut session_cost: Option<f64> = None;
+        for event in &events {
+            if event.kind == "assistant" {
+                session_cost = add_cost(session_cost, event.data["estimated_cost"].as_f64());
+            }
+        }
         let mut budget = budget::Budget::new(self.chain.context_window(), profile.auto_compact,
             routing.self_manage_context, sys_prompt, &signatures);
         budget.resume(&events, &profile.model);
         drop(events);
         let mut completed = false;
+        let mut invalid_calls = 0usize;
+        let mut last_failure: Option<(String, String, usize)> = None;
 
         let check_turn = |turn: u64, clock: &TurnClock| -> TResult<()> {
             if broker.cancellation().is_cancelled() {
                 broker.settle_cancelled_jobs();
-                let pending = self.steering.drain()?;
+                let pending = self.steering.drain().unwrap_or_default();
                 self.store.append("cancelled", json!({
                     "turn":turn, "elapsed_ms":clock.elapsed_ms(), "discarded_steering":pending.len(),
                 }))?;
@@ -342,8 +367,13 @@ impl Runner {
         };
 
         let drain_notes = |history: &mut Vec<Msg>| -> TResult<()> {
-            for note in self.steering.drain()? {
-                self.store.append("steering", json!({"text": note.text}))?;
+            let notes = self.steering.drain_with(|notes| {
+                for note in notes {
+                    self.store.append("steering", json!({"text": note.text}))?;
+                }
+                Ok(())
+            })?;
+            for note in notes {
                 history.push(Msg::user(&format!("[steering] {}", note.text)));
             }
             Ok(())
@@ -363,6 +393,7 @@ impl Runner {
                     }
                 }
             };
+            let mut compacted_this_turn = false;
             let (response, prompt_bytes) = loop {
                 let prompt_bytes = match budget.prepare(&self.store, &cm, &mut history, &mut active) {
                     Ok(bytes) => bytes,
@@ -392,6 +423,14 @@ impl Runner {
                     Err(error) => error,
                 };
                 check_turn(turn, &clock)?;
+                let context_overflow = (error.code == "provider_http" && error.message.contains("Shorten the prompt"))
+                    || error.message.contains("context_length_exceeded");
+                if context_overflow && !compacted_this_turn {
+                    compacted_this_turn = true;
+                    if budget.emergency_compact(&self.store, &cm, &mut history, &mut active)? {
+                        continue;
+                    }
+                }
                 let (Some(wait), Some(limit)) = (wait, UsageLimit::from_error(&error)) else {
                     self.store.append(if error.code == "deadline" { "deadline" } else { "provider_error" }, json!(error))?;
                     return Err(error);
@@ -407,7 +446,7 @@ impl Runner {
                 // A second terminal may have sent instructions during the wait.
                 drain_notes(&mut history)?;
             };
-            estimated_cost = estimated_cost.zip(response.estimated_cost).map(|(total, next)| total + next);
+            estimated_cost = add_cost(estimated_cost, response.estimated_cost);
             if let Some(usage) = &response.usage {
                 budget.observe(prompt_bytes, usage.input_tokens);
             }
@@ -417,14 +456,56 @@ impl Runner {
                 cache_hit_rate: response.usage.as_ref().and_then(|u| u.cache_rate()),
                 cost_usd: estimated_cost,
             };
-            session_cost = session_cost.zip(response.estimated_cost).map(|(total, next)| total + next);
+            session_cost = add_cost(session_cost, response.estimated_cost);
             if let Some(obs) = &observer {
                 let meter = ResourceMeter { cost_usd: session_cost, ..clock.meter.clone() };
                 obs(&TurnNotice::Meter(meter));
             }
             for h in &response.failover { self.store.append("failover", json!(h))?; }
             let mut assistant = response.message;
-            let exec = extract_exec_code(&assistant)?;
+            let exec = match extract_exec_code(&assistant) {
+                Ok(call) => {
+                    invalid_calls = 0;
+                    call
+                }
+                Err(err) => {
+                    for block in &mut assistant.content {
+                        match block {
+                            Block::Text { text } => crate::security::clean(text),
+                            Block::ToolCall { args, .. } => crate::security::scrub(args),
+                            _ => (),
+                        }
+                    }
+                    invalid_calls += 1;
+                    self.store.append("assistant", json!({
+                        "msg": assistant.to_value(), "usage": response.usage, "estimated_cost": response.estimated_cost,
+                        "model": if response.model.is_empty() { profile.model.clone() } else { response.model.clone() },
+                        "prompt_bytes": prompt_bytes,
+                    }))?;
+                    self.store.append("invalid_tool_call", json!({"turn": turn, "error": err}))?;
+                    if invalid_calls >= 3 {
+                        return Err(err);
+                    }
+                    let call_ids: Vec<String> = assistant.content.iter().filter_map(|b| match b {
+                        Block::ToolCall { id, .. } => Some(id.clone()),
+                        _ => None,
+                    }).collect();
+                    history.push(assistant);
+                    if call_ids.is_empty() {
+                        history.push(Msg::user(&format!("[harness error] {}. Respond cleanly or call exec({{code}}) once.", err.message)));
+                    } else {
+                        for id in call_ids {
+                            history.push(Msg::tool_result(
+                                &id,
+                                json!({"error": {"code": "invalid_tool_call", "message": format!("{}. Call exec({{code}}) once per turn.", err.message)}}),
+                                true,
+                            ));
+                        }
+                    }
+                    signal = TurnSignal::CrashRecovery;
+                    continue;
+                }
+            };
             for block in &mut assistant.content {
                 match block {
                     Block::Text { text } => crate::security::clean(text),
@@ -455,6 +536,8 @@ impl Runner {
             let checkpoint = crate::snapshots::Checkpoint::new(&self.store, Some(turn));
             let step = broker.clone().with_deadline(clock.deadline()).with_checkpoint(std::sync::Arc::new(checkpoint));
             let mut outcome = Sandbox::new(step, kv.clone(), self.limits.clone()).run(&code);
+            let paused = std::mem::take(&mut *hitl_pause.lock().unwrap());
+            clock.start += paused;
             let status = clock.status(turn_no);
             outcome.status_line = Some(status.clone());
             outcome.ledger.push(status);
@@ -462,8 +545,41 @@ impl Runner {
                 obs(&TurnNotice::Exec { code: code.clone(), outcome: Box::new(outcome.clone()) });
             }
             if let Some(plan) = &outcome.plan { budget.plan = Some(plan.clone()); }
-            let result = render_ledger_value(&outcome);
+            let mut result = render_ledger_value(&outcome);
             let is_err = outcome.error.is_some();
+            let fail_sig = outcome.error.as_ref().map(|e| e.code.clone()).or_else(|| outcome.command_failure.clone());
+            if let Some(sig) = fail_sig {
+                let hash = crate::kv::content_hash(code.as_bytes());
+                let streak = match &last_failure {
+                    Some((prev_h, prev_s, n)) if prev_h == &hash && prev_s == &sig => n + 1,
+                    _ => 1,
+                };
+                last_failure = Some((hash, sig, streak));
+                if streak >= 3 {
+                    result["hint"] = json!("[harness] This exact script failed 3 times identically. Change approach or inspect the error before retrying.");
+                }
+            } else {
+                last_failure = None;
+            }
+            let validated_handoff = if let Some(hv) = outcome.handoff.clone() {
+                match serde_json::from_value::<Handoff>(hv) {
+                    Ok(h) => match h.validate() {
+                        Ok(()) => Some(h),
+                        Err(e) => {
+                            self.store.append("handoff_invalid", json!({"error": e.message, "received": h}))?;
+                            result["handoff_error"] = json!(e.message);
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        self.store.append("handoff_invalid", json!({"error": e.to_string()}))?;
+                        result["handoff_error"] = json!(e.to_string());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let result_bytes = cm.record_size(turn, &call_id, &result)?;
             let mut tool = json!({
                 "turn": turn, "tool_call_id": call_id, "code": code, "result": result,
@@ -479,21 +595,13 @@ impl Runner {
 
             // Structured handoff on completion: only a validated handoff ends
             // the run early; malformed ones are reported and the loop goes on.
-            if let Some(hv) = outcome.handoff.clone() {
-                match serde_json::from_value::<Handoff>(hv) {
-                    Ok(h) if h.validate().is_ok() => {
-                        let rendered = h.render();
-                        self.store.append("handoff", json!(h))?;
-                        final_text.push('\n');
-                        final_text.push_str(&rendered);
-                        completed = true;
-                        break;
-                    }
-                    Ok(h) => {
-                        self.store.append("handoff_invalid", json!({"error": "handoff exceeds limits or has empty items", "received": h}))?;
-                    }
-                    Err(e) => { self.store.append("handoff_invalid", json!({"error": e.to_string()}))?; }
-                }
+            if let Some(h) = validated_handoff {
+                let rendered = h.render();
+                self.store.append("handoff", json!(h))?;
+                final_text.push('\n');
+                final_text.push_str(&rendered);
+                completed = true;
+                break;
             }
             // Non-blocking clarification: background jobs keep running.
             if let Some(c) = broker.take_clarification() {
@@ -519,19 +627,29 @@ impl Runner {
 
 pub fn install_agent_runner(broker: &Broker, chain: ProviderChain, limits: SandboxLimits, kv: DiskKv) {
     broker.set_agent_runner(Arc::new(move |parent, prompt, schema| {
-        let broker = parent.clone().with_subagents(false).without_background();
+        let broker = parent.for_subagent();
+        let signatures = if broker.all_tools().len() <= INLINE_TOOL_LIMIT {
+            let mut sigs = broker.signatures();
+            sigs.sort();
+            sigs
+        } else {
+            vec![
+                "tools.search(q:string):Promise<string[]>".into(),
+                "tools.describe(name:string):Promise<string>".into(),
+            ]
+        };
         let base = chain.primary_profile().prompt_profile.prompt();
         let system = format!("{base}\nYou are a subagent. Return JSON matching this schema: {}.", crate::ir::deterministic_json(schema));
         let mut messages = vec![Msg::system(&system), Msg::user(prompt)];
         let options = CompleteOpts {
             deadline: broker.deadline(), cancel: broker.cancellation().clone(), ..Default::default()
         };
-        let assistant = chain.complete(&messages, &[], options.clone())?.message;
+        let assistant = chain.complete(&messages, &signatures, options.clone())?.message;
         let reply = if let Some((id, code)) = extract_exec_code(&assistant)? {
             let outcome = Sandbox::new(broker, kv.clone(), limits.clone()).run(&code);
             messages.push(assistant);
             messages.push(Msg::tool_result(&id, render_ledger_value(&outcome), outcome.error.is_some()));
-            let reply = chain.complete(&messages, &[], options)?.message;
+            let reply = chain.complete(&messages, &signatures, options)?.message;
             if extract_exec_code(&reply)?.is_some() {
                 return Err(ToolError::new("agent_turn_limit", "subagent can execute at most one tool call"));
             }
@@ -543,12 +661,81 @@ pub fn install_agent_runner(broker: &Broker, chain: ProviderChain, limits: Sandb
     }));
 }
 
+fn balanced_json_slices(s: &str) -> Vec<&str> {
+    let mut slices = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let open = bytes[i];
+        if open != b'{' && open != b'[' {
+            i += 1;
+            continue;
+        }
+        let close = if open == b'{' { b'}' } else { b']' };
+        let start = i;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == open {
+                depth += 1;
+            } else if b == close {
+                depth -= 1;
+                if depth == 0 {
+                    slices.push(&s[start..=i]);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    slices
+}
+
 fn parse_json_value(text: &str, schema: &Value) -> TResult<Value> {
-    let cleaned = text.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let v: Value = serde_json::from_str(cleaned)
-        .map_err(|e| ToolError::retry("agent_output", format!("subagent did not return JSON: {e}: {}", crate::tools::truncate(text, 300))))?;
-    crate::schema::validate(&v, schema)?;
-    Ok(v)
+    let trimmed = text.trim();
+    let mut candidates = vec![trimmed];
+    let mut rest = trimmed;
+    while let Some(open) = rest.find("```") {
+        let after_open = &rest[open + 3..];
+        let body_start = after_open.find('\n').map_or(0, |i| i + 1);
+        let inner = &after_open[body_start..];
+        if let Some(close) = inner.find("```") {
+            candidates.push(inner[..close].trim());
+            rest = &inner[close + 3..];
+        } else {
+            break;
+        }
+    }
+    candidates.extend(balanced_json_slices(trimmed));
+    let mut first_parse_err = None;
+    for cand in candidates {
+        match serde_json::from_str::<Value>(cand) {
+            Ok(v) => {
+                crate::schema::validate(&v, schema)?;
+                return Ok(v);
+            }
+            Err(e) => {
+                if first_parse_err.is_none() {
+                    first_parse_err = Some(e);
+                }
+            }
+        }
+    }
+    let e = first_parse_err.unwrap();
+    Err(ToolError::retry("agent_output", format!("subagent did not return JSON: {e}: {}", crate::tools::truncate(text, 300))))
 }
 
 
@@ -1008,5 +1195,66 @@ mod tests {
         for i in 0..25 { broker.register(crate::tools::ToolDef::new("x", &format!("t{i}"), "d", json!({"type":"object"}))); }
         let sigs = r.signatures_for_prompt();
         assert!(sigs.iter().any(|s| s.contains("tools.search")));
+    }
+
+    #[test]
+    fn invalid_tool_call_recovers_and_doom_loop_emits_hint() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let store = SessionStore::open(root, "recover").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
+        let bad_call = json!({"choices": [{"message": {"content": "", "tool_calls": [{"id": "bad1", "type": "function", "function": {"name": "other", "arguments": "{}"}}]}}]});
+        let failing_exec = exec_response("throw new Error('same-failure');");
+        let mock = StdArc::new(SeqMock {
+            bodies: Mutex::new(vec![
+                bad_call,
+                failing_exec.clone(),
+                failing_exec.clone(),
+                failing_exec,
+                text_response("recovered-and-finished"),
+            ]),
+            requests: Mutex::new(vec![]),
+        });
+        let chain = seq_chain(mock.clone(), "m", Default::default(), crate::profiles::Profiles::empty());
+        let mut runner = full_runner(root, store.clone(), broker, chain);
+        runner.max_turns = 8;
+        let out = runner.run_prompt("recover please").unwrap();
+        assert!(out.contains("recovered-and-finished"), "{out}");
+        let events = store.read_all().unwrap();
+        assert!(events.iter().any(|e| e.kind == "invalid_tool_call"));
+        let reqs = mock.requests.lock().unwrap();
+        assert!(reqs.last().unwrap().to_string().contains("failed 3 times identically"));
+    }
+
+    #[test]
+    fn parse_json_value_handles_prose_and_uppercase_fences() {
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
+        assert_eq!(parse_json_value("Result:\n```JSON\n{\"ok\": true}\n```", &schema).unwrap(), json!({"ok": true}));
+        assert_eq!(parse_json_value("See [note] then {\"ok\": true} trailing", &schema).unwrap(), json!({"ok": true}));
+    }
+
+    #[test]
+    fn subagent_receives_signatures_and_cannot_hijack_parent_clarification() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let store = SessionStore::open(root, "sub1").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
+        let cm = ContextManager::new(store.kv());
+        cm.record(0, "c0", &json!({"texts": ["hi"]})).unwrap();
+        broker.set_context_manager(cm.clone());
+        let mock = StdArc::new(SeqMock {
+            bodies: Mutex::new(vec![
+                exec_response("clarify('hijack?', []); JSON.stringify({n: context.list().length})"),
+                text_response(r#"{"done": true}"#),
+            ]),
+            requests: Mutex::new(vec![]),
+        });
+        let chain = seq_chain(mock.clone(), "m", Default::default(), crate::profiles::Profiles::empty());
+        install_agent_runner(&broker, chain, SandboxLimits::default(), store.kv());
+        let out = broker.call("agent", "run", &json!({"prompt": "check", "schema": {"type": "object"}})).unwrap();
+        assert_eq!(out, json!({"done": true}));
+        assert!(broker.take_clarification().is_none(), "subagent clarify must not reach parent");
+        let req = mock.requests.lock().unwrap()[0].to_string();
+        assert!(req.contains("fs.read"), "subagent must see broker signatures: {req}");
     }
 }

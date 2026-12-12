@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 // A single KV item must fit alongside the script in the default 16 MiB isolate.
 // Enforce this on read too, including externally replaced session files.
-const MAX_ENTRY: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_ENTRY: usize = 8 * 1024 * 1024;
 
 fn check_entry_size(bytes: usize) -> TResult<()> {
     if bytes > MAX_ENTRY {
@@ -306,28 +306,65 @@ fn session_io(path: &Path, error: io::Error) -> ToolError {
 pub(crate) fn read_events(path: &Path, reader: impl Read) -> TResult<Vec<Event>> {
     use io::BufRead as _;
     let mut events = Vec::new();
-    for (i, line) in io::BufReader::new(reader).lines().enumerate() {
-        let line = line.map_err(|e| session_io(path, e))?;
-        if line.trim().is_empty() { continue; }
-        let mut event: Event = serde_json::from_str(&line).map_err(|e| {
-            ToolError::new("session", format!("{} line {} corrupt: {e}", path.display(), i + 1))
-        })?;
-        // Older sessions can predate credential filtering.
-        crate::security::scrub(&mut event.data);
-        events.push(event);
+    let mut buf = io::BufReader::new(reader);
+    let mut line = String::new();
+    let mut i = 0usize;
+    loop {
+        line.clear();
+        let n = buf.read_line(&mut line).map_err(|e| session_io(path, e))?;
+        if n == 0 { break; }
+        i += 1;
+        let has_newline = line.ends_with('\n');
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        match serde_json::from_str::<Event>(trimmed) {
+            Ok(mut event) => {
+                // Older sessions can predate credential filtering.
+                crate::security::scrub(&mut event.data);
+                events.push(event);
+            }
+            Err(_) if !has_newline => {
+                // Tolerate an incomplete trailing write from an unexpected crash.
+                break;
+            }
+            Err(e) => {
+                return Err(ToolError::new("session", format!("{} line {} corrupt: {e}", path.display(), i)));
+            }
+        }
     }
     Ok(events)
 }
 
 fn log_tail(file: &mut fs::File) -> io::Result<(u64, u64, bool)> {
-    let end = file.seek(SeekFrom::End(0))?;
-    let mut window = 4096;
+    let mut end = file.seek(SeekFrom::End(0))?;
+    let mut window = 4096u64;
+    let mut checked_torn_tail = false;
     loop {
         let start = end.saturating_sub(window);
         let mut tail = Vec::new();
         file.seek(SeekFrom::Start(start))?;
         file.read_to_end(&mut tail)?;
+        tail.truncate((end - start) as usize);
         let terminated = tail.is_empty() || tail.ends_with(b"\n");
+        if !terminated && !checked_torn_tail {
+            if let Some(pos) = tail.iter().rposition(|b| *b == b'\n') {
+                let frag = &tail[pos + 1..];
+                if !frag.iter().all(u8::is_ascii_whitespace) && serde_json::from_slice::<Event>(frag).is_err() {
+                    end = start + (pos as u64) + 1;
+                    file.set_len(end)?;
+                    window = 4096;
+                    checked_torn_tail = true;
+                    continue;
+                }
+                checked_torn_tail = true;
+            } else if start == 0 {
+                if !tail.iter().all(u8::is_ascii_whitespace) && serde_json::from_slice::<Event>(&tail).is_err() {
+                    file.set_len(0)?;
+                    return Ok((0, 0, true));
+                }
+                checked_torn_tail = true;
+            }
+        }
         let mut lines = tail.rsplit(|b| *b == b'\n').peekable();
         while let Some(line) = lines.next() {
             if start != 0 && lines.peek().is_none() { break; }
@@ -568,5 +605,33 @@ mod tests {
     fn session_id_sanitized() {
         assert!(sanitize_id("../evil").is_err());
         assert!(sanitize_id("s1-ok").is_ok());
+    }
+
+    #[test]
+    fn torn_trailing_event_line_recovers_on_read_and_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path(), "torn").unwrap();
+        store.append("user", json!({"text": "first"})).unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(store.events_path()).unwrap();
+            f.write_all(br#"{"seq":1,"ts_ms":1,"kind":"user","data":{"text":"unfin"#).unwrap();
+        }
+        let read = store.read_all().unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].data["text"], "first");
+        let appended = store.append("user", json!({"text": "second"})).unwrap();
+        assert_eq!(appended.seq, 1);
+        let after = store.read_all().unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[1].data["text"], "second");
+
+        // A corrupt line with a trailing newline is still rejected as corrupt.
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(store.events_path()).unwrap();
+            writeln!(f, "{{bad json").unwrap();
+        }
+        assert!(store.read_all().is_err());
     }
 }

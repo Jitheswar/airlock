@@ -5,6 +5,7 @@ use crate::error::{TResult, ToolError};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Handoff {
     #[serde(default)] pub what_changed: Vec<String>,
     #[serde(default)] pub what_checked: Vec<String>,
@@ -22,6 +23,9 @@ impl Handoff {
     /// Reject malformed or bloated handoffs so the context never fills with
     /// a novel-length summary. All three buckets are mandatory and concise.
     pub fn validate(&self) -> TResult<()> {
+        if self.what_changed.is_empty() && self.what_checked.is_empty() && self.needs_attention.is_empty() {
+            return Err(ToolError::new("validation", "handoff must include at least one non-empty list"));
+        }
         for (name, items) in [("what_changed", &self.what_changed), ("what_checked", &self.what_checked), ("needs_attention", &self.needs_attention)] {
             if items.len() > 8 { return Err(ToolError::new("validation", format!("handoff.{name}: at most 8 items"))); }
             for item in items {
@@ -54,5 +58,7 @@ mod tests {
         assert!(r.starts_with("HANDOFF\n- changed:") && r.contains("- checked: cargo test") && r.contains("- attention: needs review"), "{r}");
         let bad = Handoff::new(&[""], &[], &[]);
         assert!(bad.validate().is_err());
+        assert!(Handoff::default().validate().is_err());
+        assert!(serde_json::from_str::<Handoff>(r#"{"what_changed":["ok"],"extra":1}"#).is_err());
     }
 }

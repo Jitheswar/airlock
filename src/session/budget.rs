@@ -125,6 +125,33 @@ impl Budget {
         }
         Ok(bytes)
     }
+
+    pub fn emergency_compact(
+        &self,
+        store: &SessionStore,
+        cm: &ContextManager,
+        history: &mut Vec<Msg>,
+        active: &mut usize,
+    ) -> TResult<bool> {
+        let before = prompt_size(history);
+        let count = cm.reclaim(usize::MAX);
+        if count != 0 {
+            cm.apply(history);
+            store.append(
+                "masking",
+                json!({"masked": count, "pruned": cm.take_changes()}),
+            )?;
+        }
+        let mid = prompt_size(history);
+        let goal = (mid / 2).max(1);
+        archive_with_keep(store, cm, history, active, goal, self.plan.as_deref(), KEEP_RECENT)?;
+        let mut after = prompt_size(history);
+        if after >= before {
+            archive_with_keep(store, cm, history, active, goal, self.plan.as_deref(), 1)?;
+            after = prompt_size(history);
+        }
+        Ok(after < before)
+    }
 }
 
 // Encoded images are delivered as media, not millions of tokens of base64.
@@ -161,6 +188,18 @@ fn archive(
     goal: usize,
     plan: Option<&str>,
 ) -> TResult<()> {
+    archive_with_keep(store, cm, history, active, goal, plan, KEEP_RECENT)
+}
+
+fn archive_with_keep(
+    store: &SessionStore,
+    cm: &ContextManager,
+    history: &mut Vec<Msg>,
+    active: &mut usize,
+    goal: usize,
+    plan: Option<&str>,
+    keep_pairs: usize,
+) -> TResult<()> {
     // Prefer whole previous conversations. For one very long task, also
     // fold older complete exec pairs but keep every active user/steering
     // message and the latest pairs in their original roles.
@@ -170,7 +209,7 @@ fn archive(
         .skip(*active)
         .rev()
         .filter(|(_, m)| m.role == Role::Tool)
-        .nth(KEEP_RECENT - 1)
+        .nth(keep_pairs.saturating_sub(1))
         .map_or(*active, |(i, _)| i.saturating_sub(1).max(*active));
     let mut cut = 0;
     let mut removed = 0;
@@ -209,10 +248,61 @@ fn archive(
         .count();
     let raw =
         serde_json::to_vec(&archived).map_err(|e| ToolError::new("context", e.to_string()))?;
-    let key = format!("history/{}", crate::kv::content_hash(&raw));
-    store.kv().put_bytes(&key, &raw)?;
+    let base_hash = crate::kv::content_hash(&raw);
+    let recall_hint = if raw.len() <= crate::kv::MAX_ENTRY {
+        let key = format!("history/{base_hash}");
+        store.kv().put_bytes(&key, &raw)?;
+        format!("load({key:?})")
+    } else {
+        let max_chunk = crate::kv::MAX_ENTRY.saturating_sub(1024);
+        let mut keys = Vec::new();
+        let mut chunk: Vec<Msg> = Vec::new();
+        let mut part = 0usize;
+        for msg in &archived {
+            chunk.push((*msg).clone());
+            let encoded =
+                serde_json::to_vec(&chunk).map_err(|e| ToolError::new("context", e.to_string()))?;
+            if encoded.len() > max_chunk {
+                if chunk.len() > 1 {
+                    let last = chunk.pop().unwrap();
+                    let part_bytes = serde_json::to_vec(&chunk)
+                        .map_err(|e| ToolError::new("context", e.to_string()))?;
+                    let key = format!("history/{base_hash}-p{part}");
+                    store.kv().put_bytes(&key, &part_bytes)?;
+                    keys.push(key);
+                    part += 1;
+                    let single_bytes = serde_json::to_vec(&last)
+                        .map_err(|e| ToolError::new("context", e.to_string()))?;
+                    chunk = if single_bytes.len() > max_chunk {
+                        vec![Msg::assistant_text(&format!(
+                            "[archived oversized message (~{} KiB) omitted from KV chunk]",
+                            single_bytes.len().div_ceil(1024)
+                        ))]
+                    } else {
+                        vec![last]
+                    };
+                } else {
+                    chunk[0] = Msg::assistant_text(&format!(
+                        "[archived oversized message (~{} KiB) omitted from KV chunk]",
+                        encoded.len().div_ceil(1024)
+                    ));
+                }
+            }
+        }
+        if !chunk.is_empty() {
+            let part_bytes = serde_json::to_vec(&chunk)
+                .map_err(|e| ToolError::new("context", e.to_string()))?;
+            let key = format!("history/{base_hash}-p{part}");
+            store.kv().put_bytes(&key, &part_bytes)?;
+            keys.push(key);
+        }
+        keys.iter()
+            .map(|k| format!("load({k:?})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let notice = format!(
-        "[{} earlier messages, ~{} KiB. Recall with load({key:?}).]",
+        "[{} earlier messages, ~{} KiB. Recall with {recall_hint}.]",
         archived.len(),
         raw.len().div_ceil(1024)
     );
@@ -240,15 +330,25 @@ fn summary(messages: &[&Msg], plan: Option<&str>) -> String {
         state.push_str("\nPrevious request\n");
         state.push_str(&goal[..goal.floor_char_boundary(512)]);
     }
-    let last = messages
+    if let Some(text) = messages
         .iter()
         .rev()
         .filter(|m| m.role == Role::Assistant)
         .map(|m| m.text_only())
-        .find(|text| !text.is_empty() && !text.starts_with("[Earlier work]"));
-    if let Some(text) = last {
+        .find(|text| !text.is_empty() && !text.starts_with("[Earlier work]"))
+    {
         state.push('\n');
         state.push_str(&text[..text.floor_char_boundary(768)]);
+    } else if let Some(prev) = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::Assistant)
+        .map(|m| m.text_only())
+        .find(|text| text.starts_with("[Earlier work]"))
+    {
+        state.push_str("\nPrior summary\n");
+        let body = prev.trim_start_matches("[Earlier work]").trim();
+        state.push_str(&body[..body.floor_char_boundary(512)]);
     }
     if let Some(error) = messages
         .iter()
@@ -466,5 +566,35 @@ mod tests {
         b.prepare(&store, &cm, &mut messages, &mut 0).unwrap();
         assert_eq!(messages[0].text_only().len(), 50_000);
         assert!(store.read_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_archive_splits_across_kv_chunks_and_emergency_compacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path(), "chunks").unwrap();
+        store.append("user", json!({"text": "task"})).unwrap();
+        // Create 4 turns where assistant scripts hold ~3.5 MiB each (> 8 MiB MAX_ENTRY combined) + 1 small latest turn.
+        let big = "a".repeat(3_500_000);
+        for t in 0..4 {
+            append_step(&store, t, &big, json!({"texts": ["ok"]}));
+        }
+        append_step(&store, 4, "last", json!({"texts": ["ok"]}));
+        let events = store.read_all().unwrap();
+        let cm = ContextManager::resume(store.kv(), &events).unwrap();
+        let mut history = events_to_history(&events);
+        let mut active = 0;
+        let b = budget(400_000);
+        assert!(b.emergency_compact(&store, &cm, &mut history, &mut active).unwrap());
+        let notice = history[0].text_only();
+        assert!(notice.contains("-p0") && notice.contains("-p1"), "{notice}");
+        let keys: Vec<_> = notice.split('"').filter(|s| s.starts_with("history/")).collect();
+        assert!(keys.len() >= 2);
+        for key in keys {
+            assert!(store.kv().get(key).is_ok(), "missing chunk {key}");
+        }
+        // Second compaction preserves prior summary when no new assistant text exists.
+        let archived_refs = [&history[0], &history[1]];
+        let next = summary(&archived_refs, None);
+        assert!(next.contains("Prior summary"), "{next}");
     }
 }

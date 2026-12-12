@@ -220,8 +220,6 @@ struct Inner {
     /// approver per exec) and across exec turns.
     jobs: Arc<Jobs>,
     visual: Arc<Mutex<Option<VisualProvider>>>,
-    context: Arc<Mutex<Option<ContextManager>>>,
-    clarifications: Arc<Mutex<Vec<ClarificationRequest>>>,
 }
 
 #[derive(Clone)]
@@ -235,6 +233,8 @@ pub struct Broker {
     subagents_allowed: bool,
     background_allowed: bool,
     checkpoint: Option<Arc<crate::snapshots::Checkpoint>>,
+    context: Arc<Mutex<Option<ContextManager>>>,
+    clarifications: Arc<Mutex<Vec<ClarificationRequest>>>,
 }
 
 impl Broker {
@@ -242,6 +242,8 @@ impl Broker {
         let b = Self {
             approver, boundary: Boundary::Host, policy: Arc::new(PolicyConfig::default()), deadline: None,
             cancel: Default::default(), subagents_allowed: true, background_allowed: true, checkpoint: None,
+            context: Arc::new(Mutex::new(None)),
+            clarifications: Arc::new(Mutex::new(Vec::new())),
             inner: Arc::new(Inner {
             workspace: Workspace::open(&root).map(Arc::new),
             root, tools: Mutex::new(BTreeMap::new()),
@@ -249,8 +251,7 @@ impl Broker {
             loaders: Mutex::new(HashMap::new()), agent_runner: Mutex::new(None),
             reads: ReadLedger::default(), file_writes: Mutex::new(()),
             jobs: Arc::new(Jobs::default()),
-            visual: Arc::new(Mutex::new(None)), context: Arc::new(Mutex::new(None)),
-            clarifications: Arc::new(Mutex::new(Vec::new())),
+            visual: Arc::new(Mutex::new(None)),
         })};
         for t in builtin_tools() { b.register(t); }
         b
@@ -282,8 +283,20 @@ impl Broker {
             |state| state.entries.len() > state.finished.len(),
         );
     }
-    pub fn set_context_manager(&self, cm: ContextManager) { *self.inner.context.lock().unwrap() = Some(cm); }
-    pub fn context_manager(&self) -> Option<ContextManager> { self.inner.context.lock().unwrap().clone() }
+    pub fn set_context_manager(&self, cm: ContextManager) { *self.context.lock().unwrap() = Some(cm); }
+    pub fn context_manager(&self) -> Option<ContextManager> { self.context.lock().unwrap().clone() }
+    /// Isolate subagents from background jobs, further nesting, and parent
+    /// clarification / context-pruning queues while preserving shared taint
+    /// and the file-staleness read ledger.
+    pub fn for_subagent(&self) -> Self {
+        Self {
+            subagents_allowed: false,
+            background_allowed: false,
+            context: Arc::new(Mutex::new(None)),
+            clarifications: Arc::new(Mutex::new(Vec::new())),
+            ..self.clone()
+        }
+    }
     /// Install an optional browser/UI screenshot provider and expose the tool.
     pub fn set_visual_provider(&self, provider: VisualProvider) {
         *self.inner.visual.lock().unwrap() = Some(provider);
@@ -294,12 +307,12 @@ impl Broker {
             .contract("Drives the configured browser/UI MCP bridge and returns a base64 screenshot plus its MIME type. Pipe the result straight into image(shot.b64, shot.mime) for visual verification of a UI change. The tool is only present when a visual provider is installed; its output is untrusted rendered content and will taint later mutations."));
     }
     pub fn request_clarification(&self, question: &str, background: &[String]) {
-        self.inner.clarifications.lock().unwrap().push(ClarificationRequest {
+        self.clarifications.lock().unwrap().push(ClarificationRequest {
             question: crate::security::redact(question).into_owned(),
             background: background.iter().map(|s| crate::security::redact(s).into_owned()).collect() });
     }
     pub fn take_clarification(&self) -> Option<ClarificationRequest> {
-        self.inner.clarifications.lock().unwrap().drain(..).next()
+        self.clarifications.lock().unwrap().drain(..).next()
     }
     pub fn wait_handle(&self, handle: &str) -> Value { self.inner.jobs.wait(handle, self.deadline, &self.cancel) }
     pub fn approver(&self) -> Approver { self.approver.clone() }
@@ -572,10 +585,10 @@ impl Broker {
                 let (b64, mime) = p(args)?;
                 Ok(json!({"b64": b64, "mime": mime}))
             }
-            "context.list" => Ok(json!({"entries": self.inner.context.lock().unwrap().as_ref()
+            "context.list" => Ok(json!({"entries": self.context.lock().unwrap().as_ref()
                 .map(|c| serde_json::to_value(c.list()).unwrap_or(Value::Null)).unwrap_or(Value::Null)})),
             "context.prune" => {
-                let cm = self.inner.context.lock().unwrap().clone()
+                let cm = self.context.lock().unwrap().clone()
                     .ok_or_else(|| ToolError::new("context_unavailable", "no context manager attached"))?;
                 let ids: Vec<String> = args.get("turnIds").and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
