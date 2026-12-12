@@ -479,18 +479,19 @@ pub(super) fn run(
                         Broker::new(root.to_path_buf(), airlock::approver_from_policy(&cfg.hitl))
                             .with_boundary(cfg.boundary)
                             .with_policy(cfg.policy.clone());
-                    if let Err(e) = broker.attach_session(&store)
-                    {
-                        eprintln!("{e}");
-                        continue;
-                    }
                     let deadline = airlock::session::TurnClock::new(cfg.deadline_ms).deadline();
-                    let out = Sandbox::new(
+                    let out = match Sandbox::run_in_session(
                         broker.without_background().with_deadline(deadline),
-                        store.kv(),
+                        &store,
                         SandboxLimits::default(),
-                    )
-                    .run(arg);
+                        arg,
+                    ) {
+                        Ok(out) => out,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            continue;
+                        }
+                    };
                     for line in &out.ledger {
                         eprintln!("  {line}");
                     }

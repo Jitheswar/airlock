@@ -208,6 +208,20 @@ globalThis.tools = new Proxy(tools, {
 "#;
 
 impl Sandbox {
+    /// Standalone exec paths share the same session lock, read ledger and
+    /// once-per-exec checkpoint as the model loop.
+    pub fn run_in_session(broker: Broker, store: &crate::kv::SessionStore, limits: SandboxLimits, code: &str) -> crate::TResult<SandboxOutcome> {
+        let _run = store.lock_run()?;
+        broker.attach_session(store)?;
+        let checkpoint = Arc::new(crate::snapshots::Checkpoint::new(store, None));
+        let step = broker.with_checkpoint(checkpoint.clone());
+        let mut outcome = Self::new(step, store.kv(), limits).run(code);
+        if let Some(turn) = checkpoint.saved_turn() {
+            outcome.ledger.push(format!("[SNAPSHOT] airlock rewind {turn} --session {}", store.id));
+        }
+        Ok(outcome)
+    }
+
     pub fn new(broker: Broker, kv: DiskKv, limits: SandboxLimits) -> Self {
         Self { broker, kv, limits }
     }

@@ -302,12 +302,7 @@ impl Runner {
             signatures.push("Full access: shell runs as the user with network and no approval. Explicit file paths may leave the workspace. Rewind covers only eligible workspace files.".into());
         }
         let mut clock = TurnClock::new(self.deadline_ms);
-        let start_turn = events.iter().filter_map(|e| {
-            matches!(e.kind.as_str(), "snapshot" | "tool").then(|| e.data["turn"].as_u64()).flatten()
-        }).max().map_or_else(
-            || events.iter().filter(|e| e.kind == "tool").count() as u64,
-            |turn| turn.saturating_add(1),
-        );
+        let start_turn = crate::snapshots::next_turn(&events);
         let mut final_text = String::new();
         let mut signal = TurnSignal::Normal;
         let mut estimated_cost = Some(0.0);
@@ -434,14 +429,14 @@ impl Runner {
             }
             final_text = assistant.text_only();
             check_turn(turn, &clock)?;
-            if exec.is_some() { git_snapshot(&self.root, &self.store, turn)?; }
             self.store.append("assistant", json!({
                 "msg": assistant.to_value(), "usage": response.usage, "estimated_cost": response.estimated_cost,
             }))?;
             history.push(assistant);
             let Some((call_id, code)) = exec else { completed = true; break; };
             if let Some(obs) = &observer { obs(&TurnNotice::Message(final_text.clone())); }
-            let step = broker.clone().with_deadline(clock.deadline());
+            let checkpoint = crate::snapshots::Checkpoint::new(&self.store, Some(turn));
+            let step = broker.clone().with_deadline(clock.deadline()).with_checkpoint(std::sync::Arc::new(checkpoint));
             let mut outcome = Sandbox::new(step, kv.clone(), self.limits.clone()).run(&code);
             let status = clock.status(turn_no);
             outcome.status_line = Some(status.clone());
@@ -573,6 +568,9 @@ mod tests {
         assert!(!tree.is_empty());
         std::fs::write(root.join("a.txt"), "v2").unwrap();
         std::fs::write(root.join("b.txt"), "new").unwrap();
+        let active_job = store.lock_jobs(true).unwrap();
+        assert_eq!(git_rewind(root, &store, 0).unwrap_err().code, "session_busy");
+        drop(active_job);
         git_rewind(root, &store, 0).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v1");
         assert!(!root.join("b.txt").exists(), "file added after snapshot must be removed");
@@ -581,6 +579,7 @@ mod tests {
     fn runner_exec_loop_and_resume() {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
+        git_init(root);
         std::fs::write(root.join("hello.txt"), "world").unwrap();
         let store = SessionStore::open(root, "run1").unwrap();
         let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
@@ -596,6 +595,7 @@ mod tests {
         assert!(out.contains("done-loop"), "{out}");
         let evs = store.read_all().unwrap();
         assert!(evs.iter().any(|e| e.kind == "tool"));
+        assert!(evs.iter().all(|e| e.kind != "snapshot"));
         assert!(evs.iter().any(|e| e.kind == "user"));
         // resume: history rebuilds without error
         let hist = events_to_history(&evs);

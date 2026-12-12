@@ -483,10 +483,8 @@ fn run() -> anyhow::Result<()> {
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => SessionStore::create(&root)? };
             let broker = Broker::new(root.clone(), airlock::approver_from_policy(&cli.hitl))
                 .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
-            let _run = store.lock_run()?;
-            broker.attach_session(&store)?;
             let deadline = airlock::session::TurnClock::new(cfg.deadline_ms).deadline();
-            let mut out = Sandbox::new(broker.without_background().with_deadline(deadline), store.kv(), SandboxLimits::default()).run(code);
+            let mut out = Sandbox::run_in_session(broker.without_background().with_deadline(deadline), &store, SandboxLimits::default(), code)?;
             apply_exec_meter(&mut out, 1, cfg.deadline_ms, airlock::kv::CONTEXT_HIGH_WATER_CHARS);
             outln!("{}", serde_json::to_string_pretty(&airlock::session::render_ledger_value(&out))?);
             if out.error.is_some() { std::process::exit(2); }
@@ -527,8 +525,9 @@ fn run() -> anyhow::Result<()> {
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => SessionStore::create(&root)? };
             let approver = if cfg.hitl == "allow" { airlock::allow_approver() } else { airlock::deny_approver() };
             let broker = Broker::new(root, approver).with_boundary(cfg.boundary).with_policy(cfg.policy);
-            broker.attach_session(&store)?;
-            airlock::mcp::serve_stdio(move || (broker.clone(), store.kv(), SandboxLimits::default()))?;
+            airlock::mcp::serve_stdio(move |code| {
+                Sandbox::run_in_session(broker.clone(), &store, SandboxLimits::default(), code)
+            })?;
             Ok(())
         }
         Some(Cmd::Daemon { socket }) => {

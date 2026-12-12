@@ -5,6 +5,58 @@ use std::fs;
 use std::io::{self, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+
+pub(crate) fn next_turn(events: &[crate::kv::Event]) -> u64 {
+    events
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "snapshot" | "tool"))
+        .filter_map(|e| e.data["turn"].as_u64())
+        .max()
+        .map_or_else(
+            || events.iter().filter(|e| e.kind == "tool").count() as u64,
+            |turn| turn.saturating_add(1),
+        )
+}
+
+/// Shared by a single exec, including its subagent and any background work.
+/// Never stage a repository for a read-only script or a rejected approval.
+pub(crate) struct Checkpoint {
+    pub store: SessionStore,
+    turn: Option<u64>,
+    saved: OnceLock<TResult<Option<u64>>>,
+}
+
+impl Checkpoint {
+    pub fn new(store: &SessionStore, turn: Option<u64>) -> Self {
+        Self {
+            store: store.clone(),
+            turn,
+            saved: OnceLock::new(),
+        }
+    }
+
+    pub fn save(&self, root: &Path) -> TResult<()> {
+        self.saved
+            .get_or_init(|| {
+                let turn = match self.turn {
+                    Some(turn) => turn,
+                    None => next_turn(&self.store.read_all()?),
+                };
+                Ok(git_snapshot(root, &self.store, turn)?.map(|_| turn))
+            })
+            .clone()
+            .map(drop)
+    }
+
+    pub fn saved_turn(&self) -> Option<u64> {
+        self.saved
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .copied()
+            .flatten()
+    }
+}
 
 struct Repository {
     top: PathBuf,
@@ -57,6 +109,9 @@ impl Repository {
         let root = root
             .canonicalize()
             .map_err(|e| ToolError::new("git", format!("{}: {e}", root.display())))?;
+        if !root.ancestors().any(|path| path.join(".git").exists()) {
+            return Ok(None);
+        }
         let result = git(&root)
             .args(["rev-parse", "--show-prefix"])
             .output()
@@ -183,6 +238,7 @@ pub fn git_snapshot(root: &Path, store: &SessionStore, turn: u64) -> TResult<Opt
 
 pub fn git_rewind(root: &Path, store: &SessionStore, turn: u64) -> TResult<String> {
     let _run = store.lock_run()?;
+    let _jobs = store.lock_jobs(false)?;
     let tree = store
         .snapshots()?
         .remove(&turn)

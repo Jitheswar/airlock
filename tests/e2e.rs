@@ -365,6 +365,36 @@ fn network_enabled_shell_cannot_skip_host_approval() {
 }
 
 #[test]
+fn a_failed_exec_keeps_one_rewind_point_before_its_first_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(root).status().unwrap().success());
+    let session = airlock::kv::SessionStore::open(root, "changes").unwrap();
+    let exec = |code: &str| airlock_cli(root)
+        .args(["--hitl", "deny", "exec", code, "--session", "changes"]).output().unwrap();
+    std::fs::write(root.join("a"), "original").unwrap();
+    assert!(exec("text((await tools.fs.read({path:'a'})).content)").status.success());
+    assert!(!exec("await tools.sh.run('echo nope',{network:true})").status.success());
+    assert!(session.snapshots().unwrap().is_empty());
+
+    let result = exec(r#"
+        await tools.fs.write({path:"a", content:"modified"});
+        await tools.fs.write({path:"sub/new", content:"new"});
+        throw Error("stopped");
+    "#);
+    let out: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(out["error"]["message"], "stopped");
+    assert!(out["ledger"].to_string().contains("airlock rewind 0 --session changes"));
+    assert_eq!(session.snapshots().unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "modified");
+    assert!(root.join("sub/new").exists());
+    let rewind = airlock_cli(root).args(["rewind", "0", "--session", "changes"]).output().unwrap();
+    assert!(rewind.status.success(), "{rewind:?}");
+    assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "original");
+    assert!(!root.join("sub/new").exists());
+}
+
+#[test]
 fn rewind_preserves_session_and_real_index() {
     let root = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {

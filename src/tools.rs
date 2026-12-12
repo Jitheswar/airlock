@@ -234,13 +234,14 @@ pub struct Broker {
     cancel: crate::CancellationToken,
     subagents_allowed: bool,
     background_allowed: bool,
+    checkpoint: Option<Arc<crate::snapshots::Checkpoint>>,
 }
 
 impl Broker {
     pub fn new(root: PathBuf, approver: Approver) -> Self {
         let b = Self {
             approver, boundary: Boundary::Host, policy: Arc::new(PolicyConfig::default()), deadline: None,
-            cancel: Default::default(), subagents_allowed: true, background_allowed: true,
+            cancel: Default::default(), subagents_allowed: true, background_allowed: true, checkpoint: None,
             inner: Arc::new(Inner {
             workspace: Workspace::open(&root).map(Arc::new),
             root, tools: Mutex::new(BTreeMap::new()),
@@ -253,6 +254,9 @@ impl Broker {
         })};
         for t in builtin_tools() { b.register(t); }
         b
+    }
+    pub(crate) fn with_checkpoint(self, checkpoint: Arc<crate::snapshots::Checkpoint>) -> Self {
+        Self { checkpoint: Some(checkpoint), ..self }
     }
     pub fn with_boundary(self, boundary: Boundary) -> Self { Self { boundary, ..self } }
     pub fn with_policy(self, policy: PolicyConfig) -> Self {
@@ -467,14 +471,25 @@ impl Broker {
         }
         let is_mcp = self.inner.mcp.lock().unwrap().contains_key(&def.ns)
             || self.inner.loaders.lock().unwrap().contains_key(&def.ns);
-        if want_async {
-            if !self.background_allowed || (full != "sh.run" && !is_mcp) {
-                return Err(ToolError::new("async_unavailable", "this tool or execution mode does not support background jobs"));
+        if want_async && (!self.background_allowed || (full != "sh.run" && !is_mcp)) {
+            return Err(ToolError::new("async_unavailable", "this tool or execution mode does not support background jobs"));
+        }
+        if let Some(checkpoint) = &self.checkpoint {
+            if def.mutating || is_mcp {
+                checkpoint.save(self.inner.workspace.as_ref().map_err(Clone::clone)?.root())?;
+                self.ensure_active()?;
             }
+        }
+        if want_async {
+            // A job can outlive the run lock. Never rewind beneath an active writer.
+            let lock = self.checkpoint.as_ref().map(|c| c.store.lock_jobs(true)).transpose()?;
             let this = self.clone();
             let d = def.clone();
             let a = call_args.clone();
-            let handle = self.inner.jobs.spawn(move || this.finish_call(&d, &a).map_err(crate::security::clean_error))?;
+            let handle = self.inner.jobs.spawn(move || {
+                let _lock = lock;
+                this.finish_call(&d, &a).map_err(crate::security::clean_error)
+            })?;
             return Ok(json!({"handle": handle, "async": true, "status": "running",
                 "cmd": crate::security::redact(cmd), "hint": "await wait(handle) to block on the result"}));
         }

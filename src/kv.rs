@@ -204,10 +204,17 @@ impl SessionStore {
     pub fn kv(&self) -> DiskKv { DiskKv::at(self.file("kv")) }
 
     pub fn lock_run(&self) -> TResult<RunLock> {
-        let lock = self.file("run.lock");
+        self.lock("run.lock", false)
+    }
+    pub(crate) fn lock_jobs(&self, shared: bool) -> TResult<RunLock> {
+        self.lock("jobs.lock", shared)
+    }
+    fn lock(&self, name: &str, shared: bool) -> TResult<RunLock> {
+        let lock = self.file(name);
         let path = lock.path.as_path();
         let file = lock.open(true).map_err(|e| session_io(path, e))?;
-        match file.try_lock() {
+        let result = if shared { file.try_lock_shared() } else { file.try_lock() };
+        match result {
             Ok(()) => Ok(RunLock(file)),
             Err(fs::TryLockError::WouldBlock) => Err(ToolError::retry(
                 "session_busy", format!("session {} is in use; wait or start a new session", self.id),

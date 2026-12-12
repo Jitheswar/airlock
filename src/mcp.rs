@@ -6,9 +6,8 @@
 
 use crate::error::{ToolError, TResult};
 use crate::ir::SYSTEM_PROMPT_TOOL_DESC;
-use crate::kv::DiskKv;
-use crate::sandbox::{Sandbox, SandboxLimits, SandboxOutcome};
-use crate::tools::{Broker, McpClientDyn, ToolDef};
+use crate::sandbox::SandboxOutcome;
+use crate::tools::{McpClientDyn, ToolDef};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -406,7 +405,7 @@ pub fn render_outcome(out: &SandboxOutcome) -> String {
             m.get("mime").and_then(|v| v.as_str()).unwrap_or("?")));
     }
     for line in &out.ledger {
-        if line.starts_with("[DONE]") || line.starts_with("[ABORTED_ORPHAN]") || line.starts_with("[ERROR]") {
+        if line.starts_with("[DONE]") || line.starts_with("[ABORTED_ORPHAN]") || line.starts_with("[ERROR]") || line.starts_with("[SNAPSHOT]") {
             s.push('\n'); s.push_str(line);
         }
     }
@@ -430,11 +429,8 @@ pub fn outcome_to_mcp_content(out: &SandboxOutcome) -> Value {
     })
 }
 
-/// Serve the single `exec` tool over stdio until EOF. `make` builds a fresh
-/// (broker, kv, limits) per call so HITL/taint state is per-request clean
-/// unless the factory chooses to share.
-pub fn serve_stdio<F>(make: F) -> std::io::Result<()>
-where F: Fn() -> (Broker, DiskKv, SandboxLimits) {
+/// Serve the single `exec` tool over stdio until EOF.
+pub fn serve_stdio(run: impl Fn(&str) -> TResult<SandboxOutcome>) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::BufWriter::new(std::io::stdout());
     let mut reader = BufReader::new(stdin);
@@ -476,9 +472,11 @@ where F: Fn() -> (Broker, DiskKv, SandboxLimits) {
                 } else if let Err(error) = crate::schema::validate(&args, &crate::schema::exec_tool_schema()) {
                     Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":error.message}}))
                 } else {
-                    let (broker, kv, limits) = make();
-                    let out = Sandbox::new(broker, kv, limits).run(args["code"].as_str().expect("validated code"));
-                    Some(json!({"jsonrpc":"2.0","id":id,"result": outcome_to_mcp_content(&out)}))
+                    let result = match run(args["code"].as_str().expect("validated code")) {
+                        Ok(out) => outcome_to_mcp_content(&out),
+                        Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
+                    };
+                    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
                 }
             }
             _ => Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("method not found: {method}")}})),
