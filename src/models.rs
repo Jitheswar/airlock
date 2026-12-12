@@ -122,3 +122,74 @@ pub fn select(input: &str, providers: &[String], vault: &Vault) -> anyhow::Resul
     }
     Ok(candidate)
 }
+
+/// Return the provider and model without exposing custom URLs or credentials.
+pub fn active(providers: &[String], vault: &Vault) -> Option<(String, String)> {
+    if let Some(vendor) = super::subscription_for(providers, vault) {
+        let model = providers
+            .first()
+            .and_then(|spec| subscription_model(spec))
+            .unwrap_or("default");
+        return Some((format!("sub:{}", vendor.id()), model.into()));
+    }
+    let (info, model) = if let Some(spec) = providers.first() {
+        let (id, model) = split(spec);
+        (provider::provider_info(id)?, model)
+    } else {
+        (
+            provider::catalogue()
+                .into_iter()
+                .find(|info| provider_configured(vault, info.id))?,
+            "",
+        )
+    };
+    Some((
+        info.id.into(),
+        if model.is_empty() {
+            info.default_model
+        } else {
+            model
+        }
+        .into(),
+    ))
+}
+
+pub fn effort_choices(providers: &[String], vault: &Vault) -> Vec<String> {
+    let levels = active(providers, vault)
+        .map_or(&[][..], |(id, model)| airlock::effort::levels(&id, &model));
+    std::iter::once("auto")
+        .chain(levels.iter().map(|level| level.as_str()))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn effort(
+    input: &str,
+    providers: &[String],
+    vault: &Vault,
+) -> anyhow::Result<Option<airlock::ir::Effort>> {
+    if input == "auto" {
+        return Ok(None);
+    }
+    let level = airlock::ir::Effort::parse(input).ok_or_else(|| {
+        anyhow::anyhow!("Unknown effort {input}. Use /effort to see the available levels.")
+    })?;
+    let choices = effort_choices(providers, vault);
+    anyhow::ensure!(
+        choices.iter().any(|choice| choice == level.as_str()),
+        "Effort {input} is unavailable for the selected model. Choose {}.",
+        choices.join(", ")
+    );
+    Ok(Some(level))
+}
+
+pub fn reset_unsupported(cfg: &mut super::RunConfig, providers: &[String], vault: &Vault) -> bool {
+    if cfg
+        .effort
+        .is_some_and(|level| effort(level.as_str(), providers, vault).is_err())
+    {
+        cfg.effort = None;
+        return true;
+    }
+    false
+}

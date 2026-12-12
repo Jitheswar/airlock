@@ -37,7 +37,7 @@ test -z "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_BASE_URL" || exit 11
 if test "$*" = 'auth login --claudeai'; then exit 0; fi
 if test "$*" = 'auth status --json'; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
 test "$1" = --print || exit 12
-case "$*" in *"--model opus") ;; *) exit 14 ;; esac
+case "$*" in *"--model opus --effort max") ;; *) exit 14 ;; esac
 grep -q 'hello fixture' || exit 13
 echo '{"structured_output":{"action":"reply","content":"Subscription reply"}}'
 "#,
@@ -67,7 +67,7 @@ echo '{"structured_output":{"action":"reply","content":"Subscription reply"}}'
         .stdin
         .take()
         .unwrap()
-        .write_all(b"/login sub:claude\n/model opus\nhello fixture\n/quit\n")
+        .write_all(b"/login sub:claude\n/model opus\n/effort max\nhello fixture\n/quit\n")
         .unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success(), "{result:?}");
@@ -200,6 +200,9 @@ case "$*" in
 esac
 test "$1" = exec
 case "$*" in *"--ignore-user-config"*"--ephemeral"*"--sandbox read-only"*"--output-schema"*"--disable shell_tool"*) ;; *) exit 21 ;; esac
+if [ -n "$EXPECTED_EFFORT" ]; then
+    case "$*" in *"model_reasoning_effort=\"$EXPECTED_EFFORT\""*) ;; *) exit 24 ;; esac
+fi
 case "$*" in *"--model gpt-6.3-astra"*) reply="ChatGPT fixture" ;; *"--model"*) exit 22 ;; *) reply="ChatGPT default" ;; esac
 test -f response.json
 grep -q 'exec' response.json
@@ -255,7 +258,12 @@ printf '{"action":"reply","content":"%s"}\n' "$reply"
         );
     }
     let args = ["--provider", "sub:codex:gpt-6.3-astra", "test subscription"];
-    let out = airlock().args(args).output().unwrap();
+    let out = airlock()
+        .env("EXPECTED_EFFORT", "low")
+        .args(["--effort", "low"])
+        .args(args)
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
@@ -284,7 +292,7 @@ case "$*" in
     login) test "${CANCEL-}" != 1; touch "$HOME/signed-in"; exit 0 ;;
     "login --status") test -f "$HOME/signed-in"; exit 0 ;;
 esac
-case "$*" in *"--input-format stream-json"*"--output-format stream-json"*"--disable-slash-commands"*"--json-schema"*"--settings"*"--model gemini-4-neon-medium"*) ;; *) exit 31 ;; esac
+case "$*" in *"--input-format stream-json"*"--output-format stream-json"*"--disable-slash-commands"*"--json-schema"*"--settings"*"--model gemini-4-neon-medium --effort xhigh"*) ;; *) exit 31 ;; esac
 case "$*" in *"--dangerously-skip-permissions"*|*"read the marker"*) exit 32 ;; esac
 for deny in 'read_file(*)' 'write_file(*)' 'command(*)' 'mcp(*)' 'read_url(*)'; do
     case "$*" in *"$deny"*) ;; *) exit 33 ;; esac
@@ -331,6 +339,8 @@ esac
     let args = [
         "--provider",
         "sub:gemini:gemini-4-neon-medium",
+        "--effort",
+        "xhigh",
         "read the marker",
     ];
     let out = airlock().args(args).output().unwrap();
@@ -343,5 +353,29 @@ esac
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         "Gemini fixture"
+    );
+}
+
+#[test]
+fn unsupported_effort_is_rejected_before_launching_a_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_airlock"))
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("PATH", dir.path())
+        .args([
+            "--provider",
+            "sub:gemini:gemini-4-hydrogen-medium",
+            "--effort",
+            "max",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("auto, low, medium, high, xhigh"),
+        "{stderr}"
     );
 }

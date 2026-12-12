@@ -88,6 +88,12 @@ Use `/model` or `/models` to choose a model. Type a model name to filter the pic
 
 Subscription CLIs receive a text transcript in a temporary directory with native workspace tools restricted. They return a reply or request one Airlock `exec` call. Airlock handles approvals, workspace policy, snapshots, context pruning and the turn limit, just as it does for API sessions.
 
+### Reasoning effort
+
+Use `/effort` to see levels for the current model. Set one with `/effort low`, or restore automatic selection with `/effort auto`. In scripts, use `airlock --provider sub:claude:opus --effort medium "Review this diff"`. An unsupported manual choice fails before a request. Switching to a model that cannot use the pinned level resets it to auto.
+
+The available levels range from `low` through `medium`, `high`, `xhigh` and `max`, depending on the model. For the Gemini 2.5 API, Airlock maps low, medium and high to budgets of 512, 2,048 and 6,144 thinking tokens respectively. Newer Gemini models use named levels.
+
 ## Sessions and controls
 
 Airlock opens the full-screen session in an interactive terminal and resumes the latest workspace session by default. Pass `--new` for a fresh session or `--root ./project` to work in a different directory. Sessions are stored under `.airlock/sessions/`.

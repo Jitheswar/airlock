@@ -317,7 +317,8 @@ fn compile_anthropic(msgs: &[Msg], opts: &CompileOpts) -> Value {
             ThinkingMode::Adaptive => {
                 out["thinking"] = json!({"type": "adaptive"});
                 if opts.caps.supports_per_message_effort {
-                    out["output_config"] = json!({"effort": effort.as_str()});
+                    let level = crate::effort::supported("anthropic", &opts.model, effort, Effort::Max);
+                    out["output_config"] = json!({"effort": level.as_str()});
                 }
             }
             ThinkingMode::Off => { out["thinking"] = json!({"type": "disabled"}); }
@@ -486,7 +487,7 @@ fn compile_responses(msgs: &[Msg], opts: &CompileOpts) -> Value {
         }],
     });
     if opts.caps.supports_adaptive_thinking {
-        let effort = opts.caps.safe_effort(opts.thinking_mode, opts.effort).min(Effort::XHigh);
+        let effort = crate::effort::supported("openai", &opts.model, opts.caps.safe_effort(opts.thinking_mode, opts.effort), Effort::XHigh);
         body["reasoning"] = json!({"effort": if opts.thinking_mode == ThinkingMode::Off { "low" } else { effort.as_str() }});
     }
     if opts.caps.supports_speed && opts.speed == Speed::Fast {
@@ -522,14 +523,30 @@ fn compile_gemini(msgs: &[Msg], opts: &CompileOpts) -> Value {
         }
         contents.push(json!({"role":role,"parts":parts}));
     }
-    let think_budget = match opts.caps.safe_thinking(opts.thinking_mode) {
-        Some(ThinkingMode::Off) => 0, Some(_) => -1, None => 0,
+    let level = crate::effort::supported("gemini", &opts.model, opts.effort, Effort::High);
+    let off = opts.caps.safe_thinking(opts.thinking_mode) == Some(ThinkingMode::Off);
+    let thinking = if opts.model.starts_with("gemini-3") || opts.model.starts_with("gemini-4") {
+        let level = if off { Effort::Low } else { level };
+        json!({"thinkingLevel": level.as_str().to_ascii_uppercase()})
+    } else if opts.model.starts_with("gemini-2.5-") {
+        // Stay below maxOutputTokens to leave room for the answer. Pro
+        // requires at least 128 thinking tokens even at its minimum setting.
+        let budget = match (off, level) {
+            (true, _) if opts.model.starts_with("gemini-2.5-pro") => 128,
+            (true, _) => 0,
+            (_, Effort::Low) => 512,
+            (_, Effort::Medium) => 2048,
+            _ => 6144,
+        };
+        json!({"thinkingBudget": budget})
+    } else {
+        json!({"thinkingBudget": if off { 0 } else { -1 }})
     };
     json!({
         "systemInstruction": {"parts":[{"text": format!("{sys}\n{prefix}")}]},
         "contents": contents,
         "tools": [{"functionDeclarations":[{"name":"exec","description":SYSTEM_PROMPT_TOOL_DESC,"parameters":crate::schema::exec_tool_schema()}]}],
-        "generationConfig": {"maxOutputTokens": opts.max_tokens, "thinkingConfig": {"thinkingBudget": think_budget}},
+        "generationConfig": {"maxOutputTokens": opts.max_tokens, "thinkingConfig": thinking},
     })
 }
 
@@ -719,6 +736,18 @@ mod tests {
         let g = json!({"candidates":[{"content":{"parts":[{"text":"x"},{"functionCall":{"name":"exec","args":{"code":"text(2)"},"id":"g1"}}]}}]});
         let m2 = parse_response(WireKind::Gemini, &g).unwrap();
         assert_eq!(extract_exec_code(&m2).unwrap().unwrap().1, "text(2)");
+    }
+
+    #[test]
+    fn native_effort_fields_are_specific_to_the_model() {
+        let msgs = vec![Msg::user("hi")];
+        let wire = |kind, id: &str, effort| compile(kind, &msgs, &CompileOpts {
+            model: id.into(), effort, ..Default::default()
+        });
+        assert_eq!(wire(WireKind::OpenAiResponses, "gpt-6-sol", Effort::Max)["reasoning"]["effort"], "max");
+        assert_eq!(wire(WireKind::Anthropic, "claude-opus-4-6", Effort::XHigh)["output_config"]["effort"], "high");
+        assert_eq!(wire(WireKind::Gemini, "gemini-2.5-flash", Effort::Low)["generationConfig"]["thinkingConfig"], json!({"thinkingBudget":512}));
+        assert_eq!(wire(WireKind::Gemini, "gemini-4-neon", Effort::XHigh)["generationConfig"]["thinkingConfig"], json!({"thinkingLevel":"XHIGH"}));
     }
 
     #[test]

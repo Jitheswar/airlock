@@ -5,6 +5,7 @@
 //! validation, CaMeL taint + HITL, disk-KV spill, restorable masking, git
 //! snapshots, and provider-agnostic IR compilation with 429 failover.
 
+pub mod effort;
 pub mod error;
 pub mod ir;
 pub mod kv;

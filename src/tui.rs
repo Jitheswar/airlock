@@ -526,11 +526,7 @@ fn leave_terminal() -> std::io::Result<()> {
 }
 
 fn model_label(providers: &[String], vault: &Vault, cfg: &RunConfig) -> String {
-    let label = repl::status_label(providers, vault, &cfg.profiles);
-    match (label.rsplit_once(" • "), cfg.effort) {
-        (Some((name, _)), Some(effort)) => format!("{name} • {}", effort.as_str()),
-        _ => label,
-    }
+    repl::status_label(providers, vault, &cfg.profiles, cfg.effort)
 }
 
 pub(super) fn run(
@@ -725,6 +721,9 @@ fn event_loop(
                         {
                             Ok(_) => {
                                 models::activate_login(&mut providers, &provider);
+                                if models::reset_unsupported(&mut cfg, &providers, vault) {
+                                    screen.message("Effort", "Reset to auto for this model");
+                                }
                                 screen.allowed.clear();
                                 screen.message("Login", format!("Saved credential for {provider}"));
                                 model = model_label(&providers, vault, &cfg);
@@ -845,9 +844,7 @@ impl Workspace<'_> {
                 "/tier" => ["auto", "heavy", "workhorse", "bulk"]
                     .map(String::from)
                     .to_vec(),
-                "/effort" => ["auto", "low", "medium", "high", "xhigh", "max"]
-                    .map(String::from)
-                    .to_vec(),
+                "/effort" => models::effort_choices(self.providers, self.vault),
                 "/resume" => airlock::kv::list_sessions(self.root)?,
                 "/rewind" => {
                     let mut turns: Vec<_> = self
@@ -864,6 +861,17 @@ impl Workspace<'_> {
                 _ => Vec::new(),
             };
             if !options.is_empty() {
+                if cmd == "/effort" {
+                    if options.len() == 1 {
+                        screen.message(
+                            "Effort",
+                            "This model manages its own effort. Use /model to switch.",
+                        );
+                        return Ok(());
+                    }
+                    let current = self.cfg.effort.map_or("auto", |level| level.as_str());
+                    screen.selected = options.iter().position(|opt| opt == current).unwrap_or(0);
+                }
                 screen.picker = Some(Picker {
                     command: cmd.to_owned(),
                     options,
@@ -875,6 +883,9 @@ impl Workspace<'_> {
             "/model" => {
                 let spec = models::select(arg, self.providers, self.vault)?;
                 *self.providers = vec![spec];
+                if models::reset_unsupported(self.cfg, self.providers, self.vault) {
+                    screen.message("Effort", "Reset to auto for this model");
+                }
                 screen.allowed.clear();
                 screen.message("Model", model_label(self.providers, self.vault, self.cfg));
             }
@@ -893,14 +904,7 @@ impl Workspace<'_> {
                 screen.message("Tier", arg);
             }
             "/effort" => {
-                self.cfg.effort = if arg == "auto" {
-                    None
-                } else {
-                    Some(
-                        airlock::ir::Effort::parse(arg)
-                            .ok_or_else(|| anyhow::anyhow!("Unknown effort {arg}"))?,
-                    )
-                };
+                self.cfg.effort = models::effort(arg, self.providers, self.vault)?;
                 screen.message("Effort", arg);
             }
             "/resume" if arg.is_empty() => screen.message("Sessions", "No saved sessions"),

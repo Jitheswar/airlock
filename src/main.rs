@@ -48,6 +48,9 @@ struct Cli {
     /// provider[:model] — repeatable chain with automatic 429 failover
     #[arg(long = "provider", global = true)]
     providers: Vec<String>,
+    /// Reasoning effort for the selected model
+    #[arg(long, global = true, value_parser = ["auto", "low", "medium", "high", "xhigh", "max"])]
+    effort: Option<String>,
     /// Start a fresh session instead of continuing the most recent one
     #[arg(long = "new")]
     new_session: bool,
@@ -131,9 +134,6 @@ enum Cmd {
         /// Ablation: prompt profile override (minimal|guided)
         #[arg(long)]
         prompt_profile: Option<String>,
-        /// Ablation: effort override (low|medium|high)
-        #[arg(long)]
-        effort: Option<String>,
         /// Ablation: thinking override (adaptive|off)
         #[arg(long)]
         thinking: Option<String>,
@@ -356,7 +356,7 @@ fn build_run_config(root: &Path, cli: &Cli) -> anyhow::Result<RunConfig> {
         deadline_ms: cli.deadline_secs.saturating_mul(1000),
         boundary: cli.boundary,
         tier: cli.tier,
-        effort: None,
+        effort: cli.effort.as_deref().and_then(airlock::ir::Effort::parse),
         stream: false,
         speed: cli.speed,
         policy: airlock::policy::load_policy(root, &trust)?,
@@ -607,6 +607,9 @@ fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt:
 
 #[allow(clippy::too_many_arguments)]
 fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver) -> anyhow::Result<String> {
+    if let Some(level) = cfg.effort {
+        models::effort(level.as_str(), providers, vault)?;
+    }
     let chain = if let Some(vendor) = subscription_for(providers, vault) {
         anyhow::ensure!(providers.len() <= 1, "Subscription sessions use one provider. Remove the extra --provider.");
         let model = providers.first().and_then(|s| models::subscription_model(s));
@@ -622,18 +625,14 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
     if cfg.speed != Speed::Standard && !caps.supports_speed {
         anyhow::bail!("the selected provider does not support --speed fast");
     }
-    let mut routing = airlock::routing::RoutingPolicy::for_profile(
+    let routing = airlock::routing::RoutingPolicy::for_profile(
         profile.prompt_profile, profile.default_effort, caps.may_switch_effort(), cfg.tier, cfg.speed,
     );
-    if let Some(effort) = cfg.effort {
-        routing.base_effort = effort;
-        routing.cache_safe_effort_switch = false;
-    }
     let steering = session_steering(&store);
     let runner = Runner {
         root: root.to_path_buf(), store, broker, chain,
         limits: SandboxLimits::default(), max_turns,
-        deadline_ms: cfg.deadline_ms, ablation: airlock::profiles::Ablation::default(),
+        deadline_ms: cfg.deadline_ms, ablation: airlock::profiles::Ablation { effort: cfg.effort, ..Default::default() },
         routing, steering, boundary: cfg.boundary, policy: cfg.policy.clone(),
     };
     runner.run_prompt_with_stream(prompt, observer, cfg.stream).map_err(|e| anyhow::anyhow!(e))
@@ -663,17 +662,17 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
     use airlock::bench::{aggregate, analyze_events, parse_events_file, replay, ReplayOpts};
     use airlock::profiles::{Ablation, PromptProfile};
     let (session_opt, events_opt, all, live, check, as_json, bench_model,
-         prompt_profile, effort_s, thinking_s, no_subagents, keep_copy, compare) = match &cli.cmd {
+         prompt_profile, thinking_s, no_subagents, keep_copy, compare) = match &cli.cmd {
         Some(Cmd::Bench { session, events, all, live, check, json, bench_model,
-                          prompt_profile, effort, thinking, no_subagents, keep_copy, compare_profiles }) =>
+                          prompt_profile, thinking, no_subagents, keep_copy, compare_profiles }) =>
             (session.clone(), events.clone(), *all, *live, check.clone(), *json, bench_model.clone(),
-             prompt_profile.clone(), effort.clone(), thinking.clone(), *no_subagents, *keep_copy, *compare_profiles),
+             prompt_profile.clone(), thinking.clone(), *no_subagents, *keep_copy, *compare_profiles),
         _ => unreachable!(),
     };
     let cfg = build_run_config(root, cli)?;
     let live = live || compare;
     if compare && prompt_profile.is_some() { anyhow::bail!("--compare-profiles chooses both prompt profiles; omit --prompt-profile"); }
-    if !live && (prompt_profile.is_some() || effort_s.is_some() || thinking_s.is_some() || no_subagents || keep_copy) {
+    if !live && (prompt_profile.is_some() || cfg.effort.is_some() || thinking_s.is_some() || no_subagents || keep_copy) {
         anyhow::bail!("profile overrides and --keep-copy require --live or --compare-profiles");
     }
     // Single-variable ablation flags.
@@ -682,10 +681,7 @@ fn bench_cmd(root: &Path, cli: &Cli, vault: &Vault) -> anyhow::Result<()> {
         ablation.prompt_profile = Some(PromptProfile::parse(v)
             .ok_or_else(|| anyhow::anyhow!("--prompt-profile {v:?}: expected minimal|guided"))?);
     }
-    if let Some(v) = &effort_s {
-        ablation.effort = Some(airlock::ir::Effort::parse(v)
-            .ok_or_else(|| anyhow::anyhow!("--effort {v:?}: expected low|medium|high"))?);
-    }
+    ablation.effort = cfg.effort;
     if let Some(v) = &thinking_s {
         ablation.thinking_mode = Some(airlock::ir::ThinkingMode::parse(v)
             .ok_or_else(|| anyhow::anyhow!("--thinking {v:?}: expected adaptive|off"))?);

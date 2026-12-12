@@ -421,6 +421,16 @@ impl Subscription {
         if let Some(model) = &self.model {
             cmd.args(["--model", model]);
         }
+        if let Some(level) = opts.effort_override {
+            match self.vendor {
+                Vendor::Claude | Vendor::Gemini => {
+                    cmd.args(["--effort", level.as_str()]);
+                }
+                Vendor::Codex => {
+                    cmd.arg("-c").arg(format!("model_reasoning_effort={:?}", level.as_str()));
+                }
+            }
+        }
         if self.vendor == Vendor::Codex {
             cmd.arg("-");
         }

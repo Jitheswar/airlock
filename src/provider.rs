@@ -52,8 +52,7 @@ pub fn capabilities_for(provider: &str, model: &str) -> ProviderCapabilities {
     let m = model.to_ascii_lowercase();
     match provider {
         "anthropic" => {
-            let frontier = m.contains("4.7") || m.contains("claude-5") || m.contains("opus-5")
-                || m.contains("sonnet-5") || m.contains("claude-4.7");
+            let frontier = !crate::effort::levels(provider, &m).is_empty();
             if frontier { ProviderCapabilities::claude_frontier() } else { ProviderCapabilities::none() }
         }
         "openai" => {

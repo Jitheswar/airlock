@@ -1,10 +1,8 @@
 use super::{
-    bold, dim, ensure_provider_interactive, login, open_default_session, paint, print_notice,
-    provider_configured, run_turns_observed, models, session_steering,
-    subscription_for, Broker, RunConfig, Sandbox, SandboxLimits, SessionStore, TrustState, Vault,
-    MAX_TURNS,
+    bold, dim, ensure_provider_interactive, login, models, open_default_session, paint,
+    print_notice, run_turns_observed, session_steering, Broker, RunConfig, Sandbox, SandboxLimits,
+    SessionStore, TrustState, Vault, MAX_TURNS,
 };
-use airlock::provider;
 use airlock::session::git_rewind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,38 +34,27 @@ pub(super) fn status_label(
     providers: &[String],
     vault: &Vault,
     profiles: &airlock::profiles::Profiles,
+    pinned: Option<airlock::ir::Effort>,
 ) -> String {
-    if let Some(vendor) = subscription_for(providers, vault) {
-        let cli = vendor.id();
-        if let Some(model) = providers.first().and_then(|s| models::subscription_model(s)) {
-            return format!("{model} · {cli} subscription");
-        }
-        return format!("{cli} subscription");
-    }
-    let model = if providers.is_empty() {
-        provider::catalogue()
-            .iter()
-            .find(|p| provider_configured(vault, p.id))
-            .map(|p| p.default_model.to_string())
-            .unwrap_or_default()
-    } else {
-        let spec = &providers[0];
-        let pid = spec.split(':').next().unwrap_or("");
-        spec.split(':')
-            .nth(1)
-            .filter(|x| !x.is_empty())
-            .map(|x| x.to_string())
-            .unwrap_or_else(|| {
-                provider::provider_info(pid)
-                    .map(|i| i.default_model.to_string())
-                    .unwrap_or_else(|| pid.to_string())
-            })
-    };
-    if model.is_empty() {
+    let Some((provider, model)) = models::active(providers, vault) else {
         return "airlock".into();
+    };
+    if let Some(cli) = provider.strip_prefix("sub:") {
+        let name = if model == "default" {
+            format!("{cli} subscription")
+        } else {
+            format!("{model} · {cli} subscription")
+        };
+        return format!(
+            "{name} • {}",
+            pinned.map_or("auto", |effort| effort.as_str())
+        );
     }
-    let effort = profiles.resolve(&model).default_effort.as_str();
-    format!("{model} • {effort}")
+    if airlock::effort::levels(&provider, &model).is_empty() {
+        return model;
+    }
+    let effort = pinned.unwrap_or_else(|| profiles.resolve(&model).default_effort);
+    format!("{model} • {}", effort.as_str())
 }
 
 const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
@@ -80,7 +67,11 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/rewind <turn>",
         "undo workspace to a turn snapshot",
     ),
-    ("access", "/access [host|full]", "show or switch access for this process"),
+    (
+        "access",
+        "/access [host|full]",
+        "show or switch access for this process",
+    ),
     ("status", "/status", "git status"),
     ("diff", "/diff", "git diffstat"),
     (
@@ -93,7 +84,16 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/model [provider[:model]]",
         "list or switch models for connected providers",
     ),
-    ("login", "/login [provider]", "sign in with a subscription or save an API key"),
+    (
+        "effort",
+        "/effort [level]",
+        "show or change reasoning effort for the active model",
+    ),
+    (
+        "login",
+        "/login [provider]",
+        "sign in with a subscription or save an API key",
+    ),
     ("update", "/update", "update airlock to the latest version"),
     ("exec", "/exec <code>", "run sandbox JS directly, no LLM"),
     (
@@ -123,13 +123,15 @@ fn print_slash_help() {
 
 struct SlashHelper {
     root: PathBuf,
+    providers: Vec<String>,
 }
 
-fn completion_items(root: &Path, cmd: &str) -> Vec<String> {
+fn completion_items(root: &Path, providers: &[String], cmd: &str) -> Vec<String> {
     match cmd {
         "login" => login::choices(),
-        "model" | "models" => models::choices(&[], &Vault::new(Vault::default_dir()), false),
+        "model" | "models" => models::choices(providers, &Vault::new(Vault::default_dir()), false),
         "access" => vec!["host".into(), "full".into()],
+        "effort" => models::effort_choices(providers, &Vault::new(Vault::default_dir())),
         "resume" => airlock::kv::list_sessions(root).unwrap_or_else(|e| {
             eprintln!("{e}");
             Vec::new()
@@ -147,7 +149,7 @@ impl rustyline::completion::Completer for SlashHelper {
         _ctx: &rustyline::Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
         let upto = &line[..pos.min(line.len())];
-        Ok(slash_complete(&self.root, upto))
+        Ok(slash_complete(&self.root, &self.providers, upto))
     }
 }
 
@@ -155,7 +157,11 @@ impl rustyline::completion::Completer for SlashHelper {
 /// `/` + fragment completes command names; after a space, completes
 /// that command's argument (providers for /model|/login, sessions
 /// for /resume). Returns (replacement_start, candidates).
-fn slash_complete(root: &Path, upto: &str) -> (usize, Vec<rustyline::completion::Pair>) {
+fn slash_complete(
+    root: &Path,
+    providers: &[String],
+    upto: &str,
+) -> (usize, Vec<rustyline::completion::Pair>) {
     use rustyline::completion::Pair;
     let Some(rest) = upto.strip_prefix('/') else {
         return (upto.len(), Vec::new());
@@ -173,10 +179,13 @@ fn slash_complete(root: &Path, upto: &str) -> (usize, Vec<rustyline::completion:
     }
     let (cmd, frag) = rest.split_once(' ').unwrap();
     let start = upto.len() - frag.len();
-    let items: Vec<String> = completion_items(root, cmd);
+    let items: Vec<String> = completion_items(root, providers, cmd);
     let cands = items
         .into_iter()
-        .filter(|i| i.starts_with(frag) || (matches!(cmd, "model" | "models") && models::split(i).1.starts_with(frag)))
+        .filter(|i| {
+            i.starts_with(frag)
+                || (matches!(cmd, "model" | "models") && models::split(i).1.starts_with(frag))
+        })
         .map(|i| Pair {
             display: i.clone(),
             replacement: i,
@@ -212,6 +221,7 @@ pub(super) fn run(
         .build();
     let mut editor = rustyline::Editor::<SlashHelper, _>::with_config(config)?;
     editor.set_helper(Some(SlashHelper {
+        providers: vec![],
         root: root.to_path_buf(),
     }));
     let mut history_enabled = interactive;
@@ -239,9 +249,19 @@ pub(super) fn run(
         } else if !input.is_empty() {
             "… ".into()
         } else {
-            let badge = if cfg.boundary == super::Boundary::FullAccess { "FULL ACCESS · " } else { "" };
-            format!("{badge}{} › ", status_label(&providers, vault, &cfg.profiles))
+            let badge = if cfg.boundary == super::Boundary::FullAccess {
+                "FULL ACCESS · "
+            } else {
+                ""
+            };
+            format!(
+                "{badge}{} › ",
+                status_label(&providers, vault, &cfg.profiles, cfg.effort)
+            )
         };
+        if let Some(helper) = editor.helper_mut() {
+            helper.providers.clone_from(&providers);
+        }
         let line = match editor.readline(&prompt) {
             Ok(line) => line,
             Err(ReadlineError::Eof) => return Ok(()),
@@ -310,17 +330,34 @@ pub(super) fn run(
                     }
                     Err(e) => outln!("resume failed: {e}"),
                 },
-                "access" if arg.is_empty() => outln!("Access {} · /access host or /access full", cfg.boundary.as_str()),
+                "access" if arg.is_empty() => outln!(
+                    "Access {} · /access host or /access full",
+                    cfg.boundary.as_str()
+                ),
                 "access" => match cfg.access(arg) {
                     Ok(message) => outln!("{message}"),
                     Err(error) => eprintln!("{error}"),
                 },
                 "providers" => login::print(vault),
+                "effort" if arg.is_empty() => {
+                    outln!(
+                        "Effort {} · available {}",
+                        cfg.effort.map_or("auto", |e| e.as_str()),
+                        models::effort_choices(&providers, vault).join(", ")
+                    );
+                }
+                "effort" => match models::effort(arg, &providers, vault) {
+                    Ok(level) => {
+                        cfg.effort = level;
+                        outln!("Effort → {}", level.map_or("auto", |e| e.as_str()));
+                    }
+                    Err(error) => eprintln!("{error}"),
+                },
                 "model" | "models" => {
                     if arg.is_empty() {
                         outln!(
                             "Current model {}",
-                            status_label(&providers, vault, &cfg.profiles)
+                            status_label(&providers, vault, &cfg.profiles, cfg.effort)
                         );
                         models::print(&providers, vault, false);
                         outln!("Use /model <provider>:<model> to switch.");
@@ -328,7 +365,13 @@ pub(super) fn run(
                         match models::select(arg, &providers, vault) {
                             Ok(spec) => {
                                 providers = vec![spec];
-                                outln!("Model → {}", status_label(&providers, vault, &cfg.profiles));
+                                if models::reset_unsupported(&mut cfg, &providers, vault) {
+                                    outln!("Effort → auto");
+                                }
+                                outln!(
+                                    "Model → {}",
+                                    status_label(&providers, vault, &cfg.profiles, cfg.effort)
+                                );
                             }
                             Err(error) => eprintln!("{error}"),
                         }
@@ -347,7 +390,12 @@ pub(super) fn run(
                 },
                 "login" => match login::choose(vault, arg) {
                     Ok(Some(id)) => match login::connect(vault, &id) {
-                        Ok(()) => models::activate_login(&mut providers, &id),
+                        Ok(()) => {
+                            models::activate_login(&mut providers, &id);
+                            if models::reset_unsupported(&mut cfg, &providers, vault) {
+                                outln!("Effort → auto");
+                            }
+                        }
                         Err(error) => eprintln!("{error}"),
                     },
                     Ok(None) => {}
@@ -454,7 +502,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".airlock/sessions/aaa-one")).unwrap();
         std::fs::create_dir_all(dir.join(".airlock/sessions/bbb-two")).unwrap();
         // bare "/" lists every command with descriptions
-        let (start, cands) = super::slash_complete(&dir, "/");
+        let (start, cands) = super::slash_complete(&dir, &[], "/");
         assert_eq!(start, 1);
         assert_eq!(cands.len(), super::SLASH_COMMANDS.len());
         assert!(
@@ -465,19 +513,19 @@ mod tests {
             cands.iter().map(|c| c.display.clone()).collect::<Vec<_>>()
         );
         // prefix narrows
-        let (_, cands) = super::slash_complete(&dir, "/mo");
+        let (_, cands) = super::slash_complete(&dir, &[], "/mo");
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].replacement, "model");
         // provider args
-        let (start, cands) = super::slash_complete(&dir, "/login an");
+        let (start, cands) = super::slash_complete(&dir, &[], "/login an");
         assert_eq!(start, 7);
         assert!(cands.iter().any(|c| c.replacement == "anthropic"));
         // session args
-        let (_, cands) = super::slash_complete(&dir, "/resume bbb");
+        let (_, cands) = super::slash_complete(&dir, &[], "/resume bbb");
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].replacement, "bbb-two");
         // non-slash lines complete nothing
-        let (_, cands) = super::slash_complete(&dir, "hello");
+        let (_, cands) = super::slash_complete(&dir, &[], "hello");
         assert!(cands.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -488,7 +536,10 @@ mod tests {
             super::super::subscription_of_spec("sub:claude"),
             Some(crate::Vendor::Claude)
         );
-        assert_eq!(super::super::subscription_of_spec("sub:codex"), Some(crate::Vendor::Codex));
+        assert_eq!(
+            super::super::subscription_of_spec("sub:codex"),
+            Some(crate::Vendor::Codex)
+        );
         assert_eq!(super::super::subscription_of_spec("sub:opencode"), None);
         assert_eq!(super::super::subscription_of_spec("sub:nope"), None);
         assert_eq!(super::super::subscription_of_spec("anthropic"), None);
@@ -499,14 +550,14 @@ mod tests {
         let dir = std::env::temp_dir().join("airlock-sub-status");
         let vault = crate::provider::Vault::new(dir);
         let profiles = airlock::profiles::Profiles::empty();
-        let label = super::status_label(&["sub:claude".into()], &vault, &profiles);
-        assert_eq!(label, "claude subscription");
+        let label = super::status_label(&["sub:claude".into()], &vault, &profiles, None);
+        assert_eq!(label, "claude subscription • auto");
         // explicit sub spec resolves regardless of PATH; API spec does not
         assert_eq!(
-            super::subscription_for(&["sub:claude".into()], &vault),
+            crate::subscription_for(&["sub:claude".into()], &vault),
             Some(crate::Vendor::Claude)
         );
-        assert_eq!(super::subscription_for(&["anthropic".into()], &vault), None);
+        assert_eq!(crate::subscription_for(&["anthropic".into()], &vault), None);
     }
 
     #[test]
@@ -521,16 +572,26 @@ mod tests {
         let vault = crate::provider::Vault::new(dir);
         let profiles = airlock::profiles::Profiles::empty();
         assert_eq!(
-            super::status_label(&["anthropic:claude-sonnet-4-5".into()], &vault, &profiles),
-            "claude-sonnet-4-5 • medium"
+            super::status_label(
+                &["anthropic:claude-sonnet-4-5".into()],
+                &vault,
+                &profiles,
+                None
+            ),
+            "claude-sonnet-4-5"
         );
         assert_eq!(
-            super::status_label(&["anthropic:claude-haiku-4-5".into()], &vault, &profiles),
-            "claude-haiku-4-5 • low",
-            "small tier resolves to low effort"
+            super::status_label(
+                &["anthropic:claude-haiku-4-5".into()],
+                &vault,
+                &profiles,
+                None
+            ),
+            "claude-haiku-4-5",
+            "models without an effort control should never display one"
         );
         assert_eq!(
-            super::status_label(&["openai".into()], &vault, &profiles),
+            super::status_label(&["openai".into()], &vault, &profiles, None),
             "gpt-5 • medium",
             "bare provider uses its default model"
         );
