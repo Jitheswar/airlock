@@ -315,6 +315,78 @@ pub(crate) fn write_at(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) enum ProtectedKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn collect_protected(dir: &Dir) -> io::Result<Vec<(PathBuf, ProtectedKind)>> {
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    collect_protected_at(dir, Path::new(""), 0, &mut seen, &mut out)?;
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_protected_at(
+    dir: &Dir,
+    prefix: &Path,
+    depth: usize,
+    seen: &mut usize,
+    out: &mut Vec<(PathBuf, ProtectedKind)>,
+) -> io::Result<()> {
+    if depth > 64 {
+        return Err(io::Error::other("workspace depth limit exceeded"));
+    }
+    for entry in dir.entries()? {
+        *seen += 1;
+        if *seen > 50_000 {
+            return Err(io::Error::other("workspace entry limit exceeded"));
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let rel = prefix.join(&name);
+        let kind = entry.file_type()?;
+        if protected(&name) {
+            if kind.is_dir() {
+                out.push((rel, ProtectedKind::Dir));
+            } else if kind.is_file() {
+                out.push((rel, ProtectedKind::File));
+            } else {
+                out.push((rel, ProtectedKind::Symlink));
+            }
+            continue;
+        }
+        if kind.is_dir() {
+            let child = dir.open_dir_nofollow(&name)?;
+            collect_protected_at(&child, &rel, depth + 1, seen, out)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_readonly_regular(dir: &Dir, name: &str) -> io::Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    match dir.open_with(name, &options) {
+        Ok(file) => {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "policy file must be a regular file",
+                ));
+            }
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 const PROTECTED_NAMES: &[&str] = &[
     ".git",
     ".airlock",

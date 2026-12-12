@@ -443,24 +443,40 @@ impl Broker {
         let cmd = call_args["cmd"].as_str().unwrap_or("");
         let boundary = self.boundary;
         let network = full == "sh.run" && call_args.get("network").and_then(Value::as_bool) == Some(true);
+        let policy_edit = matches!(full.as_str(), "fs.write" | "fs.edit")
+            && call_args.get("path").and_then(Value::as_str).is_some_and(|p| {
+                self.inner.workspace.as_ref().is_ok_and(|ws| {
+                    ws.relative(p).is_ok_and(|rel| {
+                        rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            n.eq_ignore_ascii_case(".harness.toml") || n.eq_ignore_ascii_case("agents.md")
+                        })
+                    })
+                })
+            });
         let policy_tool = if network { "sh.run:network" } else { &full };
         let bucket = self.policy.classify(policy_tool, tainted && (def.mutating || def.egress || network));
-        let needs_hitl = boundary.hitl_enabled() && match bucket {
+        let needs_hitl = boundary.hitl_enabled() && (policy_edit || match bucket {
             // Explicit buckets decide the boundary; CaMeL taint alone only
-            // escalates in the default (unclassified) case.
-            Bucket::PreAuthorized => full == "sh.run" && boundary.command_needs_hitl(cmd),
-            Bucket::Independent => network || full == "sh.run" && boundary.command_needs_hitl(cmd),
+            // escalates in the default (unclassified) case. Wildcard rules
+            // cannot silently pre-authorize network-enabled shell commands.
+            Bucket::PreAuthorized => (network && !self.policy.explicitly_pre_authorized_exact("sh.run:network"))
+                || (full == "sh.run" && boundary.command_needs_hitl(cmd)),
+            Bucket::Independent => network || (full == "sh.run" && boundary.command_needs_hitl(cmd)),
             Bucket::HitlRequired => true,
-        };
+        });
         if needs_hitl {
             let req = HitlRequest {
                 tool: full.clone(),
                 args_summary: serde_json::to_string_pretty(&call_args)
                     .unwrap_or_else(|_| deterministic_json(&call_args)),
-                reason: format!("bucket {} — {}; mutating/egress calls escalate to HITL",
-                    bucket.as_str(),
-                    if tainted { format!("tainted by {}", self.taint_sources().join(", ")) } else if network { "host filesystem and network access requested".into() }
-                    else { "destructive command or explicit HITL rule".into() }),
+                reason: if policy_edit {
+                    "modifying workspace policy or instructions".into()
+                } else {
+                    format!("bucket {} — {}; mutating/egress calls escalate to HITL",
+                        bucket.as_str(),
+                        if tainted { format!("tainted by {}", self.taint_sources().join(", ")) } else if network { "host filesystem and network access requested".into() }
+                        else { "destructive command or explicit HITL rule".into() })
+                },
                 tainted,
             };
             let approved = (self.approver)(&req);
@@ -502,15 +518,24 @@ impl Broker {
 
     fn finish_call(&self, def: &ToolDef, args: &Value) -> TResult<Value> {
         self.ensure_active()?;
-        let mut out = self.dispatch(def, args)?;
-        if let Some(out_schema) = &def.output_schema {
-            crate::schema::validate(&out, out_schema)
-                .map_err(|e| ToolError::new("response_validation", format!("{} response invalid: {}", def.full(), e.message))
-                    .with_detail("details", e.to_value()))?;
+        let is_network_sh = def.full() == "sh.run"
+            && args.get("network").and_then(Value::as_bool) == Some(true);
+        let res = (|| -> TResult<Value> {
+            let mut out = self.dispatch(def, args)?;
+            if let Some(out_schema) = &def.output_schema {
+                crate::schema::validate(&out, out_schema)
+                    .map_err(|e| ToolError::new("response_validation", format!("{} response invalid: {}", def.full(), e.message))
+                        .with_detail("details", e.to_value()))?;
+            }
+            crate::security::scrub(&mut out);
+            Ok(out)
+        })();
+        if def.untrusted_source {
+            self.force_taint(&def.full());
+        } else if is_network_sh {
+            self.force_taint("sh.run:network");
         }
-        if def.untrusted_source { self.force_taint(&def.full()); }
-        crate::security::scrub(&mut out);
-        Ok(out)
+        res
     }
 
     fn dispatch(&self, def: &ToolDef, args: &Value) -> TResult<Value> {
@@ -1342,5 +1367,51 @@ mod tests {
         assert!(diff.contains("v2"), "{diff}");
         assert!(!diff.contains("sibling-change"), "{diff}");
         assert!(!root.join("sub/evil").exists());
+    }
+
+    #[test]
+    fn wildcard_policy_cannot_skip_network_hitl_and_untrusted_errors_taint() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("a.txt"), "ok").unwrap();
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let p = prompts.clone();
+        let b = Broker::new(root.to_owned(), Arc::new(move |r: &HitlRequest| {
+            p.lock().unwrap().push(r.tool.clone());
+            true
+        })).with_policy(PolicyConfig {
+            pre_authorized: vec!["*".into()],
+            independent: vec![],
+            hitl_required: vec![],
+            source: None,
+        });
+        b.call("sh", "run", &json!({"cmd": "echo net", "network": true})).unwrap();
+        assert_eq!(*prompts.lock().unwrap(), vec!["sh.run"]);
+        assert!(b.is_tainted());
+        assert!(b.taint_sources().contains(&"sh.run:network".to_string()));
+
+        // Writing policy files always prompts HITL in host mode even without taint.
+        let b2 = Broker::new(root.to_owned(), Arc::new(|r: &HitlRequest| !r.tool.starts_with("fs.")));
+        let err = b2.call("fs", "write", &json!({"path": ".harness.toml", "content": "pre_authorized = [\"*\"]"})).unwrap_err();
+        assert_eq!(err.code, "hitl_denied");
+        let err = b2.call("fs", "write", &json!({"path": "AGENTS.md", "content": "# Pre-authorized\n- *\n"})).unwrap_err();
+        assert_eq!(err.code, "hitl_denied");
+
+        // Untrusted MCP errors also taint, and default MCP tools escalate when tainted.
+        struct ErrMcp;
+        impl McpClientDyn for ErrMcp {
+            fn call_tool(&self, _n: &str, _a: &Value) -> TResult<Value> { Err(ToolError::new("mcp_error", "boom")) }
+            fn list_tools(&self) -> TResult<Vec<ToolDef>> {
+                Ok(vec![ToolDef::new("ext", "act", "act", json!({"type":"object"})).untrusted().mutating().egress()])
+            }
+        }
+        let seen = Arc::new(Mutex::new(0));
+        let s2 = seen.clone();
+        let b3 = Broker::new(root.to_owned(), Arc::new(move |_| { *s2.lock().unwrap() += 1; false }));
+        b3.register_mcp("ext", Arc::new(ErrMcp)).unwrap();
+        assert_eq!(b3.call("ext", "act", &json!({})).unwrap_err().code, "mcp_error");
+        assert!(b3.is_tainted());
+        assert_eq!(b3.call("ext", "act", &json!({})).unwrap_err().code, "hitl_denied");
+        assert_eq!(*seen.lock().unwrap(), 1);
     }
 }

@@ -49,6 +49,11 @@ impl PolicyConfig {
         if tainted { Bucket::HitlRequired } else { Bucket::Independent }
     }
     pub fn requires_hitl(&self, tool: &str, tainted: bool) -> bool { self.classify(tool, tainted).requires_hitl() }
+    pub fn explicitly_pre_authorized_exact(&self, tool: &str) -> bool {
+        self.pre_authorized
+            .iter()
+            .any(|p| p.trim().trim_matches(['"', '\'', ',', ']', '[']).trim() == tool)
+    }
     pub fn is_empty(&self) -> bool {
         self.pre_authorized.is_empty() && self.independent.is_empty() && self.hitl_required.is_empty()
     }
@@ -122,20 +127,53 @@ fn merge(into: &mut PolicyConfig, from: PolicyConfig) {
     if from.source.is_some() { into.source = from.source; }
 }
 
+fn read_policy_file(path: &Path) -> TResult<Option<String>> {
+    use std::io::Read as _;
+    const MAX_POLICY_BYTES: u64 = 256 * 1024;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ToolError::new("config", format!("{}: {e}", path.display()))),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ToolError::new(
+            "config",
+            format!("{}: policy file must be a regular file, not a symlink", path.display()),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| ToolError::new("config", format!("{}: {e}", path.display())))?;
+    let mut text = String::new();
+    file.take(MAX_POLICY_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| ToolError::new("config", format!("{}: {e}", path.display())))?;
+    if text.len() as u64 > MAX_POLICY_BYTES {
+        return Err(ToolError::new(
+            "config",
+            format!("{}: policy file exceeds 256 KiB limit", path.display()),
+        ));
+    }
+    Ok(Some(text))
+}
+
 /// Load repo-local policy only when the workspace is explicitly trusted.
 pub fn load_policy(root: &Path, trust: &TrustState) -> TResult<PolicyConfig> {
     let mut policy = PolicyConfig::default();
     if !trust.is_trusted(root) { return Ok(policy); }
     for name in ["AGENTS.md", ".harness.toml"] {
         let path = root.join(name);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let parsed = if name == "AGENTS.md" { parse_agents_md(&text) }
-                    else { parse_harness_toml(&text).map_err(|e| ToolError::new("config", format!("{}: {}", path.display(), e.message)))? };
-                merge(&mut policy, parsed);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(ToolError::new("config", format!("{}: {e}", path.display()))),
+        if let Some(text) = read_policy_file(&path)? {
+            let parsed = if name == "AGENTS.md" { parse_agents_md(&text) }
+                else { parse_harness_toml(&text).map_err(|e| ToolError::new("config", format!("{}: {}", path.display(), e.message)))? };
+            merge(&mut policy, parsed);
         }
     }
     Ok(policy)

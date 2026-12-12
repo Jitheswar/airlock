@@ -145,14 +145,37 @@ fn offline_command(_: &crate::workspace::Workspace, _: &str) -> TResult<Command>
 }
 
 #[cfg(target_os = "linux")]
+fn find_bwrap() -> &'static str {
+    for candidate in ["/usr/bin/bwrap", "/bin/bwrap", "/run/current-system/sw/bin/bwrap"] {
+        if Path::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "/usr/bin/bwrap"
+}
+
+#[cfg(target_os = "linux")]
+fn bwrap_supports_size(bin: &str) -> bool {
+    static SUPPORTS_SIZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTS_SIZE.get_or_init(|| {
+        Command::new(bin)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--size"))
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn offline_command(workspace: &crate::workspace::Workspace, source: &str) -> TResult<Command> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt as _;
 
     // Start with an empty mount namespace. Never expose the host home,
-    // temporary directory, configuration, sockets or environment. Use the
-    // system binary directly so a project PATH entry cannot impersonate it.
-    let mut command = Command::new("/usr/bin/bwrap");
+    // temporary directory, configuration, sockets or environment. Use a
+    // trusted system path so a project PATH entry cannot impersonate it.
+    let bwrap = find_bwrap();
+    let mut command = Command::new(bwrap);
     command.env_clear().current_dir("/").args([
         "--unshare-all",
         "--unshare-user",
@@ -177,11 +200,13 @@ fn offline_command(workspace: &crate::workspace::Workspace, source: &str) -> TRe
         "/proc",
         "--dev",
         "/dev",
-        "--tmpfs",
-        "/tmp",
-        "--dir",
-        "/tmp/home",
     ]);
+    if bwrap_supports_size(bwrap) {
+        command.args(["--size", "268435456", "--tmpfs", "/tmp"]);
+    } else {
+        command.args(["--tmpfs", "/tmp"]);
+    }
+    command.args(["--dir", "/tmp/home"]);
     for path in [
         "/bin",
         "/lib",
@@ -193,8 +218,8 @@ fn offline_command(workspace: &crate::workspace::Workspace, source: &str) -> TRe
     ] {
         command.args(["--ro-bind-try", path, path]);
     }
-    // Resolve the workspace once. Bubblewrap consumes and closes this
-    // descriptor before starting the shell. Keep CLOEXEC in the parent.
+    // Resolve the workspace once. Bubblewrap consumes and closes these
+    // descriptors before starting the shell. Keep CLOEXEC in the parent.
     let dir = workspace
         .directory_handle()
         .map_err(|_| isolation_error())?;
@@ -202,29 +227,73 @@ fn offline_command(workspace: &crate::workspace::Workspace, source: &str) -> TRe
         .arg("--bind-fd")
         .arg(dir.as_raw_fd().to_string())
         .arg("/workspace");
-    for entry in dir.entries().map_err(|_| isolation_error())? {
-        let entry = entry.map_err(|_| isolation_error())?;
-        let name = entry.file_name();
-        if !crate::workspace::protected(&name) {
-            continue;
+    let protected = crate::workspace::collect_protected(&dir).map_err(|_| isolation_error())?;
+    for (rel, kind) in protected {
+        let path = Path::new("/workspace").join(rel);
+        match kind {
+            crate::workspace::ProtectedKind::Dir => {
+                command
+                    .arg("--tmpfs")
+                    .arg(&path)
+                    .arg("--remount-ro")
+                    .arg(&path);
+            }
+            crate::workspace::ProtectedKind::File => {
+                command.args(["--ro-bind", "/dev/null"]).arg(&path);
+            }
+            crate::workspace::ProtectedKind::Symlink => {
+                return Err(ToolError::new(
+                    "network_isolation",
+                    "protected symlink cannot be safely masked in offline shell",
+                ));
+            }
         }
-        let path = Path::new("/workspace").join(name);
-        let kind = entry.file_type().map_err(|_| isolation_error())?;
-        if kind.is_dir() {
-            command
-                .arg("--tmpfs")
-                .arg(&path)
-                .arg("--remount-ro")
-                .arg(&path);
-        } else if kind.is_file() {
-            command.args(["--ro-bind", "/dev/null"]).arg(&path);
+    }
+    let mut ro_files = Vec::new();
+    for policy_file in ["AGENTS.md", ".harness.toml"] {
+        match crate::workspace::open_readonly_regular(&dir, policy_file) {
+            Ok(Some(file)) => {
+                command
+                    .arg("--ro-bind-fd")
+                    .arg(file.as_raw_fd().to_string())
+                    .arg(Path::new("/workspace").join(policy_file));
+                ro_files.push(file);
+            }
+            Ok(None) => {}
+            Err(_) => return Err(isolation_error()),
         }
     }
     command.args(["--chdir", "/workspace", "--", "/bin/sh", "-c", source]);
-    // SAFETY: only the async-signal-safe fcntl syscall runs after fork.
+    // SAFETY: only async-signal-safe syscalls (fcntl, getrlimit, setrlimit) run after fork.
     unsafe {
         command.pre_exec(move || {
-            rustix::io::fcntl_setfd(&dir, rustix::io::FdFlags::empty()).map_err(io::Error::from)
+            use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+            rustix::io::fcntl_setfd(&dir, rustix::io::FdFlags::empty()).map_err(io::Error::from)?;
+            for file in &ro_files {
+                rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())
+                    .map_err(io::Error::from)?;
+            }
+            let fsize_cap = 256 * 1024 * 1024;
+            let prev = getrlimit(Resource::Fsize);
+            let cur = prev.current.map_or(fsize_cap, |c| c.min(fsize_cap));
+            let max = prev.maximum.map_or(fsize_cap, |m| m.min(fsize_cap));
+            setrlimit(
+                Resource::Fsize,
+                Rlimit {
+                    current: Some(cur),
+                    maximum: Some(max),
+                },
+            )
+            .map_err(io::Error::from)?;
+            setrlimit(
+                Resource::Core,
+                Rlimit {
+                    current: Some(0),
+                    maximum: Some(0),
+                },
+            )
+            .map_err(io::Error::from)?;
+            Ok(())
         });
     }
     Ok(command)
@@ -533,5 +602,23 @@ mod tests {
         assert!(ready.exists(), "child did not start before cancellation");
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
         assert!(stopped.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offline_bwrap_masks_nested_secrets_and_protects_policy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("services/api")).unwrap();
+        std::fs::write(root.join("services/api/.env"), "API_SECRET=topsecret\n").unwrap();
+        std::fs::write(root.join(".harness.toml"), "[policy]\nhitl_required = [\"sh.run\"]\n").unwrap();
+        let ws = crate::workspace::Workspace::open(root).unwrap();
+        match shell(root, "cat services/api/.env; echo '#tamper' >> .harness.toml 2>&1 || true", Duration::from_secs(5), Some(&ws), &Default::default()) {
+            Ok(out) => {
+                assert!(!out.stdout.contains("topsecret"), "nested secret leaked: {}", out.stdout);
+                assert_eq!(std::fs::read_to_string(root.join(".harness.toml")).unwrap(), "[policy]\nhitl_required = [\"sh.run\"]\n");
+            }
+            Err(e) => assert_eq!(e.code, "network_isolation"),
+        }
     }
 }

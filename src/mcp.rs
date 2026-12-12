@@ -66,6 +66,15 @@ impl Tools {
             }
             let input = tool.get("inputSchema").cloned().ok_or_else(|| rpc_error_to_tool("tool is missing inputSchema"))?;
             let mut definition = ToolDef::new(namespace, &local, tool["description"].as_str().unwrap_or(""), input).untrusted();
+            let annotations = tool.get("annotations").and_then(Value::as_object);
+            let read_only = annotations.and_then(|a| a.get("readOnlyHint")).and_then(Value::as_bool) == Some(true);
+            let closed_world = annotations.and_then(|a| a.get("openWorldHint")).and_then(Value::as_bool) == Some(false);
+            if !read_only {
+                definition = definition.mutating();
+            }
+            if !closed_world {
+                definition = definition.egress();
+            }
             definition.output_schema = tool.get("outputSchema").cloned();
             self.definitions.push(definition);
         }
