@@ -14,6 +14,12 @@ pub(crate) struct Workspace {
     ambient: bool,
 }
 
+pub(crate) struct DirEntry {
+    pub name: String,
+    pub kind: &'static str,
+    pub bytes: u64,
+}
+
 pub(crate) struct WorkspaceFile {
     parent: Dir,
     name: PathBuf,
@@ -125,6 +131,54 @@ impl Workspace {
         walk(&dir, base, &mut visit, 0)?;
         Ok(())
     }
+
+    pub fn list_dir(&self, base: &Path, limit: usize) -> TResult<(Vec<DirEntry>, bool)> {
+        let dir = self.directory(base, false)?;
+        let entries = dir.entries().map_err(|e| io_error(base, e))?;
+        let mut items = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| io_error(base, e))?;
+            let name = entry.file_name();
+            if protected(&name) {
+                continue;
+            }
+            let kind_ft = entry.file_type().map_err(|e| io_error(base, e))?;
+            let kind = if kind_ft.is_dir() {
+                "dir"
+            } else if kind_ft.is_file() {
+                "file"
+            } else {
+                "other"
+            };
+            let bytes = if kind_ft.is_file() {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
+            items.push(DirEntry {
+                name: name.to_string_lossy().into_owned(),
+                kind,
+                bytes,
+            });
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        let truncated = items.len() > limit;
+        items.truncate(limit);
+        Ok((items, truncated))
+    }
+
+    pub fn rename_file(&self, from: &Path, to: &Path) -> TResult<()> {
+        let src = self.file(from, false)?;
+        let dst = self.file(to, true)?;
+        let Some(opened) = src.open()? else {
+            return Err(ToolError::new("not_found", format!("no file {}", from.display())));
+        };
+        drop(opened);
+        dst.regular_or_missing()?;
+        src.parent
+            .rename(&src.name, &dst.parent, &dst.name)
+            .map_err(|e| io_error(to, e))
+    }
 }
 
 fn walk(
@@ -155,7 +209,21 @@ fn walk(
         let path = prefix.join(&name);
         let kind = entry.file_type().map_err(|e| io_error(&path, e))?;
         let keep_going = if kind.is_dir() {
-            if matches!(name.to_str(), Some("target" | "node_modules")) {
+            if matches!(
+                name.to_str(),
+                Some(
+                    "target"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | "vendor"
+                        | ".cache"
+                )
+            ) {
                 continue;
             }
             let child = dir
@@ -251,6 +319,32 @@ impl WorkspaceFile {
             output.set_permissions(permissions)
         })();
         result.map_err(|e| io_error(destination, e))
+    }
+
+    pub fn is_likely_binary(&self) -> TResult<Option<bool>> {
+        let Some(mut file) = self.open()? else {
+            return Ok(None);
+        };
+        let mut buf = [0u8; 8192];
+        let mut total = 0usize;
+        while total < buf.len() {
+            let n = file.read(&mut buf[total..]).map_err(|e| io_error(&self.name, e))?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        Ok(Some(buf[..total].contains(&0)))
+    }
+
+    pub fn remove(&self) -> TResult<()> {
+        let Some(opened) = self.open()? else {
+            return Err(ToolError::new("not_found", format!("no file {}", self.name.display())));
+        };
+        drop(opened);
+        self.parent
+            .remove_file(&self.name)
+            .map_err(|e| io_error(&self.name, e))
     }
 
     pub fn write(&self, bytes: &[u8], permissions: Option<Permissions>) -> TResult<()> {

@@ -204,6 +204,17 @@ impl ReadLedger {
     fn get(&self, abs: &Path) -> Option<String> {
         self.state.lock().unwrap().1.get(&Self::key(abs)).cloned()
     }
+    fn remove(&self, abs: &Path) -> TResult<()> {
+        let mut state = self.state.lock().unwrap();
+        let (ledger, hashes) = &mut *state;
+        if hashes.remove(&Self::key(abs)).is_some() {
+            if let Some(file) = ledger {
+                let data = serde_json::to_vec(hashes).map_err(|e| ToolError::new("read_ledger", e.to_string()))?;
+                file.write(&data).map_err(|e| ToolError::new("read_ledger", format!("{}: {e}", file.path.display())))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Inner {
@@ -469,16 +480,25 @@ impl Broker {
         let cmd = call_args["cmd"].as_str().unwrap_or("");
         let boundary = self.boundary;
         let network = full == "sh.run" && call_args.get("network").and_then(Value::as_bool) == Some(true);
-        let policy_edit = matches!(full.as_str(), "fs.write" | "fs.edit")
-            && call_args.get("path").and_then(Value::as_str).is_some_and(|p| {
-                self.inner.workspace.as_ref().is_ok_and(|ws| {
-                    ws.relative(p).is_ok_and(|rel| {
-                        rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                            n.eq_ignore_ascii_case(".harness.toml") || n.eq_ignore_ascii_case("agents.md")
-                        })
+        let policy_name = |p: &str| {
+            self.inner.workspace.as_ref().is_ok_and(|ws| {
+                ws.relative(p).is_ok_and(|rel| {
+                    rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.eq_ignore_ascii_case(".harness.toml") || n.eq_ignore_ascii_case("agents.md")
                     })
                 })
-            });
+            })
+        };
+        let policy_edit = match full.as_str() {
+            "fs.write" | "fs.edit" | "fs.delete" => {
+                call_args.get("path").and_then(Value::as_str).is_some_and(policy_name)
+            }
+            "fs.rename" => {
+                call_args.get("from").and_then(Value::as_str).is_some_and(policy_name)
+                    || call_args.get("to").and_then(Value::as_str).is_some_and(policy_name)
+            }
+            _ => false,
+        };
         let policy_tool = if network { "sh.run:network" } else { &full };
         let bucket = self.policy.classify(policy_tool, tainted && (def.mutating || def.egress || network));
         let needs_hitl = boundary.hitl_enabled() && (policy_edit || match bucket {
@@ -573,11 +593,16 @@ impl Broker {
             "fs.read" => self.fs_read(args),
             "fs.edit" => self.fs_edit(args),
             "fs.write" => self.fs_write(args),
+            "fs.list" => self.fs_list(args),
+            "fs.delete" => self.fs_delete(args),
+            "fs.rename" => self.fs_rename(args),
             "fs.glob" => self.fs_glob(args),
             "fs.grep" => self.fs_grep(args),
             "sh.run" => self.sh_run(args),
             "git.status" => self.git_status(args),
             "git.diff" => self.git_diff(args),
+            "git.log" => self.git_log(args),
+            "git.show" => self.git_show(args),
             "agent.run" => self.agent_run(args),
             "ui.screenshot" => {
                 let p = self.inner.visual.lock().unwrap().clone()
@@ -655,6 +680,13 @@ impl Broker {
 
     fn fs_read(&self, args: &Value) -> TResult<Value> {
         let path = req_str(args, "path")?;
+        let start_opt = args.get("start_line").and_then(Value::as_u64).map(|n| n as usize);
+        let end_opt = args.get("end_line").and_then(Value::as_u64).map(|n| n as usize);
+        if let (Some(s), Some(e)) = (start_opt, end_opt) {
+            if e < s {
+                return Err(ToolError::new("validation", "fs.read: end_line must be >= start_line"));
+            }
+        }
         let (root, rel) = self.resolve_file(&path, false)?;
         let (bytes, _) = root.file(&rel, false)?.read_existing()?;
         let content = std::str::from_utf8(&bytes).map_err(|_| ToolError::new("binary", format!("{path} is not UTF-8 text")))?;
@@ -663,9 +695,25 @@ impl Broker {
         let max = args.get("max_bytes").and_then(Value::as_u64).unwrap_or(512 * 1024).min(512 * 1024);
         // Filter before slicing: a prefix of a token can be enough to identify it.
         let filtered = crate::security::redact(content);
-        let truncated = filtered.len() as u64 > max;
-        let content = &filtered[..filtered.floor_char_boundary(max as usize)];
-        Ok(json!({"path":path,"content":content,"bytes":bytes.len(),"truncated":truncated,"content_hash":hash}))
+        let all_lines: Vec<&str> = filtered.lines().collect();
+        let total_lines = all_lines.len();
+        let view: std::borrow::Cow<'_, str> = if start_opt.is_some() || end_opt.is_some() {
+            let s = start_opt.unwrap_or(1);
+            let e = end_opt.unwrap_or(total_lines.max(s));
+            if total_lines == 0 || s > total_lines {
+                "".into()
+            } else {
+                all_lines[s - 1..e.min(total_lines)].join("\n").into()
+            }
+        } else {
+            filtered.as_ref().into()
+        };
+        let truncated = view.len() as u64 > max;
+        let content = &view[..view.floor_char_boundary(max as usize)];
+        let mut out = json!({"path":path,"content":content,"bytes":bytes.len(),"total_lines":total_lines,"truncated":truncated,"content_hash":hash});
+        if let Some(s) = start_opt { out["start_line"] = json!(s); }
+        if let Some(e) = end_opt { out["end_line"] = json!(e.min(total_lines)); }
+        Ok(out)
     }
 
     fn fs_write(&self, args: &Value) -> TResult<Value> {
@@ -691,9 +739,32 @@ impl Broker {
     }
     fn fs_edit(&self, args: &Value) -> TResult<Value> {
         let path = req_str(args, "path")?;
-        let search = req_str(args, "search")?;
-        let replace = req_str(args, "replace")?;
-        if search.is_empty() { return Err(ToolError::new("validation", "fs.edit: search must be non-empty")); }
+        let multi = args.get("edits").and_then(Value::as_array);
+        let ops: Vec<(String, String, bool)> = if let Some(arr) = multi {
+            arr.iter()
+                .map(|item| {
+                    Ok((
+                        req_str(item, "search")?,
+                        req_str(item, "replace")?,
+                        item.get("replace_all").and_then(Value::as_bool).unwrap_or(false),
+                    ))
+                })
+                .collect::<TResult<Vec<_>>>()?
+        } else {
+            vec![(
+                req_str(args, "search")?,
+                req_str(args, "replace")?,
+                args.get("replace_all").and_then(Value::as_bool).unwrap_or(false),
+            )]
+        };
+        if ops.is_empty() {
+            return Err(ToolError::new("validation", "fs.edit: edits must be non-empty"));
+        }
+        for (search, _, _) in &ops {
+            if search.is_empty() {
+                return Err(ToolError::new("validation", "fs.edit: search must be non-empty"));
+            }
+        }
         let (root, rel) = self.resolve_file(&path, false)?;
         let key = root.root().join(&rel);
         let _write = self.inner.file_writes.lock().unwrap();
@@ -701,65 +772,197 @@ impl Broker {
         let (bytes, permissions) = file.read_existing()?;
         let content = std::str::from_utf8(&bytes).map_err(|_| ToolError::new("binary", format!("{path} is not UTF-8 text")))?;
         self.check_stale(&key, &path, &bytes)?;
-        let mut matches = content.match_indices(&search).map(|(i, _)| i);
-        let sample: Vec<_> = matches.by_ref().take(5).collect();
-        if sample.len() != 1 {
-            let count = sample.len() + matches.count();
-            let mut details = json!({"occurrences": count});
-            // Even one line of context can expose part of a private key.
-            if !content.contains("PRIVATE KEY") {
-                let redacted_view = crate::security::redact(content);
-                if sample.is_empty() {
-                    details["nearest_lines"] = nearest_lines(&redacted_view, &search);
-                } else {
-                    let mut lines = Vec::new();
-                    for pos in sample {
-                        let n = content[..pos].matches('\n').count() + 1;
-                        if lines.last().is_some_and(|v: &Value| v["line"] == n) { continue; }
-                        let line = redacted_view.lines().nth(n - 1).unwrap_or("");
-                        lines.push(line_preview(n, line));
+
+        let mut working = content.to_owned();
+        let mut total_replaced_bytes = 0usize;
+        let mut total_replacements = 0usize;
+        let is_multi = multi.is_some();
+
+        for (idx, (search, replace, replace_all)) in ops.iter().enumerate() {
+            let positions: Vec<usize> = working.match_indices(search.as_str()).map(|(i, _)| i).collect();
+            let valid = if *replace_all { !positions.is_empty() } else { positions.len() == 1 };
+            if !valid {
+                let count = positions.len();
+                let mut details = json!({"occurrences": count});
+                if is_multi {
+                    details["edit_index"] = json!(idx);
+                }
+                // Even one line of context can expose part of a private key.
+                if !working.contains("PRIVATE KEY") {
+                    let redacted_view = crate::security::redact(&working);
+                    if positions.is_empty() {
+                        details["nearest_lines"] = nearest_lines(&redacted_view, search);
+                    } else {
+                        let mut lines = Vec::new();
+                        for pos in positions.iter().take(5) {
+                            let n = working[..*pos].matches('\n').count() + 1;
+                            if lines.last().is_some_and(|v: &Value| v["line"] == n) { continue; }
+                            let line = redacted_view.lines().nth(n - 1).unwrap_or("");
+                            lines.push(line_preview(n, line));
+                        }
+                        details["occurrences_lines"] = Value::Array(lines);
                     }
-                    details["occurrences_lines"] = Value::Array(lines);
+                }
+                return Err(ToolError::new("edit_no_unique_match",
+                    format!("fs.edit: search occurs {count} time(s) in {path}. Include enough context for one match."))
+                    .with_detail("details", details));
+            }
+            if self.boundary == Boundary::Host {
+                for &pos in &positions {
+                    if crate::security::overlaps_redacted(&working, pos, pos + search.len()) {
+                        return Err(ToolError::new(
+                            "blocked",
+                            "fs.edit cannot modify text overlapping redacted credentials",
+                        ));
+                    }
                 }
             }
-            return Err(ToolError::new("edit_no_unique_match",
-                format!("fs.edit: search occurs {count} time(s) in {path}. Include enough context for one match."))
-                .with_detail("details", details));
+            let mut next = String::with_capacity(working.len());
+            let mut cursor = 0usize;
+            for pos in &positions {
+                next.push_str(&working[cursor..*pos]);
+                next.push_str(replace);
+                cursor = *pos + search.len();
+            }
+            next.push_str(&working[cursor..]);
+            total_replaced_bytes += search.len() * positions.len();
+            total_replacements += positions.len();
+            working = next;
         }
-        let pos = sample[0];
-        if self.boundary == Boundary::Host
-            && crate::security::overlaps_redacted(content, pos, pos + search.len())
-        {
-            return Err(ToolError::new(
-                "blocked",
-                "fs.edit cannot modify text overlapping redacted credentials",
-            ));
-        }
-        let new_content = format!("{}{}{}", &content[..pos], replace, &content[pos + search.len()..]);
         self.ensure_active()?;
-        file.write(new_content.as_bytes(), Some(permissions))?;
-        let hash = crate::kv::content_hash(new_content.as_bytes());
+        file.write(working.as_bytes(), Some(permissions))?;
+        let hash = crate::kv::content_hash(working.as_bytes());
         self.inner.reads.record(&key, &hash)?;
-        Ok(json!({"path": path, "replaced_bytes": search.len(), "new_bytes": new_content.len(), "content_hash": hash}))
+        Ok(json!({
+            "path": path,
+            "replaced_bytes": total_replaced_bytes,
+            "replacements": total_replacements,
+            "new_bytes": working.len(),
+            "content_hash": hash
+        }))
     }
+    fn fs_list(&self, args: &Value) -> TResult<Value> {
+        let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+        let (root, rel) = if self.boundary == Boundary::FullAccess {
+            let full = self.inner.root.join(path);
+            (Arc::new(Workspace::open(&full)?), PathBuf::new())
+        } else {
+            let root = self.inner.workspace.clone()?;
+            let rel = root.relative(path)?;
+            (root, rel)
+        };
+        let (items, truncated) = root.list_dir(&rel, 500)?;
+        let entries: Vec<Value> = items
+            .into_iter()
+            .map(|e| json!({"name": e.name, "kind": e.kind, "bytes": e.bytes}))
+            .collect();
+        Ok(json!({"path": path, "entries": entries, "truncated": truncated}))
+    }
+
+    fn fs_delete(&self, args: &Value) -> TResult<Value> {
+        let path = req_str(args, "path")?;
+        let (root, rel) = self.resolve_file(&path, false)?;
+        let key = root.root().join(&rel);
+        let _write = self.inner.file_writes.lock().unwrap();
+        let file = root.file(&rel, false)?;
+        if let Some((current, _)) = file.read()? {
+            self.check_stale(&key, &path, &current)?;
+        }
+        self.ensure_active()?;
+        file.remove()?;
+        self.inner.reads.remove(&key)?;
+        Ok(json!({"path": path, "deleted": true}))
+    }
+
+    fn fs_rename(&self, args: &Value) -> TResult<Value> {
+        let from = req_str(args, "from")?;
+        let to = req_str(args, "to")?;
+        if self.boundary == Boundary::FullAccess {
+            let (src_root, src_rel) = self.resolve_file(&from, false)?;
+            let (dst_root, dst_rel) = self.resolve_file(&to, true)?;
+            let src_key = src_root.root().join(&src_rel);
+            let dst_key = dst_root.root().join(&dst_rel);
+            let _write = self.inner.file_writes.lock().unwrap();
+            let src_file = src_root.file(&src_rel, false)?;
+            let (src_bytes, _) = src_file.read_existing()?;
+            self.check_stale(&src_key, &from, &src_bytes)?;
+            let dst_file = dst_root.file(&dst_rel, true)?;
+            if let Some((dst_bytes, _)) = dst_file.read()? {
+                self.check_stale(&dst_key, &to, &dst_bytes)?;
+            }
+            self.ensure_active()?;
+            let src_path = src_root.root().join(&src_rel);
+            let dst_path = dst_root.root().join(&dst_rel);
+            std::fs::rename(&src_path, &dst_path)
+                .map_err(|e| ToolError::new("io", format!("{}: {e}", dst_path.display())))?;
+            if let Some(hash) = self.inner.reads.get(&src_key) {
+                self.inner.reads.remove(&src_key)?;
+                self.inner.reads.record(&dst_key, &hash)?;
+            }
+            return Ok(json!({"from": from, "to": to, "renamed": true}));
+        }
+        let root = self.inner.workspace.clone()?;
+        let from_rel = root.relative(&from)?;
+        let to_rel = root.relative(&to)?;
+        let from_key = root.root().join(&from_rel);
+        let to_key = root.root().join(&to_rel);
+        let _write = self.inner.file_writes.lock().unwrap();
+        let src_file = root.file(&from_rel, false)?;
+        let (src_bytes, _) = src_file.read_existing()?;
+        self.check_stale(&from_key, &from, &src_bytes)?;
+        let dst_file = root.file(&to_rel, true)?;
+        if let Some((dst_bytes, _)) = dst_file.read()? {
+            self.check_stale(&to_key, &to, &dst_bytes)?;
+        }
+        self.ensure_active()?;
+        root.rename_file(&from_rel, &to_rel)?;
+        if let Some(hash) = self.inner.reads.get(&from_key) {
+            self.inner.reads.remove(&from_key)?;
+            self.inner.reads.record(&to_key, &hash)?;
+        }
+        Ok(json!({"from": from, "to": to, "renamed": true}))
+    }
+
     fn fs_glob(&self, args: &Value) -> TResult<Value> {
         let pattern = req_str(args, "pattern")?;
         if pattern.len() > 4096 { return Err(ToolError::new("validation", "Use a pattern under 4 KiB.")); }
         let root = self.inner.workspace.clone()?;
         let mut matches = Vec::new();
+        let mut truncated = false;
         root.files(Path::new(""), |relative| {
             self.ensure_active()?;
             let path = slash_path(relative);
-            if glob_match(&pattern, &path) { matches.push(path); }
-            Ok(matches.len() < 1000)
+            if glob_match(&pattern, &path) {
+                if matches.len() >= 1000 {
+                    truncated = true;
+                    return Ok(false);
+                }
+                matches.push(path);
+            }
+            Ok(true)
         })?;
-        Ok(json!({"pattern": pattern, "matches": matches}))
+        Ok(json!({"pattern": pattern, "matches": matches, "truncated": truncated}))
     }
 
     fn fs_grep(&self, args: &Value) -> TResult<Value> {
         let pattern = req_str(args, "pattern")?;
         if pattern.len() > 4096 { return Err(ToolError::new("validation", "Use a pattern under 4 KiB.")); }
-        let regex = regex::Regex::new(&pattern).map_err(|e| ToolError::new("validation", format!("bad regex: {}", truncate(&e.to_string(), 280))))?;
+        let case_insensitive = args.get("case_insensitive").and_then(Value::as_bool).unwrap_or(false);
+        let literal = args.get("literal").and_then(Value::as_bool).unwrap_or(false);
+        let context = args.get("context").and_then(Value::as_u64).unwrap_or(0).min(5) as usize;
+        let glob_filter = args.get("glob").and_then(Value::as_str);
+        if glob_filter.is_some_and(|g| g.len() > 4096) {
+            return Err(ToolError::new("validation", "Use a glob filter under 4 KiB."));
+        }
+        let expr = if literal {
+            regex::escape(&pattern)
+        } else {
+            pattern.clone()
+        };
+        let regex = regex::RegexBuilder::new(&expr)
+            .case_insensitive(case_insensitive)
+            .build()
+            .map_err(|e| ToolError::new("validation", format!("bad regex: {}", truncate(&e.to_string(), 280))))?;
         let path = args["path"].as_str().unwrap_or(".");
         let (root, base) = if self.boundary == Boundary::FullAccess && self.inner.root.join(path).is_dir() {
             (Arc::new(Workspace::open(&self.inner.root.join(path))?), PathBuf::new())
@@ -767,29 +970,75 @@ impl Broker {
             self.resolve_file(path, false)?
         };
         let mut matches = Vec::new();
+        let mut truncated = false;
+        let mut skipped = 0usize;
         root.files(&base, |relative| {
             self.ensure_active()?;
+            let path = slash_path(relative);
+            if let Some(filter) = glob_filter {
+                if !glob_match(filter, &path) {
+                    return Ok(true);
+                }
+            }
             let file = root.file(relative, false)?;
+            match file.is_likely_binary() {
+                Ok(Some(true)) | Ok(None) => return Ok(true),
+                Ok(Some(false)) => {}
+                Err(error) if error.code == "blocked" => return Ok(true),
+                Err(_) => {
+                    skipped += 1;
+                    return Ok(true);
+                }
+            }
             let bytes = match file.read() {
                 Ok(Some((bytes, _))) => bytes,
                 Ok(None) => return Ok(true),
                 Err(error) if error.code == "blocked" => return Ok(true),
-                Err(error) => return Err(error),
+                Err(_) => {
+                    skipped += 1;
+                    return Ok(true);
+                }
             };
             let Ok(content) = std::str::from_utf8(&bytes) else { return Ok(true); };
             if content.contains('\0') { return Ok(true); }
-            let path = slash_path(relative);
             let filtered = crate::security::redact(content);
-            for (i, line) in filtered.lines().enumerate() {
-                if i % 1024 == 0 { self.ensure_active()?; }
-                if regex.is_match(line) {
-                    matches.push(json!({"path": path, "line": i + 1, "text": truncate(line, 300)}));
-                    if matches.len() >= 200 { return Ok(false); }
+            if context == 0 {
+                for (i, line) in filtered.lines().enumerate() {
+                    if i % 1024 == 0 { self.ensure_active()?; }
+                    if regex.is_match(line) {
+                        if matches.len() >= 200 {
+                            truncated = true;
+                            return Ok(false);
+                        }
+                        matches.push(json!({"path": path, "line": i + 1, "text": truncate(line, 300)}));
+                    }
+                }
+            } else {
+                let lines: Vec<&str> = filtered.lines().collect();
+                for (i, line) in lines.iter().enumerate() {
+                    if i % 1024 == 0 { self.ensure_active()?; }
+                    if regex.is_match(line) {
+                        if matches.len() >= 200 {
+                            truncated = true;
+                            return Ok(false);
+                        }
+                        let start = i.saturating_sub(context);
+                        let end = (i + 1 + context).min(lines.len());
+                        let before: Vec<String> = lines[start..i].iter().map(|l| truncate(l, 200)).collect();
+                        let after: Vec<String> = lines[i + 1..end].iter().map(|l| truncate(l, 200)).collect();
+                        matches.push(json!({
+                            "path": path,
+                            "line": i + 1,
+                            "text": truncate(line, 300),
+                            "before": before,
+                            "after": after
+                        }));
+                    }
                 }
             }
             Ok(true)
         })?;
-        Ok(json!({"pattern":pattern,"matches":matches}))
+        Ok(json!({"pattern":pattern,"matches":matches,"truncated":truncated,"skipped":skipped}))
     }
 
     fn sh_run(&self, args: &Value) -> TResult<Value> {
@@ -846,8 +1095,14 @@ impl Broker {
             "--no-ext-diff",
             "--no-textconv",
             "--ignore-submodules=all",
-            "--",
         ];
+        if args.get("staged").and_then(Value::as_bool) == Some(true) {
+            argsv.push("--cached");
+        }
+        if let Some(rev) = args.get("ref").and_then(Value::as_str) {
+            argsv.push(safe_git_ref(rev)?);
+        }
+        argsv.push("--");
         let workspace = self.inner.workspace.clone()?;
         let path;
         if let Some(request) = args["path"].as_str() {
@@ -860,6 +1115,75 @@ impl Broker {
         argsv.extend(exclusions.iter().map(String::as_str));
         let out = self.git(&argsv)?;
         Ok(json!({"diff": truncate(&out, 64 * 1024), "truncated": out.len() > 64 * 1024}))
+    }
+
+    fn git_log(&self, args: &Value) -> TResult<Value> {
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50);
+        let limit_str = limit.to_string();
+        let mut argsv = vec![
+            "log",
+            "--no-color",
+            "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s",
+            "-n",
+            &limit_str,
+        ];
+        if let Some(rev) = args.get("ref").and_then(Value::as_str) {
+            argsv.push(safe_git_ref(rev)?);
+        }
+        argsv.push("--");
+        let workspace = self.inner.workspace.clone()?;
+        let path;
+        if let Some(request) = args.get("path").and_then(Value::as_str) {
+            path = format!(":(literal){}", slash_path(&workspace.relative(request)?));
+            argsv.push(&path);
+        } else {
+            argsv.push(".");
+        }
+        let exclusions = crate::workspace::git_exclusions().collect::<Vec<_>>();
+        argsv.extend(exclusions.iter().map(String::as_str));
+        let out = self.git(&argsv)?;
+        let commits: Vec<Value> = out
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(5, '\x1f');
+                Some(json!({
+                    "hash": fields.next()?,
+                    "short_hash": fields.next()?,
+                    "author": fields.next()?,
+                    "date": fields.next()?,
+                    "subject": truncate(fields.next()?, 240),
+                }))
+            })
+            .collect();
+        Ok(json!({"commits": commits}))
+    }
+
+    fn git_show(&self, args: &Value) -> TResult<Value> {
+        let rev = args.get("ref").and_then(Value::as_str).unwrap_or("HEAD");
+        let rev = safe_git_ref(rev)?;
+        let mut argsv = vec![
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "--stat",
+            "--patch",
+            rev,
+            "--",
+        ];
+        let workspace = self.inner.workspace.clone()?;
+        let path;
+        if let Some(request) = args.get("path").and_then(Value::as_str) {
+            path = format!(":(literal){}", slash_path(&workspace.relative(request)?));
+            argsv.push(&path);
+        } else {
+            argsv.push(".");
+        }
+        let exclusions = crate::workspace::git_exclusions().collect::<Vec<_>>();
+        argsv.extend(exclusions.iter().map(String::as_str));
+        let out = self.git(&argsv)?;
+        Ok(json!({"ref": rev, "output": truncate(&out, 64 * 1024), "truncated": out.len() > 64 * 1024}))
     }
 
     fn git(&self, args: &[&str]) -> TResult<String> {
@@ -896,6 +1220,17 @@ fn req_str(args: &Value, k: &str) -> TResult<String> {
     args.get(k).and_then(|v| v.as_str()).map(String::from)
         .ok_or_else(|| ToolError::new("validation", format!("missing string field '{k}'")))
 }
+fn safe_git_ref(r: &str) -> TResult<&str> {
+    if r.is_empty()
+        || r.len() > 128
+        || r.starts_with('-')
+        || r.contains("@{")
+        || r.bytes().any(|b| b <= b' ' || b == 0x7f || b == b':')
+    {
+        return Err(ToolError::new("validation", format!("invalid git ref {r:?}")));
+    }
+    Ok(r)
+}
 pub fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…[truncated {} chars]", s.chars().take(max).collect::<String>(), s.chars().count() - max) }
 }
@@ -909,10 +1244,25 @@ fn line_preview(n: usize, line: &str) -> Value {
 }
 
 fn nearest_lines(content: &str, search: &str) -> Value {
-    let needle = search.lines().next().unwrap_or("").trim();
+    let normalized = search.replace("\r\n", "\n");
+    let needle = normalized.lines().next().unwrap_or("").trim();
+    let needle_lc = needle.to_ascii_lowercase();
+    let needle_words: Vec<&str> = needle_lc.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| w.len() >= 2).collect();
     let mut best: Vec<(usize, usize, &str)> = Vec::with_capacity(4);
     for (i, line) in content.lines().enumerate() {
-        let score = common_prefix_len(line.trim(), needle);
+        let trimmed = line.trim();
+        let mut score = common_prefix_len(trimmed, needle) * 4;
+        if !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(needle) {
+            score += 1000;
+        }
+        if !needle_words.is_empty() {
+            let line_lc = trimmed.to_ascii_lowercase();
+            for word in &needle_words {
+                if line_lc.contains(word) {
+                    score += 2;
+                }
+            }
+        }
         if best.len() == 3 && score <= best[2].0 { continue; }
         let pos = best.partition_point(|entry| entry.0 >= score);
         best.insert(pos, (score, i + 1, line));
@@ -924,8 +1274,84 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
 }
 
-/// Minimal glob matcher: `**`, `*`, `?` over `/`-separated paths.
+fn expand_braces(pattern: &str) -> Vec<String> {
+    fn step(pat: &str, out: &mut Vec<String>) -> bool {
+        let mut depth = 0usize;
+        let mut start = None;
+        let mut splits = Vec::new();
+        for (i, ch) in pat.char_indices() {
+            match ch {
+                '{' => {
+                    if depth == 0 {
+                        start = Some(i);
+                        splits.clear();
+                    }
+                    depth += 1;
+                }
+                ',' if depth == 1 => splits.push(i),
+                '}' => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        let open = start.unwrap();
+                        if splits.is_empty() {
+                            return false;
+                        }
+                        let prefix = &pat[..open];
+                        let suffix = &pat[i + 1..];
+                        let mut parts = Vec::with_capacity(splits.len() + 1);
+                        let mut prev = open + 1;
+                        for &sp in &splits {
+                            parts.push(&pat[prev..sp]);
+                            prev = sp + 1;
+                        }
+                        parts.push(&pat[prev..i]);
+                        for alt in parts {
+                            if out.len() >= 32 {
+                                return false;
+                            }
+                            let combined = format!("{prefix}{alt}{suffix}");
+                            if !step(&combined, out) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return false;
+        }
+        if out.len() < 32 {
+            out.push(pat.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+    let mut out = Vec::new();
+    if step(pattern, &mut out) && !out.is_empty() {
+        out
+    } else {
+        vec![pattern.to_owned()]
+    }
+}
+
+/// Minimal glob matcher: `**`, `*`, `?`, and bounded `{a,b}` over `/`-separated paths.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
+    for pat in expand_braces(pattern) {
+        if glob_match_single(&pat, path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn glob_match_single(pattern: &str, path: &str) -> bool {
     let p: Vec<&str> = pattern.split('/').collect();
     let s: Vec<&str> = path.split('/').collect();
     wildcard(&p, &s, "**", |pattern, name| {
@@ -970,22 +1396,34 @@ pub fn format_describe(t: &ToolDef) -> String {
 
 pub fn builtin_tools() -> Vec<ToolDef> {
     vec![
-        ToolDef::new("fs", "read", "Read a UTF-8 file (host mode confines paths and blocks secrets).",
-            json!({"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}))
-            .contract("Reads a UTF-8 text file inside the workspace and returns its content plus a SHA-256 `content_hash`. The broker records that hash in this session's read ledger, which is what makes stale-edit detection possible later. Use it before editing any file you have not seen in this session, and again after a STALE_FILE error or an external change. Caveats: in host mode paths are confined to the workspace, secret material (.env, keys, vault paths) is blocked, non-UTF-8 files fail with code \"binary\", and `max_bytes` (default 512KiB) truncates with `truncated:true` while `bytes` still reports the full size. Skip it for searching many files (use fs.grep) or listing names (use fs.glob).")
-            .with_output(json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"bytes":{"type":"integer"},"truncated":{"type":"boolean"},"content_hash":{"type":"string"}},"required":["path","content"] })),
-        ToolDef::new("fs", "edit", "Replace the unique occurrence of `search` with `replace` in a file.",
-            json!({"type":"object","properties":{"path":{"type":"string"},"search":{"type":"string"},"replace":{"type":"string"}},"required":["path","search","replace"],"additionalProperties":false})).mutating()
-            .contract("Replaces the single unique occurrence of the exact string `search` with `replace` and returns the new content hash. Before writing, it verifies the file still matches the hash recorded when this session last read it: if the file changed underneath you (shell command, formatter, user edit), the call rejects with retryable code STALE_FILE and nothing is written \u{2014} catch it, re-read the file, and patch again in the same script. If `search` occurs zero or multiple times the call fails with `edit_no_unique_match` and details listing occurrence lines (or nearest lines when absent), so widen the search with surrounding context instead of guessing. Use it for surgical changes; skip it for whole-file rewrites (fs.write) and never pass a search string you have not confirmed by reading the file first in this session."),
+        ToolDef::new("fs", "read", "Read a UTF-8 file or 1-based line range (host mode confines paths and blocks secrets).",
+            json!({"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"integer","minimum":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}))
+            .contract("Reads a UTF-8 text file (or optional 1-based inclusive start_line..end_line slice) inside the workspace and returns its content, total_lines, and SHA-256 `content_hash`. The broker records that hash in this session's read ledger, which is what makes stale-edit detection possible later. Use it before editing any file you have not seen in this session, and again after a STALE_FILE error or an external change. Caveats: in host mode paths are confined to the workspace, secret material (.env, keys, vault paths) is blocked, non-UTF-8 files fail with code \"binary\", and `max_bytes` (default 512KiB) truncates with `truncated:true` while `bytes` still reports the full size. Skip it for searching many files (use fs.grep) or listing names (use fs.glob).")
+            .with_output(json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"bytes":{"type":"integer"},"total_lines":{"type":"integer"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"truncated":{"type":"boolean"},"content_hash":{"type":"string"}},"required":["path","content"] })),
+        ToolDef::new("fs", "edit", "Replace unique `search` strings (single or atomic `edits` array) with `replace` in a file.",
+            json!({"anyOf":[
+                {"type":"object","properties":{"path":{"type":"string"},"search":{"type":"string"},"replace":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","search","replace"],"additionalProperties":false},
+                {"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"object","properties":{"search":{"type":"string"},"replace":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["search","replace"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}
+            ]})).mutating()
+            .contract("Replaces unique occurrences (or all occurrences when replace_all=true) sequentially via either search/replace or an atomic edits[] array and returns the new content hash. Before writing, it verifies the file still matches the hash recorded when this session last read it: if the file changed underneath you, the call rejects with retryable code STALE_FILE and nothing is written. If any search fails uniqueness or is missing, the entire batch aborts without modifying disk and returns `edit_no_unique_match` diagnostics. Use it for surgical single or batched edits; skip it for whole-file rewrites (fs.write)."),
         ToolDef::new("fs", "write", "Write a whole file (workspace-confined in host mode).",
             json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false})).mutating()
             .contract("Writes the complete file content, creating parent directories as needed, and records the new content hash in the session read ledger. When this session previously read the file, the same STALE_FILE check as fs.edit applies: a file that changed externally since your last read is rejected (retryable) so a blind overwrite cannot silently discard someone else's edit. Use it for new files and full rewrites; skip it for small patches where fs.edit's unique-match guard gives you a safety check. Caveat: this replaces content wholesale with no merge \u{2014} there is no partial-write mode."),
-        ToolDef::new("fs", "glob", "List files matching a glob pattern (** supported).",
+        ToolDef::new("fs", "list", "List direct children of a directory (skipping protected/secret files).",
+            json!({"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}))
+            .contract("Lists up to 500 direct entries of a workspace directory sorted by name with kind (dir, file, other) and byte size. Protected files and secret directories are skipped automatically, and paths stay confined to the workspace in host mode. Use it for quick top-down orientation; skip it for deep recursive searches where fs.glob is faster."),
+        ToolDef::new("fs", "delete", "Delete a regular workspace file (confined, protected-checked, and stale-checked).",
+            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false})).mutating()
+            .contract("Removes a regular file inside the workspace after checking stale-read baseline and policy rules. Symlinks, directories, and protected files are rejected, and deletions are covered by the turn Git snapshot for rewind. Use it to remove obsolete files cleanly; skip it for directories or untracked temporary cleanup outside the workspace."),
+        ToolDef::new("fs", "rename", "Rename or move a workspace file (confined, protected-checked, and stale-checked).",
+            json!({"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"],"additionalProperties":false})).mutating()
+            .contract("Moves a regular workspace file from `from` to `to`, creating parent directories as needed and carrying over its read-ledger hash. Both paths are checked against protected rules, symlinks, and stale baselines, and modifying policy files prompts HITL in host mode. Use it instead of read+write+delete when relocating code cleanly."),
+        ToolDef::new("fs", "glob", "List files matching a glob pattern (**, {a,b} supported).",
             json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"],"additionalProperties":false}))
-            .contract("Lists workspace files matching a `/`-separated glob pattern where `**` matches any number of path segments, `*` any run within one segment, and `?` a single character. Results are workspace-relative, sorted, and capped at 1000 entries; `.git`, `target`, `node_modules`, and `.airlock` are never walked. Use it to discover files before reading or grepping them. Skip it when you already know the path \u{2014} a direct fs.read is one call \u{2014} and skip it for content search, which is fs.grep's job."),
-        ToolDef::new("fs", "grep", "Regex search over workspace files (line results, capped).",
-            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"}},"required":["pattern"],"additionalProperties":false}))
-            .contract("Runs a Rust-regex search over workspace text files and returns up to 200 line matches with 1-based line numbers and 300-character line previews. It scans a single file when `path` names one, otherwise walks the tree (skipping `.git`, `target`, `node_modules`, `.airlock`, and binary-looking files). Use it to locate definitions and call sites before reading the surrounding code. Caveats: an invalid regex is a validation error, results silently stop at the 200-match cap, and it searches content \u{2014} use fs.glob when you only need filenames. Skip it for a single known file; fs.read is exact and cheaper."),
+            .contract("Lists workspace files matching a `/`-separated glob pattern where `**` matches any number of path segments, `*` any run within one segment, `{a,b}` bounded alternatives, and `?` a single character. Results are workspace-relative, sorted, and capped at 1000 entries (truncated:true if more exist); build/cache/vcs dirs are skipped. Use it to discover files before reading or grepping them; skip it when searching content (fs.grep)."),
+        ToolDef::new("fs", "grep", "Regex or literal search over workspace files with optional glob, case sensitivity, and context lines.",
+            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"case_insensitive":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":5}},"required":["pattern"],"additionalProperties":false}))
+            .contract("Runs a Rust-regex (or escaped `literal`) search over workspace text files with optional `glob` filename filtering, `case_insensitive`, and up to 5 lines of surrounding `context`, returning up to 200 matches plus `truncated` and `skipped` counts. Secret redaction runs before regex matching, and binary or oversized files are skipped safely. Use it to locate definitions and call sites; skip it for whole-file reading (fs.read) or pure filename matching (fs.glob)."),
         ToolDef::new("sh", "run", "Run a shell command: sh.run(cmd, {timeoutMs, async}) or sh.run({cmd,...}). Offline host commands run in an isolated workspace.",
             json!({"anyOf":[
                 {"type":"object","properties":{"cmd":{"type":"string"},"network":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1},"timeoutMs":{"type":"integer","minimum":1},"async":{"type":"boolean"}},"required":["cmd"],"additionalProperties":false},
@@ -995,9 +1433,15 @@ pub fn builtin_tools() -> Vec<ToolDef> {
         ToolDef::new("git", "status", "git status --porcelain.",
             json!({"type":"object","properties":{},"additionalProperties":false}))
             .contract("Returns the current branch and porcelain status entries (status code + path) for the workspace. Use it to see exactly what changed before reviewing a diff or declaring a task done. It is read-only and cheap, and safe to call any number of times. Skip it when you only need file contents \u{2014} fs.read and git.diff answer those directly." ),
-        ToolDef::new("git", "diff", "git diff (optionally scoped to a path).",
-            json!({"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}))
-            .contract("Returns the unstaged `git diff` (no color), optionally scoped to one workspace path, truncated at 64KiB with a `truncated` flag. Use it to review your own edits line-by-line before finishing, and to confirm a snapshot/rewind restored what you expected. Caveat: it shows only unstaged changes against the index, so brand-new untracked files appear in git.status but not here. Skip it for files you have the full content of already; the diff adds nothing over fs.read there."),
+        ToolDef::new("git", "diff", "git diff (staged/ref/path options).",
+            json!({"type":"object","properties":{"path":{"type":"string"},"staged":{"type":"boolean"},"ref":{"type":"string"}},"additionalProperties":false}))
+            .contract("Returns the confined `git diff` (no color, optional `staged`, `ref`, and workspace `path` scoping), truncated at 64KiB with a `truncated` flag. Protected paths and external submodules are excluded, and refs starting with `-` are rejected. Use it to inspect unstaged, staged, or commit-relative changes; skip it for reading whole unchanged files (fs.read)."),
+        ToolDef::new("git", "log", "Recent git commits (confined, bounded).",
+            json!({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50},"path":{"type":"string"},"ref":{"type":"string"}},"additionalProperties":false}))
+            .contract("Lists up to 50 recent Git commits (hash, short_hash, author, date, subject) optionally scoped to a `ref` and workspace `path`. Protected files are excluded, Git hooks/filters/textconv stay disabled, and leading-dash refs are rejected. Use it to understand recent history before changing unfamiliar code; skip it when only the working-tree diff matters."),
+        ToolDef::new("git", "show", "Inspect one git commit or ref diff cleanly.",
+            json!({"type":"object","properties":{"ref":{"type":"string"},"path":{"type":"string"}},"additionalProperties":false}))
+            .contract("Shows the commit summary, diffstat, and patch for a validated `ref` (default HEAD), optionally scoped to a workspace `path` and capped at 64KiB. External submodules, filters, and protected paths are excluded automatically. Use it after `git.log` to inspect how a specific change was implemented; skip it for current uncommitted edits (git.diff)."),
         ToolDef::new("agent", "run", "Run a bounded subagent on a cheap/fast model; returns JSON validated against `schema`.",
             json!({"type":"object","properties":{"prompt":{"type":"string"},"schema":{"type":"object"}},"required":["prompt"],"additionalProperties":false})).egress()
             .contract("Delegates one bounded subtask to a subagent running on the fast model tier and returns a JSON value validated against your `schema` (default: any object). The subagent can make one exec call through the same broker, has no delegation or background jobs, and must return JSON that validates against the requested schema. Use it when a parallelizable side-quest would otherwise pollute your context \u{2014} summarised findings in, bulk work out. Skip it for fact-finding you can finish in one direct exec, and note some model profiles disable delegation entirely (`allow_subagents=false`), in which case this call rejects with `subagents_disabled` and you should just do the work yourself."),
@@ -1532,5 +1976,100 @@ mod tests {
         let res = b.call("q", "run", &json!({"sql": "SELECT 1", "async": true})).unwrap();
         assert_eq!(res["submitted"], true);
         assert_eq!(seen.lock().unwrap().clone(), Some(json!({"sql": "SELECT 1", "async": true})));
+    }
+
+    #[test]
+    fn upgraded_file_tools_cover_ranges_multiedit_list_delete_rename_glob_grep() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".venv/lib")).unwrap();
+        std::fs::write(root.join(".venv/lib/skip.py"), "hello").unwrap();
+        std::fs::write(root.join("src/a.rs"), "line1\nline2\nfn alpha() {}\nfn beta() {}\n").unwrap();
+        std::fs::write(root.join("src/b.bin"), b"abc\x00def").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let b = broker(root);
+        let range = b.call("fs", "read", &json!({"path": "src/a.rs", "start_line": 2, "end_line": 3})).unwrap();
+        assert_eq!(range["content"], "line2\nfn alpha() {}");
+        assert_eq!(range["total_lines"], 4);
+
+        // Atomic multi-edit rollback when 2nd edit fails:
+        let fail_batch = b.call("fs", "edit", &json!({"path": "src/a.rs", "edits": [
+            {"search": "line1", "replace": "ONE"},
+            {"search": "nonexistent", "replace": "X"}
+        ]})).unwrap_err();
+        assert_eq!(fail_batch.code, "edit_no_unique_match");
+        assert_eq!(fail_batch.details["details"]["edit_index"], 1);
+        assert!(std::fs::read_to_string(root.join("src/a.rs")).unwrap().starts_with("line1"));
+
+        // Valid multi-edit + replace_all:
+        let ok_batch = b.call("fs", "edit", &json!({"path": "src/a.rs", "edits": [
+            {"search": "line1", "replace": "LINE1"},
+            {"search": "fn ", "replace": "pub fn ", "replace_all": true}
+        ]})).unwrap();
+        assert_eq!(ok_batch["replacements"], 3);
+        let updated = std::fs::read_to_string(root.join("src/a.rs")).unwrap();
+        assert!(updated.contains("pub fn alpha()") && updated.contains("pub fn beta()"));
+
+        // Nearest lines finds leading-column mismatch via token overlap:
+        let near = b.call("fs", "edit", &json!({"path": "src/a.rs", "search": "async fn alpha() {}"})).unwrap_err();
+        assert_eq!(near.code, "validation"); // replace is required
+        let near2 = b.call("fs", "edit", &json!({"path": "src/a.rs", "search": "async fn alpha() {}", "replace": "x"})).unwrap_err();
+        assert_eq!(near2.details["details"]["nearest_lines"][0]["preview"], "pub fn alpha() {}");
+
+        // fs.list + fs.rename + fs.delete:
+        let listed = b.call("fs", "list", &json!({"path": "."})).unwrap();
+        let names: Vec<_> = listed["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"Cargo.toml") && names.contains(&"src"), "{names:?}");
+        b.call("fs", "rename", &json!({"from": "src/a.rs", "to": "src/moved.rs"})).unwrap();
+        assert!(!root.join("src/a.rs").exists() && root.join("src/moved.rs").exists());
+        b.call("fs", "edit", &json!({"path": "src/moved.rs", "search": "LINE1", "replace": "L1"})).unwrap();
+        b.call("fs", "delete", &json!({"path": "src/moved.rs"})).unwrap();
+        assert!(!root.join("src/moved.rs").exists());
+
+        // fs.glob brace expansion & .venv skip:
+        let glob = b.call("fs", "glob", &json!({"pattern": "**/*.{rs,toml}"})).unwrap();
+        assert_eq!(glob["matches"], json!(["Cargo.toml"]));
+        assert_eq!(glob["truncated"], false);
+
+        // fs.grep glob, literal, case_insensitive, context, binary skip:
+        std::fs::write(root.join("src/note.txt"), "before\nDemo.[Test]\nafter\n").unwrap();
+        let grep = b.call("fs", "grep", &json!({
+            "pattern": "demo.[test]", "glob": "**/*.txt", "literal": true, "case_insensitive": true, "context": 1
+        })).unwrap();
+        let m = &grep["matches"][0];
+        assert_eq!(m["line"], 2);
+        assert_eq!(m["before"], json!(["before"]));
+        assert_eq!(m["after"], json!(["after"]));
+        assert_eq!(grep["truncated"], false);
+    }
+
+    #[test]
+    fn git_diff_staged_log_show_and_ref_validation() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(root).output().unwrap();
+            assert!(out.status.success(), "{:?}", out);
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "Tester"]);
+        std::fs::write(root.join("f.txt"), "v1\n").unwrap();
+        git(&["add", "f.txt"]);
+        git(&["commit", "-q", "-m", "initial commit"]);
+        std::fs::write(root.join("f.txt"), "v2\n").unwrap();
+        git(&["add", "f.txt"]);
+
+        let b = broker(root);
+        let staged = b.call("git", "diff", &json!({"staged": true})).unwrap();
+        assert!(staged["diff"].as_str().unwrap().contains("+v2"));
+        let log = b.call("git", "log", &json!({"limit": 5})).unwrap();
+        assert_eq!(log["commits"][0]["subject"], "initial commit");
+        let show = b.call("git", "show", &json!({"ref": "HEAD"})).unwrap();
+        assert!(show["output"].as_str().unwrap().contains("+v1"));
+        assert_eq!(b.call("git", "show", &json!({"ref": "--exec=evil"})).unwrap_err().code, "validation");
+        assert_eq!(b.call("git", "diff", &json!({"ref": "--ext-diff"})).unwrap_err().code, "validation");
     }
 }
