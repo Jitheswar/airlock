@@ -19,6 +19,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// A single KV item must fit alongside the script in the default 16 MiB isolate.
+// Enforce this on read too, including externally replaced session files.
+const MAX_ENTRY: usize = 8 * 1024 * 1024;
+
+fn check_entry_size(bytes: usize) -> TResult<()> {
+    if bytes > MAX_ENTRY {
+        return Err(ToolError::new("resource_limit", "KV item exceeds 8 MiB. Use smaller chunks."));
+    }
+    Ok(())
+}
+
 pub const TEXT_TURN_CAP: usize = 8 * 1024;
 pub const CONTEXT_HIGH_WATER_CHARS: usize = 120_000;
 
@@ -72,6 +83,7 @@ impl DiskKv {
         self.put_bytes(key, value.as_bytes())
     }
     pub fn put_bytes(&self, key: &str, bytes: &[u8]) -> TResult<String> {
+        check_entry_size(bytes.len())?;
         self.entry(key, true).and_then(|entry| entry.write(bytes))
             .map_err(|e| ToolError::new("kv", format!("write entry {key:?}: {e}")))?;
         Ok(key.to_string())
@@ -85,10 +97,14 @@ impl DiskKv {
         String::from_utf8(b).map_err(|e| ToolError::new("kv", format!("KV entry {key} is not UTF-8: {e}")))
     }
     pub fn get_bytes(&self, key: &str) -> TResult<Vec<u8>> {
-        self.entry(key, false).and_then(|entry| entry.read()).map_err(|e| {
+        let mut bytes = Vec::new();
+        self.entry(key, false).and_then(|entry| entry.open(false))
+            .and_then(|file| file.take(MAX_ENTRY as u64 + 1).read_to_end(&mut bytes)).map_err(|e| {
             let code = if e.kind() == io::ErrorKind::NotFound { "kv_not_found" } else { "kv" };
             ToolError::new(code, format!("read entry {key:?}: {e}")).with_detail("key", json!(key))
-        })
+        })?;
+        check_entry_size(bytes.len())?;
+        Ok(bytes)
     }
     pub fn has(&self, key: &str) -> bool { self.entry(key, false).and_then(|entry| entry.open(false)).is_ok() }
 }

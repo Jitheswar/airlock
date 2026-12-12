@@ -36,6 +36,8 @@ impl Default for SandboxLimits {
     }
 }
 
+const MIB: usize = 1024 * 1024;
+
 struct PendingCall {
     namespace: String,
     name: String,
@@ -45,6 +47,10 @@ struct PendingCall {
 #[derive(Default)]
 struct SharedInner {
     pending: BTreeMap<i64, PendingCall>,
+    host_calls: usize,
+    host_bytes: usize,
+    reply_bytes: usize,
+    limited: bool,
     next_id: i64,
     texts: Vec<String>,
     text_bytes: usize,
@@ -61,6 +67,30 @@ struct Shared { inner: Mutex<SharedInner> }
 
 impl Shared {
     fn new() -> Self { Self { inner: Mutex::new(SharedInner::default()) } }
+    // QuickJS cannot account for allocations retained in Rust or on disk.
+    // Charge every crossing, including empty writes and direct __host_* calls.
+    // Once exhausted, catching the JS error cannot authorize more mutations.
+    fn charge(&self, bytes: usize, per_call: usize) -> crate::TResult<()> {
+        let mut state = self.inner.lock().unwrap();
+        if state.limited || state.host_calls >= 512 || bytes > per_call || bytes > 8 * MIB - state.host_bytes {
+            state.limited = true;
+            return Err(error::resources());
+        }
+        state.host_calls += 1;
+        state.host_bytes += bytes;
+        Ok(())
+    }
+    fn reply(&self, encoded: String) -> String {
+        let mut state = self.inner.lock().unwrap();
+        if encoded.len() > 16 * MIB - state.reply_bytes {
+            state.limited = true;
+            return host_result(Err(error::resources()));
+        }
+        state.reply_bytes += encoded.len();
+        encoded
+    }
+    fn limited(&self) -> bool { self.inner.lock().unwrap().limited }
+
     // The interrupt, promise loop and meter must charge the same amount.
     // Subtract at full precision so repeated short pauses do not accumulate.
     fn active_ms(&self, elapsed: Duration) -> u64 {
@@ -188,6 +218,7 @@ fn host_result(result: crate::TResult<Value>) -> String {
 }
 
 fn host_exec(broker: &Broker, shared: &Shared, id: i64) -> crate::TResult<Value> {
+    shared.charge(0, 0)?;
     let call = shared.inner.lock().unwrap().pending.remove(&id)
         .ok_or_else(|| crate::ToolError::new("orphan_expired", format!("call {id} is no longer pending")))?;
     let args: Value = serde_json::from_str(&call.args_json)
@@ -201,6 +232,7 @@ fn host_exec(broker: &Broker, shared: &Shared, id: i64) -> crate::TResult<Value>
 }
 
 fn emit_text(shared: &Shared, kv: &DiskKv, mut text: String) -> crate::TResult<Value> {
+    shared.charge(text.len(), 4 * MIB)?;
     crate::security::clean(&mut text);
     let mut state = shared.inner.lock().unwrap();
     let remaining = TEXT_TURN_CAP.saturating_sub(state.text_bytes);
@@ -226,6 +258,7 @@ impl Sandbox {
     pub fn run(&self, code: &str) -> SandboxOutcome {
         use rquickjs::{function::Func, CatchResultExt, Context, Runtime};
         if self.broker.cancellation().is_cancelled() { return self.fail("Turn cancelled"); }
+        if code.len() > MIB { return self.finish(&Shared::new(), Some(error::resources()), 0); }
         let runtime = match Runtime::new() {
             Ok(r) => r,
             Err(e) => return self.fail(&format!("runtime init: {e}")),
@@ -244,6 +277,7 @@ impl Sandbox {
             runtime.set_interrupt_handler(Some(Box::new(move || {
                 ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= limits.cpu_ticks
                     || cancel.is_cancelled()
+                    || shared.limited()
                     || deadline.is_some_and(|deadline| Instant::now() >= deadline)
                     || shared.active_ms(start.elapsed()) >= limits.wall_ms
             })));
@@ -267,6 +301,9 @@ impl Sandbox {
             {
                 let sh = shared.clone();
                 g.set("__host_register", Func::from(move |ns: String, name: String, args_json: String| {
+                    if sh.charge(ns.len() + name.len(), 256).is_err() || sh.charge(args_json.len(), MIB).is_err() {
+                        return 0;
+                    }
                     let mut inner = sh.inner.lock().unwrap();
                     inner.next_id += 1;
                     let id = inner.next_id;
@@ -280,25 +317,33 @@ impl Sandbox {
                 let sh = shared.clone();
                 let b = broker.clone();
                 g.set("__host_wait", Func::from(move |handle: String| {
+                    if let Err(e) = sh.charge(handle.len(), 256) { return host_result(Err(e)); }
                     let t = Instant::now();
                     let v = b.wait_handle(&handle);
                     sh.add_pause(t.elapsed());
                     if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
                         sh.inner.lock().unwrap().done.push(format!("[JOB_WAIT] {handle}"));
                     }
-                    serde_json::to_string(&v).unwrap_or_else(|_| "{\"ok\":false}".into())
+                    sh.reply(v.to_string())
                 }))?;
             }
             {
                 let b = broker.clone();
+                let sh = shared.clone();
                 g.set("__host_context_list", Func::from(move || {
+                    if sh.charge(0, 0).is_err() { return "[]".into(); }
                     match b.context_manager() {
                         Some(cm) => serde_json::to_string(&cm.list()).unwrap_or_else(|_| "[]".into()),
                         None => "[]".into(),
                     }
                 }))?;
                 let b = broker.clone();
+                let sh = shared.clone();
                 g.set("__host_context_prune", Func::from(move |ids_json: String, replacement: Option<String>| {
+                    if let Err(e) = sh.charge(ids_json.len(), 16 * 1024)
+                        .and_then(|_| sh.charge(replacement.as_ref().map_or(0, String::len), 1024)) {
+                        return host_result(Err(e));
+                    }
                     let ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
                     match b.context_manager() {
                         Some(cm) => match cm.prune(&ids, replacement) {
@@ -311,7 +356,9 @@ impl Sandbox {
             }
             {
                 let b = broker.clone();
+                let sh = shared.clone();
                 g.set("__host_clarify", Func::from(move |question: String, bg_json: String| {
+                    if let Err(e) = sh.charge(question.len() + bg_json.len(), 8192) { return host_result(Err(e)); }
                     let bg: Vec<String> = serde_json::from_str(&bg_json).unwrap_or_default();
                     b.request_clarification(&question, &bg);
                     json!({"ok": true, "background": bg}).to_string()
@@ -320,6 +367,7 @@ impl Sandbox {
             {
                 let sh = shared.clone();
                 g.set("__host_handoff", Func::from(move |json_text: String| {
+                    if sh.charge(json_text.len(), 32 * 1024).is_err() { return; }
                     let mut v: Value = serde_json::from_str(&json_text).unwrap_or(Value::Null);
                     crate::security::scrub(&mut v);
                     sh.inner.lock().unwrap().handoff = Some(v);
@@ -331,13 +379,17 @@ impl Sandbox {
                     names.entry(tool.ns).or_default().push(tool.name);
                 }
                 let toolmap = json!(names).to_string();
-                g.set("__host_toolmap", Func::from(move || toolmap.clone()))?;
+                let sh = shared.clone();
+                g.set("__host_toolmap", Func::from(move || {
+                    if sh.charge(toolmap.len(), MIB).is_err() { return "{}".into(); }
+                    toolmap.clone()
+                }))?;
             }
             {
                 let hb = broker.clone();
                 let hs = shared.clone();
                 g.set("__host_exec", Func::from(move |id: i64| {
-                    host_result(host_exec(&hb, &hs, id))
+                    hs.reply(host_result(host_exec(&hb, &hs, id)))
                 }))?;
             }
             {
@@ -348,6 +400,8 @@ impl Sandbox {
             {
                 let sh = shared.clone();
                 g.set("__host_media", Func::from(move |kind: String, b64: String, mime: String| {
+                    if let Err(e) = sh.charge(kind.len() + mime.len(), 256)
+                        .and_then(|_| sh.charge(b64.len(), 4 * MIB)) { return host_result(Err(e)); }
                     let mut state = sh.inner.lock().unwrap();
                     let result = if b64.len() > (4 * 1024 * 1024_usize).saturating_sub(state.media_bytes) || state.media.len() >= 16 {
                         Err(crate::ToolError::new("output_limit", "media exceeds the per-turn output limit"))
@@ -363,9 +417,12 @@ impl Sandbox {
                 }))?;
             }
             {
+                let sh = shared.clone();
                 let kv_s = kv.clone();
                 g.set("__host_store", Func::from(move |key: String, value: String| {
                     host_result((|| {
+                        sh.charge(key.len(), 1024)?;
+                        sh.charge(value.len(), MIB)?;
                         if ["context/", "mask/", "spill/"].iter().any(|prefix| key.starts_with(prefix)) {
                             return Err(crate::ToolError::new("validation", format!("reserved KV key {key:?}")));
                         }
@@ -379,35 +436,42 @@ impl Sandbox {
             }
             {
                 let kv2 = kv.clone();
+                let sh = shared.clone();
                 g.set("__host_load", Func::from(move |key: String| {
+                    if let Err(e) = sh.charge(key.len(), 1024) { return host_result(Err(e)); }
                     let data = if key.starts_with("spill/") {
                         kv2.get_str(&key).map(Value::String)
                     } else {
                         kv2.get(&key)
                     };
-                    host_result(match data {
+                    sh.reply(host_result(match data {
                         Ok(mut value) => {
                             crate::security::scrub(&mut value);
                             Ok(json!({"found":true,"value":value}))
                         }
                         Err(e) if e.code == "kv_not_found" => Ok(json!({"found":false})),
                         Err(e) => Err(e),
-                    })
+                    }))
                 }))?;
             }
             {
                 let sh = shared.clone();
                 g.set("__host_plan", Func::from(move |s: String| {
+                    if sh.charge(s.len(), 4096).is_err() { return; }
                     sh.inner.lock().unwrap().plan = Some(crate::security::redact(&s).into_owned());
                 }))?;
             }
             {
                 let b2 = broker.clone();
+                let sh = shared.clone();
                 g.set("__host_search", Func::from(move |q: String| {
+                    if sh.charge(q.len(), 4096).is_err() { return "[]".into(); }
                     serde_json::to_string(&b2.search(&q)).unwrap_or_else(|_| "[]".into())
                 }))?;
                 let b3 = broker.clone();
+                let sh = shared.clone();
                 g.set("__host_describe", Func::from(move |name: String| -> String {
+                    if sh.charge(name.len(), 256).is_err() { return String::new(); }
                     match b3.describe(&name) {
                         Ok(d) => d,
                         Err(e) => format!("[error] {}: {}", e.code, e.message),
@@ -428,6 +492,8 @@ impl Sandbox {
         let exceeded = || {
             if self.broker.cancellation().is_cancelled() {
                 Some(ToolError::cancelled())
+            } else if shared.limited() {
+                Some(error::resources())
             } else if ticks.load(std::sync::atomic::Ordering::Relaxed) >= self.limits.cpu_ticks {
                 Some(error::cpu())
             } else if deadline.is_some_and(|d| Instant::now() >= d) || shared.active_ms(start.elapsed()) >= self.limits.wall_ms {
@@ -454,9 +520,13 @@ impl Sandbox {
 
     fn finish(&self, shared: &Shared, error: Option<ToolError>, elapsed_ms: u64) -> SandboxOutcome {
         let mut state = shared.inner.lock().unwrap();
-        let aborted = std::mem::take(&mut state.pending).into_iter().map(|(id, call)| {
+        let orphan_count = state.pending.len();
+        let mut aborted = std::mem::take(&mut state.pending).into_iter().take(8).map(|(id, call)| {
             crate::security::redact(&format!("{}.{}#{id}", call.namespace, call.name)).into_owned()
         }).collect::<Vec<_>>();
+        if orphan_count > aborted.len() {
+            aborted.push(format!("{} more unawaited calls", orphan_count - aborted.len()));
+        }
         let texts = std::mem::take(&mut state.texts);
         let media = std::mem::take(&mut state.media);
         let plan = state.plan.take();
@@ -645,6 +715,32 @@ mod tests {
         let out = sb.run("while (true) {}");
         assert_eq!(out.error.unwrap().code, "cpu_limit");
         assert!(t0.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn host_allocations_are_bounded_even_when_the_guest_catches_errors() {
+        let (dir, broker, kv) = setup();
+        let sandbox = Sandbox::new(broker, kv.clone(), Default::default());
+        for code in [
+            "for(let i=0;i<2000;i++)tools.fs.write({path:'skip',content:'unused'})",
+            "for(let i=0;i<2000;i++)try { text('') } catch {}",
+            "const s='a'.repeat(500000); for(let i=0;i<30;i++) __host_register('x','y',s)",
+            "try {store('too-big','x'.repeat(1100000))} catch {}",
+            "setPlan('x'.repeat(5000))",
+        ] {
+            let script = format!("{code}; await tools.fs.write({{path:'skip',content:'must not run'}})");
+            let out = sandbox.run(&script);
+            assert_eq!(out.error.unwrap().code, "resource_limit", "{:?}", out.ledger);
+            assert!(out.aborted_orphans.len() <= 9);
+            assert!(!dir.path().join("skip").exists());
+            assert!(!kv.has("too-big"));
+        }
+        assert_eq!(sandbox.run(&" ".repeat(MIB + 1)).error.unwrap().code, "resource_limit");
+        kv.put_str("oversize", "{}").unwrap();
+        let file = kv.dir().join(crate::kv::content_hash(b"oversize"));
+        std::fs::File::create(file).unwrap().set_len(32 * MIB as u64).unwrap();
+        assert_eq!(sandbox.run("load('oversize')").error.unwrap().code, "resource_limit");
+        assert_eq!(sandbox.run("text('ready')").texts, ["ready"]);
     }
 
     #[test]

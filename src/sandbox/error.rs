@@ -2,6 +2,13 @@ use crate::ToolError;
 use rquickjs::CaughtError;
 use serde_json::json;
 
+pub(super) fn resources() -> ToolError {
+    ToolError::new(
+        "resource_limit",
+        "Too many calls or too much data in one exec. Split the work into smaller steps.",
+    )
+}
+
 pub(super) fn memory() -> ToolError {
     ToolError::new(
         "memory_limit",
