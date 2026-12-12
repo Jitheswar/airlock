@@ -513,11 +513,6 @@ mod tests {
             Ok((200, v.clone(), v.to_string()))
         }
     }
-    fn tmp() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("airlock-sess-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
     fn git_init(root: &Path) {
         for a in [&["init", "-q"][..], &["config", "user.email", "t@t"][..], &["config", "user.name", "t"][..]] {
             Command::new("git").args(a).current_dir(root).output().unwrap();
@@ -525,25 +520,26 @@ mod tests {
     }
     #[test]
     fn snapshot_and_rewind() {
-        let root = tmp();
-        git_init(&root);
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        git_init(root);
         std::fs::write(root.join("a.txt"), "v1").unwrap();
-        let store = SessionStore::open(&root, "snap1").unwrap();
-        let tree = git_snapshot(&root, &store, 0).unwrap().unwrap();
+        let store = SessionStore::open(root, "snap1").unwrap();
+        let tree = git_snapshot(root, &store, 0).unwrap().unwrap();
         assert!(!tree.is_empty());
         std::fs::write(root.join("a.txt"), "v2").unwrap();
         std::fs::write(root.join("b.txt"), "new").unwrap();
-        git_rewind(&root, &store, 0).unwrap();
+        git_rewind(root, &store, 0).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v1");
         assert!(!root.join("b.txt").exists(), "file added after snapshot must be removed");
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn runner_exec_loop_and_resume() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::write(root.join("hello.txt"), "world").unwrap();
-        let store = SessionStore::open(&root, "run1").unwrap();
-        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let store = SessionStore::open(root, "run1").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
         let call_body = json!({"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments": "{\"code\":\"const r=await tools.fs.read({path:\\\"hello.txt\\\"}); text(r.content);\"}"}}]}}]});
         let final_body = json!({"choices":[{"message":{"content":"done-loop"}}]});
         let mock = StdArc::new(ScriptMock { bodies: Mutex::new(vec![call_body, final_body]), idx: Mutex::new(0) });
@@ -551,7 +547,7 @@ mod tests {
             provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
             model: "m".into(), fast_model: None, api_key: "k".into(), caps: crate::ir::ProviderCapabilities::default(),
         }], mock);
-        let runner = Runner { root: root.clone(), store: store.clone(), broker, chain, limits: SandboxLimits::default(), max_turns: 4, deadline_ms: 0, ablation: Ablation::default(), routing: Default::default(), steering: Default::default(), boundary: Default::default(), policy: Default::default() };
+        let runner = Runner { root: root.to_owned(), store: store.clone(), broker, chain, limits: SandboxLimits::default(), max_turns: 4, deadline_ms: 0, ablation: Ablation::default(), routing: Default::default(), steering: Default::default(), boundary: Default::default(), policy: Default::default() };
         let out = runner.run_prompt("read hello").unwrap();
         assert!(out.contains("done-loop"), "{out}");
         let evs = store.read_all().unwrap();
@@ -560,7 +556,6 @@ mod tests {
         // resume: history rebuilds without error
         let hist = events_to_history(&evs);
         assert!(hist.len() >= 3);
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn turn_clock_formats_real_signals() {
@@ -593,17 +588,18 @@ mod tests {
 
     #[test]
     fn runner_surfaces_elapsed_and_profile_prompt() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::write(root.join("hello.txt"), "world").unwrap();
-        let store = SessionStore::open(&root, "timing1").unwrap();
-        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let store = SessionStore::open(root, "timing1").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
         let mock = StdArc::new(CaptureMock { requests: Mutex::new(vec![]), idx: Mutex::new(0) });
         let chain = ProviderChain::with_transport(vec![Endpoint {
             provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
             model: "some-small-model".into(), fast_model: None, api_key: "k".into(), caps: crate::ir::ProviderCapabilities::default(),
         }], mock.clone());
         // guided ablation + subagents off, deadline set: all visible on the wire/result
-        let runner = Runner { root: root.clone(), store: store.clone(), broker: broker.clone(), chain,
+        let runner = Runner { root: root.to_owned(), store: store.clone(), broker: broker.clone(), chain,
             limits: SandboxLimits::default(), max_turns: 4, deadline_ms: 120_000,
             ablation: Ablation { prompt_profile: Some(crate::profiles::PromptProfile::Guided),
                 allow_subagents: Some(false), ..Default::default() },
@@ -623,14 +619,14 @@ mod tests {
         // subagent gate from the profile fired inside the sandbox exec
         let texts = tool.data["result"]["texts"].to_string();
         assert!(texts.contains("err:subagents_disabled"), "subagent gate must fire in exec, texts={texts}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn deadline_stops_loop() {
-        let root = tmp();
-        let store = SessionStore::open(&root, "dl1").unwrap();
-        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let store = SessionStore::open(root, "dl1").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
         // model always asks for another exec; a 1ms deadline must stop it
         // long before max_turns (25) is reached.
         let args = serde_json::to_string(&json!({"code": "text(1)"})).unwrap();
@@ -640,14 +636,13 @@ mod tests {
             provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
             model: "m".into(), fast_model: None, api_key: "k".into(), caps: crate::ir::ProviderCapabilities::default(),
         }], mock);
-        let runner = Runner { root: root.clone(), store: store.clone(), broker, chain,
+        let runner = Runner { root: root.to_owned(), store: store.clone(), broker, chain,
             limits: SandboxLimits::default(), max_turns: 25, deadline_ms: 1, ablation: Ablation::default(), routing: Default::default(), steering: Default::default(), boundary: Default::default(), policy: Default::default() };
         assert_eq!(runner.run_prompt("loop forever").unwrap_err().code, "deadline");
         let evs = store.read_all().unwrap();
         let tools = evs.iter().filter(|e| e.kind == "tool").count();
         assert!(tools < 25, "deadline must stop the loop, ran {tools} execs");
         assert!(evs.iter().any(|e| e.kind == "deadline"), "deadline event recorded");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     struct SeqMock { bodies: Mutex<Vec<Value>>, requests: Mutex<Vec<Value>> }
@@ -743,10 +738,11 @@ mod tests {
 
     #[test]
     fn resource_meter_includes_ctx_cache_cost_and_is_last_in_result() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::write(root.join("hello.txt"), "world").unwrap();
-        let store = SessionStore::open(&root, "meter").unwrap();
-        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let store = SessionStore::open(root, "meter").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
         let mut call = exec_response("const r=await tools.fs.read({path:'hello.txt'}); text(r.content);");
         call["usage"] = json!({"prompt_tokens":1000,"completion_tokens":200,"prompt_tokens_details":{"cached_tokens":500}});
         let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
@@ -754,7 +750,7 @@ mod tests {
             text_response("done")]), requests: Mutex::new(vec![]) });
         let profiles = crate::profiles::parse_config("[models.m]\ninput_per_mtok=1.0\noutput_per_mtok=2.0\n").unwrap();
         let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), profiles);
-        let out = full_runner(&root, store.clone(), broker, chain).run_prompt("read file").unwrap();
+        let out = full_runner(root, store.clone(), broker, chain).run_prompt("read file").unwrap();
         assert!(out.contains("done"), "{out}");
         let evs = store.read_all().unwrap();
         let tool = evs.iter().find(|e| e.kind == "tool").unwrap();
@@ -766,7 +762,6 @@ mod tests {
         let reqs = mock.requests.lock().unwrap();
         let wire = reqs[1].to_string();
         assert!(wire.ends_with(&format!("{}\"", sig.replace('"', "\\\""))) || wire.contains(sig), "meter reaches the wire");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -782,64 +777,65 @@ mod tests {
 
     #[test]
     fn steering_note_injected_at_next_turn_boundary() {
-        let root = tmp();
-        let store = SessionStore::open(&root, "steer").unwrap();
-        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let store = SessionStore::open(root, "steer").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
         let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
             exec_response("text('turn-one')"), text_response("done")]), requests: Mutex::new(vec![]) });
         let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), crate::profiles::Profiles::empty());
-        let mut runner = full_runner(&root, store.clone(), broker, chain);
+        let mut runner = full_runner(root, store.clone(), broker, chain);
         runner.steering = crate::steering::SteeringQueue::in_memory();
         runner.steering.submit_text("prefer the smaller patch").unwrap();
         runner.run_prompt("do work").unwrap();
         assert!(store.read_all().unwrap().iter().any(|e| e.kind == "steering"));
         let reqs = mock.requests.lock().unwrap();
         assert!(reqs[1].to_string().contains("[steering] prefer the smaller patch"), "note injected at boundary");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn structured_handoff_enforced_on_completion() {
-        let root = tmp();
-        let store = SessionStore::open(&root, "handoff").unwrap();
-        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let store = SessionStore::open(root, "handoff").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
         let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
             exec_response("handoff({what_changed:['a.rs'],what_checked:['cargo test'],needs_attention:['review diff']}); text('working');"),
             text_response("should not be reached")]), requests: Mutex::new(vec![]) });
         let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), crate::profiles::Profiles::empty());
-        let out = full_runner(&root, store.clone(), broker, chain).run_prompt("fix a.rs").unwrap();
+        let out = full_runner(root, store.clone(), broker, chain).run_prompt("fix a.rs").unwrap();
         assert!(out.contains("HANDOFF") && out.contains("- changed: a.rs") && out.contains("- attention: review diff"), "{out}");
         assert!(!out.contains("should not be reached"), "valid handoff ends the run");
         assert!(store.read_all().unwrap().iter().any(|e| e.kind == "handoff"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn dynamic_effort_dials_only_with_cache_safe_caps() {
-        let root = tmp();
-        let store = SessionStore::open(&root, "effort").unwrap();
-        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let store = SessionStore::open(root, "effort").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
         let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
             exec_response("const r=await tools.fs.read({path:'hello.txt'}); text(r.content);"),
             exec_response("const r=await tools.fs.read({path:'hello.txt'}); text(r.content);"),
             text_response("done")]), requests: Mutex::new(vec![]) });
         std::fs::write(root.join("hello.txt"), "world").unwrap();
         let chain = seq_chain(mock.clone(), "claude-sonnet-4-7", crate::ir::ProviderCapabilities::claude_frontier(), crate::profiles::Profiles::empty());
-        let mut runner = full_runner(&root, store, broker, chain);
+        let mut runner = full_runner(root, store, broker, chain);
         runner.routing = crate::routing::RoutingPolicy::new(
             crate::routing::Tier::Heavy, crate::ir::Speed::Standard, crate::ir::Effort::High, true, true);
         runner.run_prompt("reads").unwrap();
         let reqs = mock.requests.lock().unwrap();
         assert_eq!(reqs[0]["reasoning_effort"], "high");
         assert_eq!(reqs[1]["reasoning_effort"], "low", "mechanical reads dial down when cache-safe");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn model_pruning_replaces_stale_turn_with_load_ref() {
-        let root = tmp();
-        let store = SessionStore::open(&root, "prune").unwrap();
-        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let store = SessionStore::open(root, "prune").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
         let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
             exec_response("text('a'.repeat(500));"),
             exec_response("text('b'.repeat(500));"),
@@ -847,7 +843,7 @@ mod tests {
             exec_response("const r=context.prune(['t0']); text(JSON.stringify(r));"),
             text_response("done")]), requests: Mutex::new(vec![]) });
         let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::default(), crate::profiles::Profiles::empty());
-        let runner = full_runner(&root, store.clone(), broker, chain);
+        let runner = full_runner(root, store.clone(), broker, chain);
         runner.run_prompt("prune old").unwrap();
         let saved: Value = store.kv().get("context/t0").unwrap();
         assert_eq!(saved["texts"][0], "a".repeat(500));
@@ -858,20 +854,19 @@ mod tests {
         let wire = reqs[4].to_string();
         assert!(wire.contains("context/t0") && wire.contains("pruned"), "pruned turn became a disk ref: {wire}");
         assert!(wire.contains("\"role\":\"system\""), "prefix cache breakpoint preserved");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn inline_vs_search_signatures() {
-        let root = tmp();
-        let store = SessionStore::open(&root, "sig1").unwrap();
-        let broker = Broker::new(root.clone(), StdArc::new(|_| true));
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let store = SessionStore::open(root, "sig1").unwrap();
+        let broker = Broker::new(root.to_owned(), StdArc::new(|_| true));
         let chain = ProviderChain::new(vec![]);
-        let r = Runner { root: root.clone(), store, broker: broker.clone(), chain, limits: SandboxLimits::default(), max_turns: 1, deadline_ms: 0, ablation: Ablation::default(), routing: Default::default(), steering: Default::default(), boundary: Default::default(), policy: Default::default() };
+        let r = Runner { root: root.to_owned(), store, broker: broker.clone(), chain, limits: SandboxLimits::default(), max_turns: 1, deadline_ms: 0, ablation: Ablation::default(), routing: Default::default(), steering: Default::default(), boundary: Default::default(), policy: Default::default() };
         assert!(r.signatures_for_prompt().len() <= INLINE_TOOL_LIMIT);
         for i in 0..25 { broker.register(crate::tools::ToolDef::new("x", &format!("t{i}"), "d", json!({"type":"object"}))); }
         let sigs = r.signatures_for_prompt();
         assert!(sigs.iter().any(|s| s.contains("tools.search")));
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

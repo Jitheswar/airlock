@@ -842,11 +842,6 @@ impl ToolDef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn tmp() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("airlock-tools-test-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
     fn broker(root: &Path) -> Broker { Broker::new(root.to_path_buf(), Arc::new(|_| true)) }
 
     // Regression: a workspace reached through a symlink (macOS temp dirs:
@@ -856,9 +851,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_root_resolves_relative_paths() {
-        let real = tmp();
-        let link = tmp();
-        std::fs::remove_dir(&link).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let real = workspace.path().join("real");
+        let link = workspace.path().join("link");
+        std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         std::fs::write(real.join("a.txt"), "hello").unwrap();
         let b = broker(&link);
@@ -867,49 +863,48 @@ mod tests {
         let gr = b.call("fs", "grep", &json!({"pattern":"hello"})).unwrap();
         assert_eq!(gr["matches"].as_array().unwrap().len(), 1, "{gr}");
         assert_eq!(gr["matches"][0]["path"], "a.txt");
-        let _ = std::fs::remove_file(&link);
-        let _ = std::fs::remove_dir_all(&real);
     }
 
     #[test]
     fn fs_edit_unique_and_hints() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::write(root.join("a.txt"), "hello\nhello world\nbye\n").unwrap();
-        let b = broker(&root);
+        let b = broker(root);
         let e = b.call("fs", "edit", &json!({"path":"a.txt","search":"hello","replace":"x"})).unwrap_err();
         assert_eq!(e.code, "edit_no_unique_match");
         assert!(e.to_value().to_string().contains("occurrences"));
         b.call("fs", "edit", &json!({"path":"a.txt","search":"bye","replace":"ciao"})).unwrap();
         assert!(std::fs::read_to_string(root.join("a.txt")).unwrap().contains("ciao"));
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn blocked_secrets_and_escape() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::write(root.join(".env"), "SECRET=1").unwrap();
         std::fs::create_dir_all(root.join(".ssh")).unwrap();
         std::fs::write(root.join(".ssh/id_rsa"), "k").unwrap();
-        let b = broker(&root);
+        let b = broker(root);
         assert_eq!(b.call("fs", "read", &json!({"path":".env"})).unwrap_err().code, "blocked");
         assert_eq!(b.call("fs", "read", &json!({"path":".ssh/id_rsa"})).unwrap_err().code, "blocked");
         assert_eq!(b.call("fs", "read", &json!({"path":"../outside"})).unwrap_err().code, "blocked");
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn validation_failfast() {
-        let root = tmp();
-        let b = broker(&root);
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let b = broker(root);
         assert_eq!(b.call("fs", "read", &json!({"path": 3})).unwrap_err().code, "validation");
         assert_eq!(b.call("nope", "x", &json!({})).unwrap_err().code, "not_found");
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn taint_escalates_mutation_to_hitl() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::write(root.join("a.txt"), "data").unwrap();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen2 = seen.clone();
-        let b = Broker::new(root.clone(), Arc::new(move |r: &HitlRequest| { seen2.lock().unwrap().push(r.tool.clone()); false }));
+        let b = Broker::new(root.to_owned(), Arc::new(move |r: &HitlRequest| { seen2.lock().unwrap().push(r.tool.clone()); false }));
         // untrusted tool
         b.register(ToolDef::new("web", "fetch", "fetch url", json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false})).untrusted());
         // fake handler via MCP? instead: taint is set by dispatch; use registered mcp client
@@ -926,12 +921,12 @@ mod tests {
         assert_eq!(e.code, "hitl_denied");
         assert_eq!(seen.lock().unwrap().clone(), vec!["fs.edit".to_string()]);
         assert!(std::fs::read_to_string(root.join("a.txt")).unwrap().contains("data"));
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn describe_returns_rich_contracts() {
-        let root = tmp();
-        let b = broker(&root);
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let b = broker(root);
         for name in ["fs.read", "fs.edit", "fs.write", "sh.run", "agent.run"] {
             let d = b.describe(name).unwrap();
             // contract depth: at least 3 sentences of prose before the schemas
@@ -944,14 +939,14 @@ mod tests {
         assert!(b.describe("agent.run").unwrap().contains("subagents_disabled"));
         // micro-signatures stay exactly one line
         for sig in b.signatures() { assert!(!sig.contains('\n'), "signature must be 1 line: {sig}"); }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn stale_file_rejected_then_recovers_on_reread() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::write(root.join("a.txt"), "hello\nworld\n").unwrap();
-        let b = broker(&root);
+        let b = broker(root);
         b.call("fs", "read", &json!({"path":"a.txt"})).unwrap();
         assert!(b.recorded_hash("a.txt").is_some());
         // external modification (user / formatter / shell) after the read
@@ -972,37 +967,36 @@ mod tests {
         std::fs::write(root.join("a.txt"), "tampered").unwrap();
         let e2 = b.call("fs", "write", &json!({"path":"a.txt","content":"overwrite"})).unwrap_err();
         assert_eq!(e2.code, "STALE_FILE");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn stale_ledger_persists_across_brokers() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::write(root.join("a.txt"), "v1").unwrap();
         let ledger_path = root.join(".airlock").join("sessions").join("s1").join("read-hashes.json");
-        let b1 = broker(&root);
+        let b1 = broker(root);
         b1.attach_read_ledger(ledger_path.clone()).unwrap();
         b1.call("fs", "read", &json!({"path":"a.txt"})).unwrap();
         std::fs::write(root.join("a.txt"), "v2-external").unwrap();
         // a fresh broker (next REPL prompt) sharing the session ledger still catches it
-        let b2 = broker(&root);
+        let b2 = broker(root);
         b2.attach_read_ledger(ledger_path).unwrap();
         let e = b2.call("fs", "edit", &json!({"path":"a.txt","search":"v2","replace":"x"})).unwrap_err();
         assert_eq!(e.code, "STALE_FILE", "{e}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn subagent_gate_by_profile() {
-        let root = tmp();
-        let b = broker(&root);
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let b = broker(root);
         let disabled = b.clone().with_subagents(false);
         let e = disabled.call("agent", "run", &json!({"prompt":"x"})).unwrap_err();
         assert_eq!(e.code, "subagents_disabled", "{e}");
         // allowed again: fails only because no runner is installed in this test
         let e2 = b.call("agent", "run", &json!({"prompt":"x"})).unwrap_err();
         assert_eq!(e2.code, "agent_unavailable", "{e2}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1015,8 +1009,9 @@ mod tests {
 
     #[test]
     fn async_sh_run_returns_handle_and_waits() {
-        let root = tmp();
-        let b = broker(&root).with_boundary(Boundary::External);
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let b = broker(root).with_boundary(Boundary::External);
         let r = b.call("sh", "run", &json!(["echo async-ok", {"async": true, "timeoutMs": 5000}])).unwrap();
         assert_eq!(r["async"], true);
         let handle = r["handle"].as_str().unwrap().to_string();
@@ -1025,7 +1020,6 @@ mod tests {
         let v = b.wait_handle(&handle);
         assert_eq!(v["ok"], true, "{v}");
         assert!(v["value"]["stdout"].as_str().unwrap().contains("async-ok"), "{v}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1041,9 +1035,10 @@ mod tests {
                 Ok(vec![ToolDef::new("slow", "work", "work", json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false}))])
             }
         }
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         let seen = Arc::new(Mutex::new(None));
-        let b = broker(&root);
+        let b = broker(root);
         b.register_mcp("slow", Arc::new(Slow { seen: seen.clone() })).unwrap();
         let r = b.call("slow", "work", &json!({"q": "x", "async": true})).unwrap();
         let handle = r["handle"].as_str().unwrap().to_string();
@@ -1051,16 +1046,16 @@ mod tests {
         assert_eq!(v["ok"], true, "{v}");
         assert_eq!(v["value"]["ok"], true);
         assert_eq!(seen.lock().unwrap().clone(), Some(json!({"q": "x"})), "async must not reach the MCP endpoint");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn three_bucket_policy_gates_hitl() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::write(root.join("a.txt"), "data").unwrap();
         let calls = Arc::new(Mutex::new(0));
         let c = calls.clone();
-        let b = Broker::new(root.clone(), Arc::new(move |_| { *c.lock().unwrap() += 1; true }));
+        let b = Broker::new(root.to_owned(), Arc::new(move |_| { *c.lock().unwrap() += 1; true }));
         let cfg = crate::policy::PolicyConfig {
             pre_authorized: vec!["fs.write".into()],
             independent: vec!["fs.edit".into()],
@@ -1075,15 +1070,15 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), 0, "independent decisions do not escalate");
         b.call("fs", "read", &json!({"path": "a.txt"})).unwrap();
         assert_eq!(*calls.lock().unwrap(), 1, "explicit hitl_required always escalates");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn external_boundary_bypasses_hitl_and_relaxes_net_jail() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         let calls = Arc::new(Mutex::new(0));
         let c = calls.clone();
-        let b = Broker::new(root.clone(), Arc::new(move |_| { *c.lock().unwrap() += 1; true }));
+        let b = Broker::new(root.to_owned(), Arc::new(move |_| { *c.lock().unwrap() += 1; true }));
         let host = b.clone().with_boundary(crate::security::Boundary::Host);
         let out = host.call("sh", "run", &json!({"cmd": "echo harmless"}));
         match out {
@@ -1097,43 +1092,43 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), 1, "external mode bypasses internal HITL");
         let out = ext.call("sh", "run", &json!({"cmd": "echo net"})).unwrap();
         assert_eq!(out["network_jailed"], false, "external mode relaxes the inner net jail");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn visual_provider_pipes_screenshot_and_taints() {
-        let root = tmp();
-        let b = broker(&root);
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let b = broker(root);
         b.set_visual_provider(Arc::new(|_| Ok(("AQID".into(), "image/png".into()))));
         let shot = b.call("ui", "screenshot", &json!({})).unwrap();
         assert_eq!(shot["b64"], "AQID");
         assert_eq!(shot["mime"], "image/png");
         assert!(b.is_tainted(), "screenshots are untrusted rendered content");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn context_primitives_replace_stale_turns_with_load_refs() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         let kv = crate::kv::DiskKv::new(&root.join("sess"));
         let cm = crate::context::ContextManager::new(kv);
         for t in 0..3 { cm.record(t, &format!("c{t}"), &json!({"status": "big", "texts": ["x".repeat(500)]})).unwrap(); }
-        let b = broker(&root);
+        let b = broker(root);
         b.set_context_manager(cm);
         let list = b.call("context", "list", &json!({})).unwrap();
         assert_eq!(list["entries"].as_array().unwrap().len(), 3);
         let pruned = b.call("context", "prune", &json!({"turnIds": ["t0"]})).unwrap();
         assert_eq!(pruned["pruned"], 1);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn sh_glob_grep_git_tools() {
-        let root = tmp();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/main.rs"), "fn main() { exec(); }\n").unwrap();
         std::fs::write(root.join("notes.txt"), "hello grep world\n").unwrap();
-        let b = broker(&root).with_boundary(Boundary::External);
+        let b = broker(root).with_boundary(Boundary::External);
         let g = b.call("fs", "glob", &json!({"pattern":"src/**/*.rs"})).unwrap();
         assert!(g["matches"].as_array().unwrap().iter().any(|m| m.as_str() == Some("src/main.rs")), "{g}");
         let gr = b.call("fs", "grep", &json!({"pattern":"grep"})).unwrap();
@@ -1144,10 +1139,9 @@ mod tests {
         assert!(sh["stderr"].as_str().unwrap().contains("e2"), "{sh}");
         // git tools in a real repo
         for a in [&["init","-q"][..], &["config","user.email","t@t"][..], &["config","user.name","t"][..]] {
-            Command::new("git").args(a).current_dir(&root).output().unwrap();
+            Command::new("git").args(a).current_dir(root).output().unwrap();
         }
         let st = b.call("git", "status", &json!({})).unwrap();
         assert!(st["files"].as_array().unwrap().len() >= 2, "{st}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

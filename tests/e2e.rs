@@ -5,16 +5,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-fn tmp_root(tag: &str) -> std::path::PathBuf {
-    let p = std::env::temp_dir().join(format!("airlock-e2e-{tag}-{}", std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
-
 #[test]
 fn mcp_serve_exposes_only_exec() {
-    let root = tmp_root("mcp");
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
     std::fs::write(root.join("hello.txt"), "from-mcp").unwrap();
     let bin = env!("CARGO_BIN_EXE_airlock");
     let mut child = Command::new(bin)
@@ -41,12 +35,12 @@ fn mcp_serve_exposes_only_exec() {
     assert!(text.contains("from-mcp"), "{text}");
     drop(stdin);
     let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn airlock_cli_exec_runs_sandbox() {
-    let root = tmp_root("cli");
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
     std::fs::write(root.join("a.txt"), "cli-ok").unwrap();
     let bin = env!("CARGO_BIN_EXE_airlock");
     let out = Command::new(bin)
@@ -55,7 +49,6 @@ fn airlock_cli_exec_runs_sandbox() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("cli-ok"), "{stdout}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -89,7 +82,8 @@ fn mock_provider_http_end_to_end() {
             let _ = s.write_all(resp.as_bytes());
         }
     });
-    let root = tmp_root("http");
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
     std::env::set_var("OPENAI_API_KEY", "test-key");
     let bin = env!("CARGO_BIN_EXE_airlock");
     let out = Command::new(bin)
@@ -99,7 +93,6 @@ fn mock_provider_http_end_to_end() {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(stdout.contains("http-loop-done"), "stdout={stdout} stderr={stderr}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -109,27 +102,28 @@ fn mcp_stdio_client_against_airlock() {
     use airlock::tools::{Broker, McpClientDyn};
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    let root = tmp_root("mcpclient");
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
     std::fs::write(root.join("hello.txt"), "via-mcp-client").unwrap();
     let bin = env!("CARGO_BIN_EXE_airlock");
-    let client = McpStdio::spawn("ext", bin, &["--root".into(), root.to_string_lossy().into_owned(), "__mcp-serve".into()], Some(&root), &BTreeMap::new()).unwrap();
+    let client = McpStdio::spawn("ext", bin, &["--root".into(), root.to_string_lossy().into_owned(), "__mcp-serve".into()], Some(root), &BTreeMap::new()).unwrap();
     let tools = client.list_tools().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "exec");
-    let broker = Broker::new(root.clone(), Arc::new(|_| true));
+    let broker = Broker::new(root.to_owned(), Arc::new(|_| true));
     broker.register_mcp("ext", Arc::new(client)).unwrap();
     let kv = airlock::kv::DiskKv::new(&root.join("kv"));
     let sb = Sandbox::new(broker, kv, SandboxLimits::default());
     let out = sb.run("const r = await tools.ext.exec({code: \"const f=await tools.fs.read({path:'hello.txt'}); text(f.content);\"}); text(JSON.stringify(r).slice(0,400));");
     assert!(out.error.is_none(), "ledger={:?}", out.ledger);
     assert!(out.texts.join("").contains("via-mcp-client"), "texts={:?}", out.texts);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 
 #[test]
 fn bench_analysis_cli_reports_cost_and_completion() {
-    let root = tmp_root("bench");
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
     let sess = root.join(".airlock").join("sessions").join("benchdemo");
     std::fs::create_dir_all(&sess).unwrap();
     let evs = [
@@ -159,12 +153,12 @@ fn bench_analysis_cli_reports_cost_and_completion() {
     assert_eq!(v["totals"]["errors"], 1);
     assert!(v["totals"]["tokens_per_completed_task"].as_u64().unwrap_or(0) > 0, "{v}");
     assert!(v["check"]["passed"].as_bool().unwrap_or(false), "{v}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn resource_meter_in_cli_exec_result() {
-    let root = tmp_root("meter");
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
     let bin = env!("CARGO_BIN_EXE_airlock");
     let out = Command::new(bin)
         .args(["--root", &root.to_string_lossy(), "--deadline-secs", "60", "exec", "text('meter-ok')"])
@@ -175,12 +169,12 @@ fn resource_meter_in_cli_exec_result() {
     assert!(stdout.contains("ctx:"), "resource meter must be in the exec result: {stdout}");
     assert!(stdout.contains("cache:") && stdout.contains("elapsed:"), "{stdout}");
     assert!(stdout.contains("zz_signal"), "dynamic signal field present: {stdout}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn external_boundary_skips_internal_hitl() {
-    let root = tmp_root("boundary");
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
     let bin = env!("CARGO_BIN_EXE_airlock");
     let code = "try { await tools.sh.run({cmd:'rm -rf nowhere'}); text('ran'); } catch (e) { text(e.code); }";
     let host = Command::new(bin).args(["--root", &root.to_string_lossy(), "--hitl", "deny",
@@ -191,14 +185,12 @@ fn external_boundary_skips_internal_hitl() {
         "--boundary", "external", "exec", code]).output().unwrap();
     let ext_out = String::from_utf8_lossy(&external.stdout);
     assert!(ext_out.contains("ran"), "external boundary bypasses internal HITL: {ext_out}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn repo_config_skipped_until_explicit_trust() {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap();
-    let root = tmp_root("trust");
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
     let trust_file = root.join("trusted_dirs.json");
     std::fs::write(root.join(".harness.toml"), "[models.m]\ndefault_effort = \"high\"\n").unwrap();
     let events = root.join("workload.jsonl");
@@ -219,17 +211,18 @@ fn repo_config_skipped_until_explicit_trust() {
     let after = bench();
     let after_v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&after.stdout)).unwrap();
     assert!(after_v["profile"].as_str().unwrap().contains("effort=high"), "trusted config loaded: {after_v}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn repl_model_requires_login_and_never_consumes_the_next_command_as_a_key() {
-    let root = tmp_root("replmodel");
-    let home = tmp_root("replmodel-home");
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let isolated = tempfile::tempdir().unwrap();
+    let home = isolated.path();
     let bin = env!("CARGO_BIN_EXE_airlock");
     let mut child = Command::new(bin)
         .args(["--root", &root.to_string_lossy(), "repl"])
-        .env("HOME", &home)
+        .env("HOME", home)
         .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("absent-bus").display()))
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env_remove("ANTHROPIC_API_KEY").env_remove("OPENAI_API_KEY")
@@ -255,8 +248,6 @@ fn repl_model_requires_login_and_never_consumes_the_next_command_as_a_key() {
     assert!(combined.contains("Model → claude-haiku-4-5"), "{combined}");
     assert!(!combined.contains("fake-key-e2e"), "{combined}");
     assert!(combined.contains("stored anthropic credential"), "{combined}");
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 fn airlock_cli(root: &std::path::Path) -> Command {

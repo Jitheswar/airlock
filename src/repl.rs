@@ -535,13 +535,8 @@ pub(super) fn run(
 mod tests {
     #[test]
     fn slash_completion_covers_commands_providers_sessions() {
-        let dir = std::env::temp_dir().join(format!(
-            "airlock-slash-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
         std::fs::create_dir_all(dir.join(".airlock/sessions/aaa-one")).unwrap();
         std::fs::create_dir_all(dir.join(".airlock/sessions/bbb-two")).unwrap();
         // bare "/" lists every command with descriptions
@@ -573,7 +568,6 @@ mod tests {
         // non-slash lines complete nothing
         let (_, cands) = super::slash_complete(&dir, &[], "hello");
         assert!(cands.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -593,7 +587,8 @@ mod tests {
             super::super::subscription_of_spec("anthropic:claude-sonnet-4-5"),
             None
         );
-        let dir = std::env::temp_dir().join("airlock-sub-status");
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
         let vault = crate::provider::Vault::new(dir);
         let profiles = airlock::profiles::Profiles::empty();
         let label = super::status_label(&["sub:claude".into()], &vault, &profiles, None, None);
@@ -608,13 +603,8 @@ mod tests {
 
     #[test]
     fn status_label_shows_model_and_profile_effort() {
-        let dir = std::env::temp_dir().join(format!(
-            "airlock-statuslbl-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
         let vault = crate::provider::Vault::new(dir);
         let profiles = airlock::profiles::Profiles::empty();
         assert_eq!(

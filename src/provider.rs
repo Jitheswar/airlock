@@ -580,14 +580,14 @@ mod tests {
     }
     #[test]
     fn vault_aes_gcm_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("airlock-vault-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let v = Vault::new(dir.clone());
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
+        let v = Vault::new(dir);
         // force file backend path regardless of host keychain presence by direct enc methods
         v.enc_put("test", "s3cret").unwrap();
         assert_eq!(v.enc_get("test").unwrap().as_deref(), Some("s3cret"));
         // ciphertext on disk must not contain plaintext
         let raw = std::fs::read_to_string(v.enc_file()).unwrap();
         assert!(!raw.contains("s3cret"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -540,27 +540,25 @@ pub fn map_js_error(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::tools::Broker;
-    use std::path::PathBuf;
-    fn setup() -> (PathBuf, Broker, DiskKv) {
-        let root = std::env::temp_dir().join(format!("airlock-sbx-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&root).unwrap();
+    fn setup() -> (tempfile::TempDir, Broker, DiskKv) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         std::fs::write(root.join("hello.txt"), "world").unwrap();
-        let kv = DiskKv::new(root.join(".airlock").join("sessions").join("t").join("kv").parent().unwrap());
-        let b = Broker::new(root.clone(), Arc::new(|_| true));
-        (root, b, kv)
+        let kv = DiskKv::new(&root.join(".airlock/sessions/t"));
+        let b = Broker::new(root.to_owned(), Arc::new(|_| true));
+        (dir, b, kv)
     }
     #[test]
     fn basic_exec_text_and_tools() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         let out = sb.run(r#"const r = await tools.fs.read({path:"hello.txt"}); text(r.content);"#);
         assert!(out.error.is_none(), "ledger: {:?}", out.ledger);
         assert_eq!(out.texts, vec!["world".to_string()]);
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn shell_shorthand_passes_options_and_rejects_malformed_calls() {
-        let (root, broker, kv) = setup();
+        let (_dir, broker, kv) = setup();
         let sb = Sandbox::new(broker.with_boundary(crate::security::Boundary::External), kv, SandboxLimits::default());
         let out = sb.run(r#"
             text((await tools.sh.run("echo one")).stdout.trim());
@@ -572,36 +570,33 @@ mod tests {
         "#);
         assert!(out.error.is_none(), "{:?}", out.ledger);
         assert_eq!(out.texts, ["one", "two", "validation", "validation", "validation"]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn no_ambient_authority() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         let out = sb.run(r#"text(typeof process + "/" + typeof require + "/" + typeof fetch);"#);
         assert_eq!(out.texts.join(""), "undefined/undefined/undefined");
         let out2 = sb.run(r#"await import("fs"); text("no");"#);
         assert!(out2.error.is_some(), "import must fail: {:?}", out2.ledger);
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn orphan_cancelled_and_done_tracked() {
-        let (root, b, kv) = setup();
+        let (dir, b, kv) = setup();
         let sb = Sandbox::new(b.clone(), kv.clone(), SandboxLimits::default());
         let out = sb.run(r#"tools.fs.edit({path:"hello.txt", search:"world", replace:"there"}); text("hi");"#);
         assert_eq!(out.done.len(), 0);
         assert_eq!(out.aborted_orphans.len(), 1);
-        assert!(std::fs::read_to_string(root.join("hello.txt")).unwrap().contains("world"), "orphan must not execute");
+        assert!(std::fs::read_to_string(dir.path().join("hello.txt")).unwrap().contains("world"), "orphan must not execute");
         let sb2 = Sandbox::new(b, kv, SandboxLimits::default());
         let out2 = sb2.run(r#"await tools.fs.edit({path:"hello.txt", search:"world", replace:"there"}); text("done");"#);
         assert!(out2.done.iter().any(|d| d == "fs.edit"), "{:?}", out2.ledger);
-        assert!(std::fs::read_to_string(root.join("hello.txt")).unwrap().contains("there"));
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::read_to_string(dir.path().join("hello.txt")).unwrap().contains("there"));
     }
     #[test]
     fn text_spills_after_cap() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let sb = Sandbox::new(b.clone(), kv.clone(), SandboxLimits::default());
         // kv passed to sandbox is cloned DiskKv over same dir via setup kv; use fresh sandbox sharing dir
         let big = "y".repeat(20_000);
@@ -610,51 +605,46 @@ mod tests {
         assert!(out.texts.join("").contains("[spilled:"), "must spill: {}", out.texts.join("").len());
         let key = out.texts.join("").split("load(\"").nth(1).unwrap().split('"').next().unwrap().to_string();
         assert_eq!(kv.get_str(&key).unwrap().len(), 20_000);
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn error_is_line_mapped() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         let out = sb.run("const x = 1;\nthrow new Error('boom');");
         let e = out.error.unwrap();
         assert!(e.contains("boom"), "{e}");
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn store_load_and_plan() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         let out = sb.run(r#"setPlan("p1"); store("k", {a:1}); const v = load("k"); text(JSON.stringify(v));"#);
         assert!(out.error.is_none(), "{:?}", out.ledger);
         assert_eq!(out.texts.join(""), "{\"a\":1}");
         assert_eq!(out.plan.as_deref(), Some("p1"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn search_and_describe_in_sandbox() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         let out = sb.run(r#"const hits = tools.search("fs.read"); const d = tools.describe("fs.read"); text(hits.join(",") + "|" + d.slice(0,40));"#);
         assert!(out.error.is_none(), "{:?}", out.ledger);
         assert!(out.texts.join("").contains("fs.read"), "{:?}", out.texts);
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn exec_reports_real_timing() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         let out = sb.run("let s=0; for (let i=0;i<200000;i++) s+=i; text(s);");
         assert!(out.error.is_none(), "{:?}", out.ledger);
         let st = out.status_line.clone().expect("status line");
         assert!(st.starts_with("[exec: ") && st.contains("s / 30.0s]"), "status: {st}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn stale_file_recovery_in_one_script() {
-        let (root, b, kv) = setup();
+        let (dir, b, kv) = setup();
         let b = b.with_boundary(crate::security::Boundary::External);
         let sb = Sandbox::new(b, kv, SandboxLimits::default());
         // read -> external change via sh.run -> edit must reject STALE_FILE
@@ -678,24 +668,22 @@ mod tests {
         assert!(joined.contains("caught:STALE_FILE:true"), "{joined}");
         assert!(joined.contains("recovered"), "{joined}");
         assert!(!joined.contains("NO-STALE-DETECTED"), "{joined}");
-        assert_eq!(std::fs::read_to_string(root.join("hello.txt")).unwrap(), "changed internally");
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(std::fs::read_to_string(dir.path().join("hello.txt")).unwrap(), "changed internally");
     }
 
     #[test]
     fn cpu_limit_interrupts_infinite_loop() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let limits = SandboxLimits { heap_bytes: 16 * 1024 * 1024, cpu_ticks: 200, wall_ms: 10_000, max_stack: 1024 * 1024 };
         let sb = Sandbox::new(b, kv, limits);
         let t0 = std::time::Instant::now();
         let out = sb.run("while (true) {}");
         assert!(out.error.is_some(), "infinite loop must be interrupted");
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "took {:?}", t0.elapsed());
-        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn wait_async_job_across_exec_turns() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let b = b.with_boundary(crate::security::Boundary::External);
         let r = b.call("sh", "run", &json!(["echo job-done", {"async": true}])).unwrap();
         let handle = r["handle"].as_str().unwrap().to_string();
@@ -709,12 +697,11 @@ mod tests {
             .run("const h = load('h'); const r = await wait(h); text(r.stdout.trim());");
         assert!(out2.error.is_none(), "{:?}", out2.ledger);
         assert!(out2.texts.iter().any(|t| t.contains("job-done")), "{:?}", out2.texts);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn handoff_and_clarify_primitives() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let out = Sandbox::new(b.clone(), kv, SandboxLimits::default()).run(
             "handoff({what_changed:['a.rs'],what_checked:['cargo test'],needs_attention:['review']}); clarify('which db?', ['build']); text('ok');");
         assert!(out.error.is_none(), "{:?}", out.ledger);
@@ -723,12 +710,11 @@ mod tests {
         let c = b.take_clarification().expect("clarification recorded");
         assert_eq!(c.question, "which db?");
         assert_eq!(c.background, vec!["build"]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn context_list_and_prune_from_guest() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         let cm = crate::context::ContextManager::new(kv.clone());
         cm.record(0, "c0", &json!({"status": "turn 0"})).unwrap();
         cm.record(1, "c1", &json!({"status": "turn 1"})).unwrap();
@@ -739,12 +725,11 @@ mod tests {
         assert!(out.error.is_none(), "{:?}", out.ledger);
         assert!(out.texts.iter().any(|t| t == "n=3"), "{:?}", out.texts);
         assert!(out.texts.iter().any(|t| t == "p=1"), "{:?}", out.texts);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn screenshot_pipes_into_image() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         b.set_visual_provider(Arc::new(|_| Ok(("AQID".into(), "image/png".into()))));
         let out = Sandbox::new(b, kv, SandboxLimits::default()).run(
             "const s = await tools.ui.screenshot({}); image(s.b64, s.mime);");
@@ -752,7 +737,6 @@ mod tests {
         assert_eq!(out.media.len(), 1, "{:?}", out.media);
         assert_eq!(out.media[0]["mime"], "image/png");
         assert_eq!(out.media[0]["data_b64"], "AQID");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -766,7 +750,7 @@ mod tests {
 
     #[test]
     fn wall_clock_excludes_hitl_pause() {
-        let (root, b, kv) = setup();
+        let (_dir, b, kv) = setup();
         b.force_taint("test-untrusted");
         // Check time actually deducted, independent of filesystem latency.
         let waited = Arc::new(Mutex::new(None));
@@ -785,6 +769,5 @@ mod tests {
         assert!(out.error.is_none(), "ledger: {:?}", out.ledger);
         assert!(out.texts.join("").contains("survived"));
         assert!(Duration::from_millis(out.elapsed_ms) + pause <= total);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

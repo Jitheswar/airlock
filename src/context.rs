@@ -166,8 +166,8 @@ mod tests {
     use serde_json::json;
     #[test]
     fn list_prune_and_restore_refs() {
-        let dir = std::env::temp_dir().join(format!("airlock-ctx-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
         let cm = ContextManager::new(DiskKv::new(&dir));
         for turn in 0..5 {
             cm.record(turn, &format!("c{turn}"), &json!({"status": format!("turn {turn}"), "texts": ["x".repeat(1000)]})).unwrap();
@@ -187,6 +187,5 @@ mod tests {
         assert!(hist[2].content.iter().any(|b| matches!(b, Block::ToolResult { content, .. } if content.as_str().unwrap_or("").contains("load(\"context/t0\")"))));
         // prefix untouched
         assert_eq!(hist[0].text_only(), "s");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

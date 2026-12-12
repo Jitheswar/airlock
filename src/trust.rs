@@ -71,7 +71,8 @@ mod tests {
     use super::*;
     #[test]
     fn trust_gate_exact_path_and_children() {
-        let dir = std::env::temp_dir().join(format!("airlock-trust-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let save = std::env::var_os("AIRLOCK_TRUST_FILE");
         std::env::set_var("AIRLOCK_TRUST_FILE", dir.join("trusted_dirs.json"));
@@ -84,6 +85,5 @@ mod tests {
         let s2 = TrustState::untrust(&dir).unwrap();
         assert!(!s2.is_trusted(&dir));
         match save { Some(v) => std::env::set_var("AIRLOCK_TRUST_FILE", v), None => std::env::remove_var("AIRLOCK_TRUST_FILE") }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

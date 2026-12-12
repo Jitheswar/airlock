@@ -189,14 +189,13 @@ hitl_required = ["git.push"]
 
     #[test]
     fn repo_config_skipped_until_trusted() {
-        let dir = std::env::temp_dir().join(format!("airlock-policy-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
         std::fs::write(dir.join(".harness.toml"), "[policy]\nhitl_required = [\"git.push\"]\n").unwrap();
         let untrusted = TrustState::default();
         assert!(load_policy(&dir, &untrusted).unwrap().is_empty(), "untrusted repo config must be skipped");
         let trusted = TrustState { trusted_dirs: vec![dir.clone()] };
         let p = load_policy(&dir, &trusted).unwrap();
         assert_eq!(p.hitl_required, vec!["git.push"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

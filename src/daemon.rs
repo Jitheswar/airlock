@@ -254,8 +254,8 @@ mod tests {
     use super::*;
     #[test]
     fn daemon_exec_end_to_end() {
-        let root = std::env::temp_dir().join(format!("airlock-dae-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&root).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().to_owned();
         std::fs::write(root.join("x.txt"), "daemon-ok").unwrap();
         let sock = root.join("h.sock");
         let state = Arc::new(DaemonState::new(root.clone(), Boundary::Host, "deny".into(), PolicyConfig::default()));
@@ -268,13 +268,12 @@ mod tests {
         let exec = client_request(&sock, &json!({"method":"exec","id":2,"params":{"code":"const r=await tools.fs.read({path:\"x.txt\"}); text(r.content);","session":"d1"}}), |_| false).unwrap();
         assert_eq!(exec["ok"], true, "{exec}");
         assert!(exec["result"]["texts"][0].as_str().unwrap().contains("daemon-ok"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn daemon_steering_queue_and_async_wait() {
-        let root = std::env::temp_dir().join(format!("airlock-dae-steer-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&root).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().to_owned();
         let sock = root.join("s.sock");
         let state = Arc::new(DaemonState::new(root.clone(), Boundary::External, "allow".into(), PolicyConfig::default()));
         let sock2 = sock.clone();
@@ -291,6 +290,5 @@ mod tests {
         let waited = client_request(&sock, &json!({"method":"wait","id":4,"params":{"session":"s","handle":handle}}), |_| false).unwrap();
         assert_eq!(waited["result"]["ok"], true, "{waited}");
         assert!(waited["result"]["value"]["stdout"].as_str().unwrap().contains("bg"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

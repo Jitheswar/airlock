@@ -366,8 +366,8 @@ mod tests {
 
     #[test]
     fn load_profiles_from_workspace_file() {
-        let dir = std::env::temp_dir().join(format!("airlock-prof-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
         std::fs::create_dir_all(dir.join(".airlock")).unwrap();
         std::fs::write(dir.join(".airlock/config.toml"),
             "[models.gpt-5]\ndefault_effort = \"high\"\ninput_per_mtok = 2.5\n").unwrap();
@@ -375,6 +375,5 @@ mod tests {
         let p = ps.resolve("gpt-5");
         assert_eq!(p.default_effort, Effort::High);
         assert_eq!(p.input_per_mtok, Some(2.5));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

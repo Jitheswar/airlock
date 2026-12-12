@@ -120,8 +120,8 @@ mod tests {
 
     #[test]
     fn file_backed_queue_crosses_process_boundaries() {
-        let dir = std::env::temp_dir().join(format!("airlock-steer-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
         let path = dir.join("steer.jsonl");
         let a = SteeringQueue::file_backed(path.clone());
         let b = SteeringQueue::file_backed(path);
@@ -132,7 +132,6 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].text, "from daemon");
         assert_eq!(a.pending().unwrap(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

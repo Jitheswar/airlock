@@ -336,16 +336,11 @@ mod tests {
         let _next = store.lock_run().unwrap();
     }
 
-    fn tmp() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("airlock-kv-test-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        p
-    }
     #[test]
     fn kv_roundtrip_and_missing() {
-        let root = tmp();
-        let s = SessionStore::create(&root).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let s = SessionStore::create(root).unwrap();
         let kv = s.kv();
         kv.put("a", &json!({"x": 1})).unwrap();
         assert_eq!(kv.get("a").unwrap(), json!({"x": 1}));
@@ -355,12 +350,12 @@ mod tests {
         let evs = s.read_all().unwrap();
         assert_eq!(evs.len(), 2);
         assert_eq!(s.snapshots().unwrap().get(&0).unwrap(), "abc");
-        let _ = fs::remove_dir_all(&root);
     }
     #[test]
     fn masking_spills_and_keeps_errors() {
-        let root = tmp();
-        let s = SessionStore::create(&root).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let s = SessionStore::create(root).unwrap();
         let kv = s.kv();
         let big = "x".repeat(200_000);
         let mut msgs = vec![
@@ -379,7 +374,6 @@ mod tests {
         // restorable
         let key = masked_text.split("load(\"").nth(1).unwrap().split('"').next().unwrap();
         assert_eq!(kv.get(key).unwrap().as_str().unwrap().len(), 200_000);
-        let _ = fs::remove_dir_all(&root);
     }
     #[test]
     fn session_id_sanitized() {

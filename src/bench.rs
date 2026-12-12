@@ -471,19 +471,19 @@ mod tests {
 
     #[test]
     fn run_check_uses_exit_code() {
-        let dir = std::env::temp_dir().join(format!("airlock-bench-check-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().to_owned();
         assert!(run_check(&dir, "true").passed);
         assert!(!run_check(&dir, "false").passed);
         assert!(!run_check(&dir, "test -f missing.txt").passed);
         std::fs::write(dir.join("present.txt"), "x").unwrap();
         assert!(run_check(&dir, "test -f present.txt").passed);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn copy_workspace_skips_heavy_dirs() {
-        let base = std::env::temp_dir().join(format!("airlock-bench-copy-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().to_owned();
         let src = base.join("src-ws");
         let dst = base.join("dst-ws");
         for d in ["target", ".git", ".airlock", "node_modules"] {
@@ -499,7 +499,6 @@ mod tests {
         for d in ["target", ".git", ".airlock", "node_modules"] {
             assert!(!dst.join(d).exists(), "{d} must be skipped");
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     struct ReplayMock { idx: Mutex<usize> }
@@ -518,8 +517,8 @@ mod tests {
 
     #[test]
     fn live_replay_with_check_and_ablation() {
-        let base = std::env::temp_dir().join(format!("airlock-bench-live-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().to_owned();
         std::fs::write(base.join("a.txt"), "hello world").unwrap();
         let events = vec![
             ev(0, 1000, "user", json!({"text": "change hello to done in a.txt"})),
@@ -549,7 +548,6 @@ mod tests {
         assert_eq!(report.totals.completed_tasks, 1, "{}", render_text(&report));
         assert_eq!(report.ablation, vec!["prompt_profile".to_string()]);
         assert!(report.totals.cost_usd_per_completed_task.is_some());
-        let _ = std::fs::remove_dir_all(&base);
     }
 
 }
