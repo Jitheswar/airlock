@@ -30,14 +30,14 @@ pub struct ProviderInfo {
 
 pub fn catalogue() -> Vec<ProviderInfo> {
     vec![
-        ProviderInfo { id: "anthropic", kind: WireKind::Anthropic, default_base: "https://api.anthropic.com/v1", default_model: "claude-sonnet-4-5", fast_model: "claude-haiku-4-5", env_var: "ANTHROPIC_API_KEY" },
-        ProviderInfo { id: "openai", kind: WireKind::OpenAiCompat, default_base: "https://api.openai.com/v1", default_model: "gpt-5", fast_model: "gpt-5-mini", env_var: "OPENAI_API_KEY" },
-        ProviderInfo { id: "grok", kind: WireKind::OpenAiCompat, default_base: "https://api.x.ai/v1", default_model: "grok-4", fast_model: "grok-4-fast", env_var: "XAI_API_KEY" },
-        ProviderInfo { id: "glm", kind: WireKind::OpenAiCompat, default_base: "https://api.z.ai/api/paas/v4", default_model: "glm-4.6", fast_model: "glm-4.5-air", env_var: "GLM_API_KEY" },
-        ProviderInfo { id: "minimax", kind: WireKind::OpenAiCompat, default_base: "https://api.minimax.io/v1", default_model: "MiniMax-M2", fast_model: "MiniMax-M2.1-lightning", env_var: "MINIMAX_API_KEY" },
-        ProviderInfo { id: "openrouter", kind: WireKind::OpenAiCompat, default_base: "https://openrouter.ai/api/v1", default_model: "anthropic/claude-sonnet-4.5", fast_model: "openai/gpt-5-mini", env_var: "OPENROUTER_API_KEY" },
-        ProviderInfo { id: "gemini", kind: WireKind::Gemini, default_base: "https://generativelanguage.googleapis.com/v1beta", default_model: "gemini-2.5-pro", fast_model: "gemini-2.5-flash", env_var: "GEMINI_API_KEY" },
-        ProviderInfo { id: "copilot", kind: WireKind::OpenAiCompat, default_base: "https://api.githubcopilot.com", default_model: "gpt-5", fast_model: "gpt-5-mini", env_var: "COPILOT_TOKEN" },
+        ProviderInfo { id: "anthropic", kind: WireKind::Anthropic, default_base: "https://api.anthropic.com/v1", default_model: "claude-sonnet-5-5", fast_model: "claude-haiku-5-5", env_var: "ANTHROPIC_API_KEY" },
+        ProviderInfo { id: "openai", kind: WireKind::OpenAiCompat, default_base: "https://api.openai.com/v1", default_model: "gpt-6.1-terra", fast_model: "gpt-6-luna", env_var: "OPENAI_API_KEY" },
+        ProviderInfo { id: "grok", kind: WireKind::OpenAiCompat, default_base: "https://api.x.ai/v1", default_model: "grok-4.7", fast_model: "grok-4.3", env_var: "XAI_API_KEY" },
+        ProviderInfo { id: "glm", kind: WireKind::OpenAiCompat, default_base: "https://api.z.ai/api/paas/v4", default_model: "glm-5.4", fast_model: "glm-5.3-flash", env_var: "GLM_API_KEY" },
+        ProviderInfo { id: "minimax", kind: WireKind::OpenAiCompat, default_base: "https://api.minimax.io/v1", default_model: "MiniMax-M4", fast_model: "MiniMax-M3.1-Flash", env_var: "MINIMAX_API_KEY" },
+        ProviderInfo { id: "openrouter", kind: WireKind::OpenAiCompat, default_base: "https://openrouter.ai/api/v1", default_model: "anthropic/claude-sonnet-5.5", fast_model: "openai/gpt-6-luna", env_var: "OPENROUTER_API_KEY" },
+        ProviderInfo { id: "gemini", kind: WireKind::Gemini, default_base: "https://generativelanguage.googleapis.com/v1beta", default_model: "gemini-4-hydrogen", fast_model: "gemini-3.5-flash-lite", env_var: "GEMINI_API_KEY" },
+        ProviderInfo { id: "copilot", kind: WireKind::OpenAiCompat, default_base: "https://api.githubcopilot.com", default_model: "claude-sonnet-5.5", fast_model: "claude-haiku-5.5", env_var: "COPILOT_TOKEN" },
     ]
 }
 pub fn provider_info(id: &str) -> Option<ProviderInfo> { catalogue().into_iter().find(|p| p.id == id) }

@@ -58,14 +58,14 @@ For a model session, save a credential or set its environment variable, then sta
 
 ```sh
 airlock login openai
-airlock --provider openai:gpt-5
+airlock --provider openai:gpt-6.1-terra
 ```
 
 For a single request, pass a prompt on the command line or pipe one into Airlock. The final response goes to stdout. Add `--verbose` to see tool progress on stderr.
 
 ```sh
-airlock --provider openai:gpt-5 "Review the pending changes and point out risky assumptions."
-git diff | airlock --provider openai:gpt-5
+airlock --provider openai:gpt-6.1-terra "Review the pending changes and point out risky assumptions."
+git diff | airlock --provider openai:gpt-6.1-terra
 ```
 
 Run `airlock providers` to see available providers and credential status. Set the corresponding environment variable, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, to override a stored credential. Airlock uses Linux Secret Service when available and an encrypted file otherwise. Repeat `--provider` to set failover order. A compatible endpoint can use the `provider:model:base-url` form.
@@ -84,7 +84,9 @@ Gemini uses Google sign-in through Antigravity. Its CLI profile is kept under Ai
 
 For a previously connected account, use `airlock --provider sub:codex` or run one prompt with `airlock bridge claude "Summarize this project"`. Use one subscription per session. Failover chains are for API providers.
 
-Use `/model` or `/models` to choose a model. Type a model name to filter the picker. For example, select `/model sub:claude:opus` or `/model openai:gpt-5-mini`. For an unlisted model, enter `/model provider:model-id` directly. In the shell, `airlock models` lists local presets for configured APIs and installed subscription CLIs. `airlock models --all` also shows unconfigured providers. Opening the picker makes no network requests. Availability depends on your account.
+Use `/model` or `/models` to choose a model. Type a model name to filter the picker. For example, select `/model sub:claude:opus` or `/model openai:gpt-6-luna`. For an unlisted model, enter `/model provider:model-id` directly. In the shell, `airlock models` lists models for configured APIs and installed subscription CLIs. `airlock models --all` also shows unconfigured providers. Opening the picker makes no network requests. Availability depends on your account.
+
+Use `airlock models --refresh` or `/models refresh` to update the API list from [Models.dev](https://models.dev/). This public request sends no API keys, account details, prompts or project files. Airlock keeps only model IDs with text and tool support. A failed download leaves the last list intact. The release includes an [offline list](data/models.json) under the [Models.dev license](data/LICENSE.models.dev).
 
 Subscription CLIs receive a text transcript in a temporary directory with native workspace tools restricted. They return a reply or request one Airlock `exec` call. Airlock handles approvals, workspace policy, snapshots, context pruning and the turn limit, just as it does for API sessions.
 
@@ -135,7 +137,7 @@ QuickJS still evaluates the JavaScript tool calls. Shell commands run directly o
 Set defaults per model in the user config (`~/.config/airlock/config.toml` on Unix), in a trusted workspace's `.harness.toml` or `.airlock/config.toml`, or in the file selected by `AIRLOCK_CONFIG`. The explicit file takes precedence.
 
 ```toml
-[models.gpt-5]
+[models."gpt-6.1-terra"]
 thinking_mode = "adaptive"
 default_effort = "medium"
 prompt_profile = "minimal"
@@ -147,7 +149,7 @@ The turn meter displays elapsed time, context size, and cache usage when reporte
 ```sh
 airlock bench --all --json
 airlock bench --live --session latest --check "cargo test"
-airlock bench --compare-profiles --session latest --model openai:gpt-5 --check "cargo test"
+airlock bench --compare-profiles --session latest --model openai:gpt-6.1-terra --check "cargo test"
 ```
 
 Analysis reads existing session logs. Live replay calls the provider again and runs the recorded prompts in a copy of the current workspace. Profile comparison runs the minimal and guided variants against the same prompts in separate copies. `--check` records the verification command's exit status, and `--keep-copy` retains replay workspaces for inspection.

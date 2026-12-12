@@ -96,8 +96,11 @@ enum Cmd {
     Login { provider: Option<String> },
     /// Show providers and which ones are configured
     Providers,
-    /// List local model choices for configured providers
+    /// List models for configured providers
     Models {
+        /// Fetch current public model IDs from Models.dev without sending credentials
+        #[arg(long)]
+        refresh: bool,
         /// Include providers without credentials
         #[arg(long)]
         all: bool,
@@ -384,7 +387,14 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Bench { .. }) => bench_cmd(&root, &cli, &vault),
-        Some(Cmd::Models { all }) => { models::print(&cli.providers, &vault, *all); Ok(()) }
+        Some(Cmd::Models { all, refresh }) => {
+            if *refresh {
+                let count = airlock::catalog::Catalog::refresh()?;
+                eprintln!("Updated {count} model IDs from Models.dev");
+            }
+            models::print(&cli.providers, &vault, *all);
+            Ok(())
+        }
         Some(Cmd::Providers) => { login::print(&vault); Ok(()) }
         Some(Cmd::Sessions) => {
             for s in airlock::kv::list_sessions(&root)? { outln!("{s}"); }

@@ -18,6 +18,7 @@ enum Update {
     Tool(String, String),
     Approval(HitlRequest, Sender<bool>),
     Finished(anyhow::Result<String>),
+    ModelsRefreshed(anyhow::Result<usize>),
 }
 
 enum Entry {
@@ -59,6 +60,7 @@ struct Screen {
     scroll: Option<u16>,
     expanded: bool,
     full_access: bool,
+    refreshing: bool,
     selected: usize,
     picker: Option<Picker>,
     login: Option<String>,
@@ -153,6 +155,19 @@ impl Screen {
                     let _ = reply.send(true);
                 } else {
                     self.approvals.push_back((request, reply));
+                }
+            }
+            Update::ModelsRefreshed(result) => {
+                self.refreshing = false;
+                match result {
+                    Ok(count) => self.message(
+                        "Models",
+                        format!("Updated {count} model IDs. Use /models to choose one."),
+                    ),
+                    Err(error) => self.message(
+                        "Models",
+                        format!("Refresh failed. Kept the existing list. {error}"),
+                    ),
                 }
             }
             Update::Finished(result) => {
@@ -267,7 +282,7 @@ impl Screen {
         ])
         .areas(frame.area());
         let choices = self.choices();
-        let rows = choices.len().min(usize::from(view.height));
+        let rows = choices.len().min(usize::from(view.height)).min(12);
         let [history, menu] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(rows as u16)]).areas(view);
         let mut lines = Vec::new();
@@ -387,7 +402,11 @@ impl Screen {
             picker_title = format!(" API key for {provider} ");
             &picker_title
         } else if let Some(picker) = &self.picker {
-            picker_title = format!(" {} · type to filter ", picker.command);
+            picker_title = if picker.command == "/model" {
+                format!(" /model · {} matches · type to filter ", choices.len())
+            } else {
+                format!(" {} · type to filter ", picker.command)
+            };
             &picker_title
         } else if self.editing_approval {
             " Steer instead "
@@ -744,6 +763,19 @@ fn event_loop(
                         screen.scroll = None;
                     }
                     "/" | "/help" => screen.input = "/".into(),
+                    "/models refresh" | "/model refresh" => {
+                        if !screen.refreshing {
+                            screen.refreshing = true;
+                            screen
+                                .message("Models", "Fetching the public catalog from Models.dev…");
+                            let sender = tx.clone();
+                            std::thread::spawn(move || {
+                                let _ = sender.send(Update::ModelsRefreshed(
+                                    airlock::catalog::Catalog::refresh(),
+                                ));
+                            });
+                        }
+                    }
                     text if text.starts_with('/') => {
                         // Hand the real terminal to the vendor for browser sign-in.
                         let mut selection = None;

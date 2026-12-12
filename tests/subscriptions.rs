@@ -82,6 +82,7 @@ fn model_presets_and_login_targets_are_distinct() {
     let root = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_airlock"))
         .current_dir(root.path())
+        .env("XDG_CONFIG_HOME", root.path())
         .args(["models", "--all"])
         .output()
         .unwrap();
@@ -89,11 +90,20 @@ fn model_presets_and_login_targets_are_distinct() {
     let list = String::from_utf8(output.stdout).unwrap();
     assert!(list
         .lines()
-        .any(|l| l.split_whitespace().eq(["gpt-5-mini", "openai"])));
+        .any(|l| l.split_whitespace().eq(["gpt-6.3-astra", "openai"])));
     assert!(list
         .lines()
         .any(|l| l.split_whitespace().eq(["opus", "sub:claude"])));
     assert!(!list.contains("API key"));
+    for (model, provider) in [
+        ("gemini-4-neon", "gemini"),
+        ("claude-sonnet-5-5", "anthropic"),
+        ("MiniMax-M4", "minimax"),
+    ] {
+        assert!(list
+            .lines()
+            .any(|l| l.split_whitespace().eq([model, provider])));
+    }
 }
 
 #[cfg(unix)]

@@ -30,6 +30,7 @@ pub fn activate_login(providers: &mut Vec<String>, id: &str) {
 
 pub fn choices(providers: &[String], vault: &Vault, all: bool) -> Vec<String> {
     let active = providers.first().map(|s| split(s));
+    let catalog = airlock::catalog::Catalog::load();
     let mut result = Vec::new();
     for vendor in VENDORS {
         let cli = vendor.id();
@@ -44,12 +45,12 @@ pub fn choices(providers: &[String], vault: &Vault, all: bool) -> Vec<String> {
     }
     for info in provider::catalogue() {
         if all || provider_configured(vault, info.id) {
-            for model in [info.default_model, info.fast_model] {
-                let spec = format!("{}:{model}", info.id);
-                if !result.contains(&spec) {
-                    result.push(spec);
-                }
-            }
+            result.extend(
+                catalog
+                    .models(info.id)
+                    .iter()
+                    .map(|model| format!("{}:{model}", info.id)),
+            );
         }
     }
     if let Some((id, model)) = active {
@@ -77,20 +78,24 @@ pub fn print(providers: &[String], vault: &Vault, all: bool) {
 }
 
 pub fn select(input: &str, providers: &[String], vault: &Vault) -> anyhow::Result<String> {
-    let candidate = if input.contains(':') || provider::provider_info(input).is_some() {
-        input.to_owned()
-    } else {
-        let options = choices(providers, vault, false);
-        let mut matches = options.into_iter().filter(|s| split(s).1 == input);
-        let first = matches.next().ok_or_else(|| {
-            anyhow::anyhow!("Unknown model {input}. Use /model provider:model or /login.")
-        })?;
-        anyhow::ensure!(
-            matches.next().is_none(),
-            "Multiple providers have {input}. Use /model provider:{input}."
-        );
-        first
-    };
+    let candidate =
+        if input.starts_with("sub:") || provider::provider_info(split(input).0).is_some() {
+            input.to_owned()
+        } else {
+            let options = choices(providers, vault, false);
+            let mut matches = options.into_iter().filter(|s| split(s).1 == input);
+            let first = matches.next().ok_or_else(|| {
+                anyhow::anyhow!("Unknown model {input}. Use /model provider:model or /login.")
+            })?;
+            anyhow::ensure!(
+                providers
+                    .first()
+                    .is_some_and(|active| split(active).0 == split(&first).0)
+                    || matches.next().is_none(),
+                "Multiple providers have {input}. Use /model provider:{input}."
+            );
+            first
+        };
     let (id, model) = split(&candidate);
     if let Some(cli) = subscription_of_spec(&candidate) {
         anyhow::ensure!(cli.executable().is_some(), "{}", cli.install_hint());

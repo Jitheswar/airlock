@@ -353,6 +353,16 @@ pub(super) fn run(
                     }
                     Err(error) => eprintln!("{error}"),
                 },
+                "model" | "models" if arg == "refresh" => {
+                    match airlock::catalog::Catalog::refresh() {
+                        Ok(count) => {
+                            outln!("Updated {count} model IDs. Use /models to choose one.")
+                        }
+                        Err(error) => {
+                            eprintln!("Model refresh failed. Kept the existing list. {error}")
+                        }
+                    }
+                }
                 "model" | "models" => {
                     if arg.is_empty() {
                         outln!(
@@ -592,7 +602,7 @@ mod tests {
         );
         assert_eq!(
             super::status_label(&["openai".into()], &vault, &profiles, None),
-            "gpt-5 • medium",
+            "gpt-6.1-terra • medium",
             "bare provider uses its default model"
         );
     }

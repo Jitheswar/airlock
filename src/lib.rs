@@ -15,6 +15,7 @@ pub mod provider;
 mod provider_stream;
 pub mod bench;
 pub mod bridge;
+pub mod catalog;
 pub mod context;
 pub mod handoff;
 pub mod policy;
