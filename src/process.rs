@@ -52,6 +52,7 @@ pub(crate) fn shell(
     source: &str,
     timeout: Duration,
     isolated: bool,
+    cancel: &crate::CancellationToken,
 ) -> TResult<ShellOutput> {
     let failed = |e| ToolError::retry("shell_io", format!("sh.run: {e}"));
     let mut command = shell_command(source);
@@ -63,8 +64,10 @@ pub(crate) fn shell(
     if isolated {
         isolate_network(&mut command)?;
     }
-    run(command, timeout).map_err(|e| {
-        if isolated && matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) {
+    run_bounded(command, timeout, OUTPUT_LIMIT, cancel).map_err(|e| {
+        if cancel.is_cancelled() {
+            ToolError::cancelled()
+        } else if isolated && matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) {
             ToolError::new("network_isolation", format!("could not create a network namespace: {e}. Use an isolated Linux workspace or explicitly approve a network-enabled command."))
         } else {
             failed(e)

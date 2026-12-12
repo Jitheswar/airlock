@@ -123,13 +123,19 @@ impl Jobs {
         Ok(handle)
     }
 
-    fn wait(&self, handle: &str, deadline: Option<Instant>) -> Value {
+    fn wait(&self, handle: &str, deadline: Option<Instant>, cancel: &crate::CancellationToken) -> Value {
         let timeout = Duration::from_secs(300);
         let timeout = deadline.map_or(timeout, |d| timeout.min(d.saturating_duration_since(Instant::now())));
-        let state = self.state.lock().unwrap();
-        let (state, _) = self.settled.wait_timeout_while(state, timeout, |s| {
-            s.entries.get(handle).is_some_and(Option::is_none)
-        }).unwrap();
+        let start = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        while state.entries.get(handle).is_some_and(Option::is_none) {
+            if cancel.is_cancelled() {
+                return json!({"ok":false,"error":ToolError::cancelled()});
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() { break; }
+            state = self.settled.wait_timeout(state, remaining.min(Duration::from_millis(50))).unwrap().0;
+        }
         let error = |code, message| json!({"ok":false,"error":ToolError::new(code, message)});
         match state.entries.get(handle) {
             Some(Some(Ok(value))) => json!({"ok":true,"value":value}),
@@ -213,6 +219,7 @@ pub struct Broker {
     boundary: Boundary,
     policy: Arc<PolicyConfig>,
     deadline: Option<Instant>,
+    cancel: crate::CancellationToken,
     subagents_allowed: bool,
     background_allowed: bool,
 }
@@ -221,7 +228,7 @@ impl Broker {
     pub fn new(root: PathBuf, approver: Approver) -> Self {
         let b = Self {
             approver, boundary: Boundary::Host, policy: Arc::new(PolicyConfig::default()), deadline: None,
-            subagents_allowed: true, background_allowed: true,
+            cancel: Default::default(), subagents_allowed: true, background_allowed: true,
             inner: Arc::new(Inner {
             root, tools: Mutex::new(BTreeMap::new()),
             taint: Mutex::new(Taint::default()), mcp: Mutex::new(HashMap::new()),
@@ -240,6 +247,24 @@ impl Broker {
     }
     pub fn with_deadline(self, deadline: Option<Instant>) -> Self { Self { deadline, ..self } }
     pub(crate) fn deadline(&self) -> Option<Instant> { self.deadline }
+    pub fn with_cancellation(self, cancel: crate::CancellationToken) -> Self { Self { cancel, ..self } }
+    pub(crate) fn cancellation(&self) -> &crate::CancellationToken { &self.cancel }
+    fn ensure_active(&self) -> TResult<()> {
+        if self.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(ToolError::new("deadline", "prompt deadline reached before tool call"));
+        }
+        Ok(())
+    }
+    pub(crate) fn settle_cancelled_jobs(&self) {
+        // Allow shell groups to be reaped before releasing the session lock.
+        // An external MCP handler may still be waiting for its own timeout.
+        let jobs = &self.inner.jobs;
+        let _result = jobs.settled.wait_timeout_while(
+            jobs.state.lock().unwrap(), Duration::from_secs(1),
+            |state| state.entries.len() > state.finished.len(),
+        );
+    }
     pub fn set_context_manager(&self, cm: ContextManager) { *self.inner.context.lock().unwrap() = Some(cm); }
     pub fn context_manager(&self) -> Option<ContextManager> { self.inner.context.lock().unwrap().clone() }
     /// Install an optional browser/UI screenshot provider and expose the tool.
@@ -258,7 +283,7 @@ impl Broker {
     pub fn take_clarification(&self) -> Option<ClarificationRequest> {
         self.inner.clarifications.lock().unwrap().drain(..).next()
     }
-    pub fn wait_handle(&self, handle: &str) -> Value { self.inner.jobs.wait(handle, self.deadline) }
+    pub fn wait_handle(&self, handle: &str) -> Value { self.inner.jobs.wait(handle, self.deadline, &self.cancel) }
     pub fn approver(&self) -> Approver { self.approver.clone() }
     pub fn with_approver(self, approver: Approver) -> Self { Self { approver, ..self } }
     pub fn register(&self, def: ToolDef) {
@@ -370,6 +395,7 @@ impl Broker {
     /// Brokered call: normalize -> validate -> 3-bucket HITL gate -> dispatch
     /// (sync or background) -> validate response.
     pub fn call(&self, ns: &str, name: &str, args: &Value) -> TResult<Value> {
+        self.ensure_active()?;
         let full = format!("{ns}.{name}");
         if !self.inner.tools.lock().unwrap().contains_key(&full) {
             if self.inner.loaders.lock().unwrap().contains_key(ns) { self.ensure_mcp(ns)?; }
@@ -386,9 +412,6 @@ impl Broker {
         }
         let (call_args, want_async) = Self::normalize_call_args(&full, args);
         crate::schema::validate(&call_args, &def.input_schema)?;
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(ToolError::new("deadline", "prompt deadline reached before tool call"));
-        }
         let tainted = self.is_tainted();
         let cmd = call_args["cmd"].as_str().unwrap_or("");
         let boundary = self.boundary;
@@ -413,7 +436,9 @@ impl Broker {
                     else { "destructive command or explicit HITL rule".into() }),
                 tainted,
             };
-            if !(self.approver)(&req) {
+            let approved = (self.approver)(&req);
+            self.ensure_active()?;
+            if !approved {
                 return Err(err_denied(format!("HITL denied {full}")));
             }
         }
@@ -434,6 +459,7 @@ impl Broker {
     }
 
     fn finish_call(&self, def: &ToolDef, args: &Value) -> TResult<Value> {
+        self.ensure_active()?;
         let out = self.dispatch(def, args)?;
         if let Some(out_schema) = &def.output_schema {
             crate::schema::validate(&out, out_schema)
@@ -651,7 +677,7 @@ impl Broker {
             timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
             if timeout.is_zero() { return Err(ToolError::new("deadline", "prompt deadline reached before starting shell")); }
         }
-        let out = crate::process::shell(&self.inner.root, &cmd_str, timeout, isolated)?;
+        let out = crate::process::shell(&self.inner.root, &cmd_str, timeout, isolated, &self.cancel)?;
         Ok(json!({
             "cmd": cmd_str, "exit_code": out.code, "stdout": out.stdout, "stderr": out.stderr,
             "duration_ms": start.elapsed().as_millis(), "network_jailed": isolated,

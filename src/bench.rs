@@ -209,7 +209,7 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
             }
             "failover" => failover_hops += 1,
             "completed" | "handoff" => { finished = true; last_tool_error = None; }
-            "deadline" | "turn_limit" | "provider_error" | "bridge_error" | "clarify" => stopped = true,
+            "cancelled" | "deadline" | "turn_limit" | "provider_error" | "bridge_error" | "clarify" => stopped = true,
             _ => {}
         }
     }
@@ -316,7 +316,7 @@ pub fn render_text(r: &BenchReport) -> String {
 
 /// Run the caller's verification command in its selected workspace.
 pub fn run_check(root: &Path, source: &str) -> CheckReport {
-    let outcome = crate::process::shell(root, source, std::time::Duration::from_secs(300), false);
+    let outcome = crate::process::shell(root, source, std::time::Duration::from_secs(300), false, &Default::default());
     match outcome {
         Ok(out) => {
             let diagnostic = (out.code != 0).then(|| crate::tools::truncate(
@@ -407,7 +407,7 @@ pub fn replay(root: &Path, original_session_id: &str, events: &[Event],
         };
         if let Err(e) = runner.run_prompt_observed(prompt, None) {
             let events = store.read_all()?;
-            if !events.iter().any(|event| matches!(event.kind.as_str(), "deadline" | "turn_limit" | "provider_error")) {
+            if !events.iter().any(|event| matches!(event.kind.as_str(), "cancelled" | "deadline" | "turn_limit" | "provider_error")) {
                 store.append("provider_error", serde_json::json!(e))?;
             }
         }

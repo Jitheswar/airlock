@@ -92,13 +92,26 @@ fn history_size(messages: &[Msg]) -> usize {
 
 pub fn events_to_history(events: &[crate::kv::Event]) -> Vec<Msg> {
     let mut out = Vec::new();
+    let mut prompt_start = None;
     for ev in events {
         if matches!(ev.kind.as_str(), "user" | "assistant" | "steering" | "clarify") {
             close_unfinished_tool_call(&mut out);
         }
         match ev.kind.as_str() {
             "user" => {
+                prompt_start = Some(out.len());
                 if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) { out.push(Msg::user(t)); }
+            }
+            "cancelled" => {
+                if let Some(start) = prompt_start.take() {
+                    // Unanswered prompts must not become instructions on resume.
+                    // Retain executed tools and their results as a complete pair.
+                    if out[start..].iter().any(|m| m.role == Role::Tool) {
+                        out.push(Msg::assistant_text("[Turn cancelled by user. Do not resume unless asked.]"));
+                    } else {
+                        out.truncate(start);
+                    }
+                }
             }
             "steering" => {
                 if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) {
@@ -288,11 +301,24 @@ impl Runner {
         let mut completed = false;
         let threshold = if routing.self_manage_context { CONTEXT_HARD_LIMIT_CHARS } else { CONTEXT_HIGH_WATER_CHARS };
 
-        for turn in start_turn..start_turn.saturating_add(self.max_turns as u64) {
+        let check_turn = |turn: u64, clock: &TurnClock| -> TResult<()> {
+            if broker.cancellation().is_cancelled() {
+                broker.settle_cancelled_jobs();
+                let pending = self.steering.drain()?;
+                self.store.append("cancelled", json!({
+                    "turn":turn, "elapsed_ms":clock.elapsed_ms(), "discarded_steering":pending.len(),
+                }))?;
+                return Err(ToolError::cancelled());
+            }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 self.store.append("deadline", json!({"turn":turn,"elapsed_ms":clock.elapsed_ms()}))?;
                 return Err(ToolError::new("deadline", "prompt deadline reached"));
             }
+            Ok(())
+        };
+
+        for turn in start_turn..start_turn.saturating_add(self.max_turns as u64) {
+            check_turn(turn, &clock)?;
             // Drain live steering notes without cancelling in-flight work.
             let notes: Vec<String> = self.steering.drain()?.into_iter().map(|n| n.text).collect();
             if !notes.is_empty() {
@@ -326,7 +352,7 @@ impl Runner {
                 thinking_override: self.ablation.thinking_mode,
                 speed: Some(route.speed),
                 routed_effort: Some(route.effort),
-                cancel: Default::default(),
+                cancel: broker.cancellation().clone(),
                 deadline,
             };
             let observe_text = |text: Option<&str>| {
@@ -343,6 +369,7 @@ impl Runner {
             ) {
                 Ok(response) => response,
                 Err(e) => {
+                    check_turn(turn, &clock)?;
                     self.store.append(if e.code == "deadline" { "deadline" } else { "provider_error" }, json!(e))?;
                     return Err(e);
                 }
@@ -363,10 +390,7 @@ impl Runner {
             let assistant = response.message;
             final_text = assistant.text_only();
             let exec = extract_exec_code(&assistant)?;
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                self.store.append("deadline", json!({"turn":turn,"elapsed_ms":clock.elapsed_ms()}))?;
-                return Err(ToolError::new("deadline", "prompt deadline reached"));
-            }
+            check_turn(turn, &clock)?;
             if exec.is_some() { git_snapshot(&self.root, &self.store, turn)?; }
             self.store.append("assistant", json!({
                 "msg": assistant.to_value(), "usage": response.usage, "estimated_cost": response.estimated_cost,
@@ -391,10 +415,7 @@ impl Runner {
             let changes = cm.take_changes();
             if !changes.is_empty() { tool["pruned"] = json!(changes); }
             self.store.append("tool", tool)?;
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                self.store.append("deadline", json!({"turn":turn,"elapsed_ms":clock.elapsed_ms()}))?;
-                return Err(ToolError::new("deadline", "prompt deadline reached"));
-            }
+            check_turn(turn, &clock)?;
             if !final_text.is_empty() { final_text.push('\n'); }
             for t in &outcome.texts { final_text.push_str(t); final_text.push('\n'); }
             history.push(Msg::tool_result(&call_id, result, is_err));
@@ -445,7 +466,9 @@ pub fn install_agent_runner(broker: &Broker, chain: ProviderChain, limits: Sandb
         let base = chain.primary_profile().prompt_profile.prompt();
         let system = format!("{base}\nYou are a subagent. Return JSON matching this schema: {}.", crate::ir::deterministic_json(schema));
         let mut messages = vec![Msg::system(&system), Msg::user(prompt)];
-        let options = CompleteOpts { deadline: broker.deadline(), ..Default::default() };
+        let options = CompleteOpts {
+            deadline: broker.deadline(), cancel: broker.cancellation().clone(), ..Default::default()
+        };
         let assistant = chain.complete(&messages, &[], options.clone())?.message;
         let reply = if let Some((id, code)) = extract_exec_code(&assistant)? {
             let outcome = Sandbox::new(broker, kv.clone(), limits.clone()).run(&code);
@@ -653,6 +676,69 @@ mod tests {
             max_turns: 6, deadline_ms: 0, ablation: Ablation::default(),
             routing: Default::default(), steering: Default::default(),
             boundary: Default::default(), policy: Default::default() }
+    }
+
+    #[test]
+    fn cancellation_during_approval_stops_tools_and_keeps_history_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = SessionStore::open(root, "stop").unwrap();
+        let token = crate::CancellationToken::new();
+        let stop = token.clone();
+        let queue = SteeringQueue::in_memory();
+        let notes = queue.clone();
+        let broker = Broker::new(root.to_owned(), StdArc::new(move |_| {
+            notes.submit_text("now obsolete").unwrap();
+            stop.cancel();
+            true // A racing approval must not start the command.
+        })).with_cancellation(token);
+        let call = exec_response("try { await tools.sh.run({cmd:'echo ran > marker',network:true}); } catch {} await tools.fs.write({path:'later',content:'no'});");
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![call]), requests: Mutex::new(vec![]) });
+        let chain = seq_chain(mock.clone(), "m", Default::default(), crate::profiles::Profiles::empty());
+        let mut runner = full_runner(root, store.clone(), broker, chain);
+        runner.steering = queue;
+        assert_eq!(runner.run_prompt("start").unwrap_err().code, "cancelled");
+        assert!(!root.join("marker").exists() && !root.join("later").exists());
+        assert_eq!(runner.steering.pending().unwrap(), 0);
+        let events = store.read_all().unwrap();
+        assert_eq!(events.last().unwrap().kind, "cancelled");
+        assert_eq!(events.last().unwrap().data["discarded_steering"], 1);
+        assert!(events.iter().any(|e| e.kind == "tool" && e.data["is_error"] == true));
+        let history = events_to_history(&events);
+        assert_eq!(history.iter().map(|m| m.role).collect::<Vec<_>>(),
+            [Role::User, Role::Assistant, Role::Tool, Role::Assistant]);
+        assert!(history[3].text_only().contains("cancelled"));
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+        runner.broker = runner.broker.with_cancellation(Default::default());
+        assert_eq!(runner.run_prompt("new prompt").unwrap(), "final");
+        assert!(!mock.requests.lock().unwrap()[1].to_string().contains("now obsolete"));
+    }
+
+    #[test]
+    fn interrupted_provider_prompt_is_never_replayed_on_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path(), "cancel").unwrap();
+        let stop = crate::CancellationToken::new();
+        let broker = Broker::new(dir.path().to_owned(), StdArc::new(|_| false))
+            .with_cancellation(stop.clone());
+        let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![]), requests: Mutex::new(vec![]) });
+        let chain = seq_chain(mock.clone(), "m", Default::default(), crate::profiles::Profiles::empty());
+        let mut runner = full_runner(dir.path(), store.clone(), broker, chain);
+        runner.run_prompt("first").unwrap();
+        let observer = StdArc::new(move |notice: &TurnNotice| {
+            if matches!(notice, TurnNotice::ResponseStarted) { stop.cancel(); }
+        });
+        let err = runner.run_prompt_with_stream("discard me", Some(observer), true).unwrap_err();
+        assert_eq!(err.code, "cancelled");
+        let events = store.read_all().unwrap();
+        assert_eq!(events.last().unwrap().kind, "cancelled");
+        assert!(!events.iter().any(|e| e.kind == "provider_error"));
+        runner.broker = runner.broker.with_cancellation(Default::default());
+        assert_eq!(runner.run_prompt("third").unwrap(), "final");
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let last = requests.last().unwrap().to_string();
+        assert!(last.contains("first") && last.contains("third") && !last.contains("discard me"));
     }
 
     #[test]

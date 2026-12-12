@@ -222,6 +222,7 @@ fn emit_text(shared: &Shared, kv: &DiskKv, text: String) -> crate::TResult<Value
 impl Sandbox {
     pub fn run(&self, code: &str) -> SandboxOutcome {
         use rquickjs::{function::Func, Context, Runtime};
+        if self.broker.cancellation().is_cancelled() { return self.fail("Turn cancelled"); }
         let runtime = match Runtime::new() {
             Ok(r) => r,
             Err(e) => return self.fail(&format!("runtime init: {e}")),
@@ -236,8 +237,10 @@ impl Sandbox {
         {
             let ticks = ticks.clone();
             let shared = shared.clone();
+            let cancel = self.broker.cancellation().clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
                 ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= limits.cpu_ticks
+                    || cancel.is_cancelled()
                     || deadline.is_some_and(|deadline| Instant::now() >= deadline)
                     || shared.active_ms(start.elapsed()) >= limits.wall_ms
             })));
@@ -430,6 +433,9 @@ impl Sandbox {
                         Err(e) => Ok(Some(map_js_error(&format!("{e:?}")))),
                     };
                 }
+                if self.broker.cancellation().is_cancelled() {
+                    return Ok(Some("Turn cancelled".into()));
+                }
                 let elapsed = shared2.active_ms(start.elapsed());
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) || elapsed >= limits2.wall_ms {
                     return Ok(Some("wall clock limit exceeded".into()));
@@ -451,6 +457,7 @@ impl Sandbox {
                 err = Some(map_js_error(&raw_stack));
             }
         }
+        if self.broker.cancellation().is_cancelled() { err = Some("Turn cancelled".into()); }
         self.finish(&shared, err, shared.active_ms(start.elapsed()))
     }
 

@@ -278,6 +278,7 @@ impl ProviderChain {
         if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
         if let Some(sub) = &self.subscription {
             if let Some(observer) = observer { observer(None); }
+            if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
             return sub.complete(msgs, signatures, opts);
         }
         let mut hits = Vec::new();
@@ -301,6 +302,7 @@ impl ProviderChain {
             };
             let body = compile(ep.kind, msgs, &wire);
             if let Some(observer) = observer { observer(None); }
+            if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
             let emit = |text: &str| { if let Some(observer) = observer { observer(Some(text)); } };
             let stream = observer.map(|_| (ep.kind, &emit as &dyn Fn(&str)));
             let result = self.transport.post_turn(&ep.url(), &body, &ep.headers(), timeout, stream, &opts.cancel);
