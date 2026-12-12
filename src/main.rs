@@ -35,45 +35,43 @@ use std::sync::Arc;
 
 const MAX_TURNS: usize = 25;
 
-/// airlock — just run it: `airlock "fix the tests"`, or `airlock` for interactive mode.
 #[derive(Parser)]
-#[command(name = "airlock", version, about = "airlock: one exec tool for coding tasks. Usage: airlock \"<prompt>\" — or no args for interactive mode.")]
+#[command(name = "airlock", version, about)]
 struct Cli {
     /// Workspace root
     #[arg(long, global = true, env = "AIRLOCK_ROOT", default_value = ".")]
     root: PathBuf,
-    /// HITL policy: prompt (default) | allow | deny
+    /// How to handle approval requests
     #[arg(long, global = true, env = "AIRLOCK_HITL", default_value = "prompt", value_parser = ["prompt", "allow", "deny"])]
     hitl: String,
-    /// provider[:model] — repeatable chain with automatic 429 failover
-    #[arg(long = "provider", global = true)]
+    /// Provider or provider:model. Repeat for API fallback
+    #[arg(long = "provider", global = true, value_name = "SPEC")]
     providers: Vec<String>,
     /// Reasoning effort for the selected model
     #[arg(long, global = true, value_parser = ["auto", "low", "medium", "high", "xhigh", "max"])]
     effort: Option<String>,
-    /// Start a fresh session instead of continuing the most recent one
+    /// Start a fresh session
     #[arg(long = "new")]
     new_session: bool,
-    /// Deadline in seconds for each prompt run (0 = no deadline); surfaced
-    /// to the model on every exec result as the resource meter
+    /// Time limit per prompt in seconds (0 disables it)
     #[arg(long, global = true, env = "AIRLOCK_DEADLINE_SECS", default_value = "1800")]
     deadline_secs: u64,
-    /// Security boundary: host (isolated, HITL) or external (container, relaxed)
-    #[arg(long, global = true, env = "AIRLOCK_BOUNDARY", default_value = "host", value_parser = parse_boundary)]
+    /// Use host policy or delegate isolation to an external container
+    #[arg(long, global = true, value_name = "host|external", env = "AIRLOCK_BOUNDARY", default_value = "host", value_parser = parse_boundary)]
     boundary: Boundary,
-    /// Run with your OS permissions, unrestricted files and network, and no approval prompts
+    /// Run commands as you with full file and network access and no approvals
     #[arg(long, global = true, conflicts_with = "boundary")]
     full_access: bool,
-    /// Routing tier: heavy | workhorse | bulk (default: from model profile)
+    /// Override the model tier (heavy, workhorse, bulk)
     #[arg(long, global = true, env = "AIRLOCK_TIER", value_parser = parse_tier)]
     tier: Option<Tier>,
-    /// Speed axis: standard | fast
+    /// Request standard or fast responses
     #[arg(long, global = true, env = "AIRLOCK_SPEED", default_value = "standard", value_parser = parse_speed)]
     speed: Speed,
-    /// Show tool progress on stderr during a single prompt
+    /// Show tool progress on stderr
     #[arg(long)]
     verbose: bool,
-    /// What to do. Omit to read a piped prompt or start an interactive session.
+    /// Run one task. Omit to open a session or read piped text.
     prompt: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -81,9 +79,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Open a session with line-oriented slash commands, including over redirected input
+    /// Use a line-by-line session for scripts or simple terminals
     Repl,
-    /// Run JS in the sandbox without an LLM: airlock exec "await tools.fs.read(...)"
+    /// Run JavaScript tools locally without a model
     Exec {
         code: String,
         #[arg(long)]
@@ -92,28 +90,31 @@ enum Cmd {
         #[arg(long)]
         daemon: Option<PathBuf>,
     },
-    /// Sign in with sub:claude, sub:codex or sub:gemini, or save an API key
-    Login { provider: Option<String> },
-    /// Show providers and which ones are configured
+    /// Sign in with a subscription or save an API key
+    Login {
+        /// Leave blank for the menu, or use sub:codex, sub:claude, sub:gemini or an API provider
+        provider: Option<String>,
+    },
+    /// List providers and check your setup
     Providers,
     /// List model names for the active provider
     Models {
-        /// Refresh Models.dev (default) or request the signed-in CLI's models
+        /// Refresh the public list or specify codex or gemini for your account
         #[arg(long, num_args = 0..=1, default_missing_value = "public", value_name = "SOURCE")]
         refresh: Option<models::Refresh>,
         /// Browse the public catalog across all providers
         #[arg(long)]
         all: bool,
     },
-    /// Update airlock to the latest version (--check only reports)
+    /// Update Airlock or check for a new version
     Update {
+        /// Check without installing
         #[arg(long)]
         check: bool,
     },
-    /// Replay/analyze recorded sessions: cost per completed task, completion
-    /// rate, failover/subagent totals, deterministic checks, ablations
+    /// Measure cost and completion rates or replay a session
     Bench {
-        /// Session id to analyze/replay (default: latest session)
+        /// Session to analyze or replay (defaults to the latest)
         #[arg(long, conflicts_with_all = ["events", "all"])]
         session: Option<String>,
         /// Replay an exported events.jsonl file instead of a stored session
@@ -122,10 +123,10 @@ enum Cmd {
         /// Analyze every stored session
         #[arg(long, conflicts_with_all = ["live", "compare_profiles"])]
         all: bool,
-        /// Re-run the recorded prompts live in a workspace copy
+        /// Replay prompts in a workspace copy using your provider quota
         #[arg(long)]
         live: bool,
-        /// Deterministic ground-truth check command (exit 0 = pass), e.g. "cargo test"
+        /// Run a check after replay, such as "cargo test"
         #[arg(long)]
         check: Option<String>,
         /// Emit the report as JSON
@@ -134,23 +135,22 @@ enum Cmd {
         /// provider[:model] for live replay and pricing lookup
         #[arg(long = "model")]
         bench_model: Option<String>,
-        /// Ablation: prompt profile override (minimal|guided)
+        /// Choose a prompt profile (minimal or guided)
         #[arg(long)]
         prompt_profile: Option<String>,
-        /// Ablation: thinking override (adaptive|off)
+        /// Set thinking mode (adaptive or off)
         #[arg(long)]
         thinking: Option<String>,
-        /// Ablation: disable tools.agent.run for this run
+        /// Disable delegation to other agents
         #[arg(long)]
         no_subagents: bool,
-        /// Keep the replay workspace copy (print its path) instead of deleting it
+        /// Keep the workspace copy and print its path
         #[arg(long)]
         keep_copy: bool,
         /// Replay the same task with both minimal and guided profiles
         #[arg(long)]
         compare_profiles: bool,
     },
-    // ---- everything below is internal plumbing / power-user compat (hidden) ----
     #[command(hide = true)]
     Run { prompt: String, #[arg(long)] session: Option<String>, #[arg(long, default_value = "25")] max_turns: usize },
     /// Send a prompt in an existing session
@@ -161,7 +161,7 @@ enum Cmd {
     Sessions,
     #[command(hide = true)]
     Logout { provider: String },
-    /// Explicitly trust a workspace path so its AGENTS.md/.harness.toml are loaded
+    /// Allow local configuration in a directory and its children
     Trust { #[arg(default_value = ".")] path: PathBuf },
     /// Queue a note for a session's next turn
     Steer { note: String, #[arg(long)] session: Option<String>, #[arg(long)] socket: Option<PathBuf> },

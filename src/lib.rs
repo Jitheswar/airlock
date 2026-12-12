@@ -1,9 +1,7 @@
-//! airlock — a minimal, production-grade Code-Mode AI agent harness.
+//! Airlock runs coding tasks from the terminal.
 //!
-//! One model-facing tool (`exec(code)`), executed in a zero-authority
-//! QuickJS sandbox; every capability is brokered on the host with schema
-//! validation, CaMeL taint + HITL, disk-KV spill, restorable masking, git
-//! snapshots, and provider-agnostic IR compilation with 429 failover.
+//! The model uses one tool, `exec(code)`. QuickJS runs the JavaScript and
+//! Airlock checks each request to read files, edit them or run commands.
 
 pub mod effort;
 pub mod error;
