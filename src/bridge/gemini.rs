@@ -25,7 +25,10 @@ pub(super) fn configure(cmd: &mut Command) -> TResult<()> {
     cmd.env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("GEMINI_HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"));
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_STATE_HOME", home.join(".local/state"));
     Ok(())
 }
 
@@ -43,6 +46,13 @@ pub(super) fn model_id(model: &str, level: Option<crate::ir::Effort>) -> String 
         {
             if let (Some(requested), Some(_)) = (level, crate::ir::Effort::parse(variant)) {
                 return format!("{family}-{}", requested.as_str());
+            }
+        }
+    }
+    if model.starts_with("gemini-") {
+        if let (Some(requested), Some((prefix, variant))) = (level, model.rsplit_once('-')) {
+            if crate::ir::Effort::parse(variant).is_some() {
+                return format!("{prefix}-{}", requested.as_str());
             }
         }
     }
@@ -104,6 +114,7 @@ pub(super) fn parse(output: &str) -> TResult<Completion> {
                     estimated_cost: None,
                     failover: vec![],
                     truncated: false,
+                    model: String::new(),
                 });
             }
             _ => return Err(invalid()),
@@ -122,6 +133,7 @@ fn usage(data: &Value) -> Option<Usage> {
         cached_tokens: data["cache_read_tokens"]
             .as_u64()
             .map(|n| n.min(input_tokens)),
+        cache_write_tokens: None,
     })
 }
 

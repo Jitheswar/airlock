@@ -436,7 +436,8 @@ impl Runner {
             check_turn(turn, &clock)?;
             self.store.append("assistant", json!({
                 "msg": assistant.to_value(), "usage": response.usage, "estimated_cost": response.estimated_cost,
-                "model": profile.model, "prompt_bytes": prompt_bytes,
+                "model": if response.model.is_empty() { profile.model.clone() } else { response.model.clone() },
+                "prompt_bytes": prompt_bytes,
             }))?;
             history.push(assistant);
             let Some((call_id, code)) = exec else {
@@ -868,7 +869,7 @@ mod tests {
         let tool = evs.iter().find(|e| e.kind == "tool").unwrap();
         let sig = tool.data["result"]["zz_signal"].as_str().unwrap();
         assert!(sig.starts_with("[turn 1 | ctx: "), "{sig}");
-        assert!(sig.contains(" | cache: 50% | cost: $0.0014"), "{sig}");
+        assert!(sig.contains(" | cache: 50% | cost: $0.0009"), "{sig}");
         assert!(sig.contains("elapsed: "), "{sig}");
         assert_eq!(tool.data["result"]["status"].as_str(), Some(sig));
         let reqs = mock.requests.lock().unwrap();

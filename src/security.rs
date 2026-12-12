@@ -25,6 +25,10 @@ pub(crate) fn loopback_ip(url: &reqwest::Url) -> bool {
         .is_some_and(|ip| ip.is_loopback())
 }
 
+pub fn validate_service_url(text: &str) -> crate::TResult<()> {
+    service_url(text).map(|_| ())
+}
+
 /// Only a direct connection to the local machine may carry a prompt over HTTP.
 /// Callers pin localhost to LOCALHOST and disable proxies for these requests.
 pub(crate) fn service_url(text: &str) -> crate::TResult<(reqwest::Url, bool)> {

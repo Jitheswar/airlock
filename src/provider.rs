@@ -44,17 +44,25 @@ pub fn catalogue() -> Vec<ProviderInfo> {
 }
 pub fn provider_info(id: &str) -> Option<ProviderInfo> { catalogue().into_iter().find(|p| p.id == id) }
 
-/// Parse provider[:model[:base-url]]. OpenRouter's :free and :tee routes
-/// are part of the model ID. Keep all colons in the endpoint intact.
+/// Parse provider[:model[:base-url]]. OpenRouter routes (:free, :tee, :nitro,
+/// etc.) and Ollama tags (model:tag) are kept inside the model ID whenever
+/// the URL starts with `:http://` or `:https://`.
 pub fn split_spec(spec: &str) -> (&str, &str, Option<&str>) {
     let Some((id, rest)) = spec.split_once(':') else { return (spec, "", None); };
-    let Some((model, tail)) = rest.split_once(':') else { return (id, rest, None); };
-    if id == "openrouter" {
-        let (variant, base) = tail.split_once(':').map_or((tail, None), |(s, b)| (s, Some(b)));
-        if matches!(variant, "free" | "tee") {
-            return (id, &rest[..model.len() + 1 + variant.len()], base);
+    for scheme in [":http://", ":https://"] {
+        if let Some(pos) = rest.find(scheme) {
+            return (id, &rest[..pos], Some(&rest[pos + 1..]));
         }
     }
+    if id == "openrouter" {
+        if let Some((_, tail)) = rest.split_once(':') {
+            let (variant, base) = tail.split_once(':').map_or((tail, None), |(s, b)| (s, Some(b)));
+            if matches!(variant, "free" | "tee" | "nitro" | "online" | "floor" | "exacto" | "thinking") {
+                return (id, &rest[..rest.len() - tail.len() + variant.len()], base);
+            }
+        }
+    }
+    let Some((model, tail)) = rest.split_once(':') else { return (id, rest, None); };
     (id, model, Some(tail))
 }
 
@@ -119,38 +127,60 @@ impl std::fmt::Debug for Endpoint {
 
 impl Endpoint {
     pub fn url(&self) -> String {
-        match self.kind {
-            WireKind::Anthropic => format!("{}/messages", self.base.trim_end_matches('/')),
+        let (raw_base, query) = self.base.split_once('?').map_or((self.base.as_str(), None), |(b, q)| (b, Some(q)));
+        let base = raw_base.trim_end_matches('/');
+        let mut path = match self.kind {
+            WireKind::Anthropic => format!("{base}/messages"),
             WireKind::OpenAiResponses => {
-                let base = self.base.trim_end_matches('/');
                 if base.ends_with("/responses") { base.to_owned() } else { format!("{base}/responses") }
             }
             WireKind::OpenAiCompat => {
-                if self.base.contains("/chat/completions") { self.base.clone() }
-                else { format!("{}/chat/completions", self.base.trim_end_matches('/')) }
+                if base.contains("/chat/completions") { base.to_owned() }
+                else { format!("{base}/chat/completions") }
             }
-            WireKind::Gemini => format!("{}/models/{}:generateContent", self.base.trim_end_matches('/'), self.model),
+            WireKind::Gemini => format!("{base}/models/{}:generateContent", self.model),
+        };
+        if let Some(q) = query {
+            path.push('?');
+            path.push_str(q);
         }
+        path
     }
     pub fn headers(&self) -> Vec<(String, String)> {
+        let has_key = !self.api_key.trim().is_empty();
+        let mut out = vec![("content-type".into(), "application/json".into())];
         match self.kind {
-            WireKind::Anthropic => vec![
-                ("x-api-key".into(), self.api_key.clone()),
-                ("anthropic-version".into(), "2023-06-01".into()),
-                ("content-type".into(), "application/json".into()),
-            ],
-            WireKind::Gemini => vec![
-                ("x-goog-api-key".into(), self.api_key.clone()),
-                ("content-type".into(), "application/json".into()),
-            ],
-            WireKind::OpenAiCompat | WireKind::OpenAiResponses => vec![
-                ("authorization".into(), format!("Bearer {}", self.api_key)),
-                ("content-type".into(), "application/json".into()),
-            ],
+            WireKind::Anthropic => {
+                out.push(("anthropic-version".into(), "2023-06-01".into()));
+                if has_key {
+                    out.push(("x-api-key".into(), self.api_key.clone()));
+                }
+            }
+            WireKind::Gemini => {
+                if has_key {
+                    out.push(("x-goog-api-key".into(), self.api_key.clone()));
+                }
+            }
+            WireKind::OpenAiCompat | WireKind::OpenAiResponses => {
+                if has_key {
+                    out.push(("authorization".into(), format!("Bearer {}", self.api_key)));
+                }
+            }
         }
+        out
+    }
+    pub fn is_local(&self) -> bool {
+        crate::security::service_url(&self.base).is_ok_and(|(_, local)| local)
     }
     pub fn fast(&self) -> Endpoint {
         let mut e = self.clone();
+        let default_base = provider_info(&e.provider).map(|i| i.default_base.trim_end_matches('/'));
+        if Some(e.base.trim_end_matches('/')) != default_base {
+            return e;
+        }
+        if e.provider == "openrouter" && e.model.contains(':') {
+            return e;
+        }
         if let Some(fm) = &self.fast_model {
             e.model = fm.clone();
             e.caps = capabilities_for(&e.provider, fm);
@@ -194,31 +224,68 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
 }
 
 impl Usage {
     pub(crate) fn parse(kind: WireKind, response: &Value) -> Option<Self> {
         let data = &response["usage"];
-        let (input, output, cached) = match kind {
-            WireKind::OpenAiCompat => (data["prompt_tokens"].as_u64()?, data["completion_tokens"].as_u64()?, data["prompt_tokens_details"]["cached_tokens"].as_u64()),
-            WireKind::OpenAiResponses => (data["input_tokens"].as_u64()?, data["output_tokens"].as_u64()?, data["input_tokens_details"]["cached_tokens"].as_u64()),
+        let (input, output, cached, written) = match kind {
+            WireKind::OpenAiCompat => (
+                data["prompt_tokens"].as_u64()?,
+                data["completion_tokens"].as_u64()?,
+                data["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                None,
+            ),
+            WireKind::OpenAiResponses => (
+                data["input_tokens"].as_u64()?,
+                data["output_tokens"].as_u64()?,
+                data["input_tokens_details"]["cached_tokens"].as_u64(),
+                None,
+            ),
             WireKind::Anthropic => {
                 let cached = data["cache_read_input_tokens"].as_u64();
-                let written = data["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-                (data["input_tokens"].as_u64()?.saturating_add(cached.unwrap_or(0)).saturating_add(written), data["output_tokens"].as_u64()?, cached)
+                let written = data["cache_creation_input_tokens"].as_u64();
+                (
+                    data["input_tokens"].as_u64()?.saturating_add(cached.unwrap_or(0)).saturating_add(written.unwrap_or(0)),
+                    data["output_tokens"].as_u64()?,
+                    cached,
+                    written,
+                )
             }
             WireKind::Gemini => {
                 let data = &response["usageMetadata"];
-                (data["promptTokenCount"].as_u64()?, data["candidatesTokenCount"].as_u64()?.saturating_add(data["thoughtsTokenCount"].as_u64().unwrap_or(0)), data["cachedContentTokenCount"].as_u64())
+                let prompt = data["promptTokenCount"].as_u64()?;
+                let cand = data["candidatesTokenCount"].as_u64();
+                let thought = data["thoughtsTokenCount"].as_u64();
+                if cand.is_none() && thought.is_none() && data["totalTokenCount"].as_u64().is_none() {
+                    return None;
+                }
+                (
+                    prompt,
+                    cand.unwrap_or(0).saturating_add(thought.unwrap_or(0)),
+                    data["cachedContentTokenCount"].as_u64(),
+                    None,
+                )
             }
         };
-        Some(Self { input_tokens: input, output_tokens: output, cached_tokens: cached.map(|n| n.min(input)) })
+        let cached_tokens = cached.map(|n| n.min(input));
+        let cache_write_tokens = written.map(|n| n.min(input.saturating_sub(cached_tokens.unwrap_or(0))));
+        Some(Self { input_tokens: input, output_tokens: output, cached_tokens, cache_write_tokens })
     }
     pub fn cache_rate(&self) -> Option<f64> {
         self.cached_tokens.filter(|_| self.input_tokens > 0).map(|n| n as f64 / self.input_tokens as f64)
     }
     fn estimate_price(&self, profile: &ModelProfile) -> Option<f64> {
-        Some((self.input_tokens as f64 * profile.input_per_mtok? + self.output_tokens as f64 * profile.output_per_mtok?) / 1_000_000.0)
+        let in_rate = profile.input_per_mtok?;
+        let out_rate = profile.output_per_mtok?;
+        let read_rate = profile.cache_read_per_mtok.unwrap_or(in_rate * 0.1);
+        let write_rate = profile.cache_write_per_mtok.unwrap_or(in_rate * 1.25);
+        let cached = self.cached_tokens.unwrap_or(0).min(self.input_tokens);
+        let written = self.cache_write_tokens.unwrap_or(0).min(self.input_tokens.saturating_sub(cached));
+        let uncached = self.input_tokens.saturating_sub(cached).saturating_sub(written);
+        Some((uncached as f64 * in_rate + cached as f64 * read_rate + written as f64 * write_rate + self.output_tokens as f64 * out_rate) / 1_000_000.0)
     }
 }
 
@@ -229,6 +296,7 @@ pub struct Completion {
     pub estimated_cost: Option<f64>,
     pub failover: Vec<FailoverHit>,
     pub truncated: bool,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -257,18 +325,24 @@ pub struct ProviderChain {
     transport: std::sync::Arc<dyn HttpTransport>,
     cooldown_until: Mutex<HashMap<usize, Instant>>,
     profiles: Profiles,
+    retries: usize,
 }
 
 impl ProviderChain {
     pub fn new(endpoints: Vec<Endpoint>) -> Self {
-        Self::with_transport(endpoints, std::sync::Arc::new(ReqwestTransport::default()))
+        Self { retries: 2, ..Self::with_transport(endpoints, std::sync::Arc::new(ReqwestTransport::default())) }
     }
     pub fn with_transport(endpoints: Vec<Endpoint>, t: std::sync::Arc<dyn HttpTransport>) -> Self {
-        for endpoint in &endpoints { crate::security::register_secret(&endpoint.api_key); }
-        Self { endpoints, subscription: None, idle_cache: None, transport: t, cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty() }
+        for endpoint in &endpoints {
+            if !endpoint.api_key.trim().is_empty() {
+                crate::security::register_secret(&endpoint.api_key);
+            }
+        }
+        Self { endpoints, subscription: None, idle_cache: None, transport: t, cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty(), retries: 0 }
     }
+    pub fn with_retries(mut self, retries: usize) -> Self { self.retries = retries; self }
     pub fn subscription(backend: crate::bridge::Subscription) -> Self {
-        Self { subscription: Some(backend), ..Self::new(vec![]) }
+        Self { subscription: Some(backend), retries: 0, ..Self::new(vec![]) }
     }
     pub fn with_profiles(mut self, profiles: Profiles) -> Self { self.profiles = profiles; self }
     pub fn profiles(&self) -> &Profiles { &self.profiles }
@@ -289,8 +363,7 @@ impl ProviderChain {
         use crate::bridge::Vendor;
         let catalog = crate::catalog::Catalog::load();
         let window = |provider: &str, model: &str| {
-            let limit = catalog.context_window(provider, model);
-            self.profile_for(model).context_window.map_or(limit, |size| size.min(limit))
+            self.profile_for(model).context_window.unwrap_or_else(|| catalog.context_window(provider, model))
         };
         if let Some(sub) = &self.subscription {
             let provider = match sub.vendor {
@@ -312,6 +385,7 @@ impl ProviderChain {
         }
         ProviderChain::with_transport(self.endpoints.iter().map(|e| e.fast()).collect(), self.transport.clone())
             .with_profiles(self.profiles.clone())
+            .with_retries(self.retries)
     }
     pub fn is_cooling(&self, idx: usize) -> bool {
         self.cooldown_until.lock().unwrap().get(&idx).map(|t| *t > Instant::now()).unwrap_or(false)
@@ -350,69 +424,113 @@ impl ProviderChain {
                 tool_signatures: signatures.to_vec(), max_tokens: opts.max_output_tokens.unwrap_or(8192), caps,
                 speed: opts.speed.unwrap_or_default(),
             };
-            let mut body = compile(ep.kind, msgs, &wire);
-            if let Some(observer) = observer { observer(None); }
-            if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
-            let emit = |text: &str| { if let Some(observer) = observer { observer(Some(text)); } };
-            let stream = observer.map(|_| (ep.kind, &emit as &dyn Fn(&str)));
-            let cache = self.idle_cache.as_ref().and_then(|idle| {
-                idle.prepare(self, &mut body, estimated_tokens).map(|sent| (idle, sent))
-            });
-            let result = self.transport.post_turn(&ep.url(), &body, &ep.headers(), timeout, stream, &opts.cancel);
-            if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
-            match result {
-                Ok((status, parsed, raw)) => {
-                    if (200..300).contains(&status) {
-                        match parse_response(ep.kind, &parsed) {
-                            Some(message) if message.has_actionable_content() => {
-                                let truncated = crate::ir::is_truncated(ep.kind, &parsed);
-                                let usage = Usage::parse(ep.kind, &parsed);
-                                let estimated_cost = usage.as_ref().and_then(|u| u.estimate_price(&prof));
-                                if let Some((idle, sent)) = cache {
-                                    idle.remember(sent, self, body, &parsed, &message);
+            let attempts = if self.retries > 0 && !ep.is_local() && self.endpoints.len() == 1 {
+                1 + self.retries
+            } else {
+                1
+            };
+            for attempt in 0..attempts {
+                if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
+                let mut timeout = Duration::from_secs(600);
+                if let Some(deadline) = opts.deadline {
+                    timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+                    if timeout.is_zero() { return Err(ToolError::new("deadline", "prompt deadline reached")); }
+                }
+                let mut body = compile(ep.kind, msgs, &wire);
+                if let Some(observer) = observer { observer(None); }
+                if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
+                let emit = |text: &str| { if let Some(observer) = observer { observer(Some(text)); } };
+                let stream = observer.map(|_| (ep.kind, &emit as &dyn Fn(&str)));
+                let cache = self.idle_cache.as_ref().and_then(|idle| {
+                    idle.prepare(self, &mut body, estimated_tokens).map(|sent| (idle, sent))
+                });
+                let result = self.transport.post_turn(&ep.url(), &body, &ep.headers(), timeout, stream, &opts.cancel);
+                if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
+                match result {
+                    Ok((status, parsed, raw)) => {
+                        if (200..300).contains(&status) {
+                            match parse_response(ep.kind, &parsed) {
+                                Some(message) if message.has_actionable_content() => {
+                                    let truncated = crate::ir::is_truncated(ep.kind, &parsed);
+                                    let usage = Usage::parse(ep.kind, &parsed);
+                                    let estimated_cost = usage.as_ref().and_then(|u| u.estimate_price(&prof));
+                                    if let Some((idle, sent)) = cache {
+                                        idle.remember(sent, self, body, &parsed, &message);
+                                    }
+                                    return Ok(Completion { message, usage, estimated_cost, failover: hits, truncated, model: ep.model.clone() });
                                 }
-                                return Ok(Completion { message, usage, estimated_cost, failover: hits, truncated });
+                                _ => {
+                                    last_err = Some(ToolError::retry("provider_parse", format!("empty or invalid response from {}", ep.provider)));
+                                    if attempt + 1 < attempts {
+                                        sleep_cancellable(Duration::from_millis(1000u64 << attempt), opts.deadline, &opts.cancel)?;
+                                        continue;
+                                    }
+                                    if idx + 1 < self.endpoints.len() {
+                                        hits.push(FailoverHit { from: idx, to: idx + 1, status, provider: ep.provider.clone() });
+                                    }
+                                }
                             }
-                            _ => {
-                                last_err = Some(ToolError::retry("provider_parse", format!("empty or invalid response from {}", ep.provider)));
-                                if idx + 1 < self.endpoints.len() {
-                                    hits.push(FailoverHit { from: idx, to: idx + 1, status, provider: ep.provider.clone() });
+                        } else {
+                            // An explicit fallback chain still advances immediately.
+                            // A single endpoint can retry at its own reset, even
+                            // when it is sooner than the usual cooldown.
+                            if status == 429 && self.endpoints.len() == 1 {
+                                if let Some(limit) = crate::usage_limit::http_limit(&parsed) {
+                                    return Err(limit.error());
                                 }
+                            }
+                            let error = response_error(&ep.provider, status, &raw);
+                            if !error.retryable { return Err(error); }
+                            let billing_429 = status == 429 && parsed["error"]["code"].as_str().is_some_and(|c| matches!(c, "insufficient_quota" | "credits_required" | "billing_error" | "insufficient_credits"));
+                            if !billing_429 && attempt + 1 < attempts {
+                                sleep_cancellable(Duration::from_millis(1000u64 << attempt), opts.deadline, &opts.cancel)?;
+                                continue;
+                            }
+                            self.cool(idx, if status == 429 { 30 } else { 10 });
+                            last_err = Some(error);
+                            if idx + 1 < self.endpoints.len() {
+                                hits.push(FailoverHit { from: idx, to: idx + 1, status, provider: ep.provider.clone() });
                             }
                         }
-                    } else {
-                        // An explicit fallback chain still advances immediately.
-                        // A single endpoint can retry at its own reset, even
-                        // when it is sooner than the usual cooldown.
-                        if status == 429 && self.endpoints.len() == 1 {
-                            if let Some(limit) = crate::usage_limit::http_limit(&parsed) {
-                                return Err(limit.error());
-                            }
+                    }
+                    Err(e) => {
+                        if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+                            return Err(ToolError::new("deadline", "provider request reached the prompt deadline"));
                         }
-                        let error = response_error(&ep.provider, status, &raw);
-                        if !error.retryable { return Err(error); }
-                        self.cool(idx, if status == 429 { 30 } else { 10 });
-                        last_err = Some(error);
+                        if !e.retryable { return Err(e); }
+                        last_err = Some(e);
+                        if attempt + 1 < attempts {
+                            sleep_cancellable(Duration::from_millis(1000u64 << attempt), opts.deadline, &opts.cancel)?;
+                            continue;
+                        }
+                        self.cool(idx, 10);
                         if idx + 1 < self.endpoints.len() {
-                            hits.push(FailoverHit { from: idx, to: idx + 1, status, provider: ep.provider.clone() });
+                            hits.push(FailoverHit { from: idx, to: idx + 1, status: 0, provider: ep.provider.clone() });
                         }
                     }
                 }
-                Err(e) => {
-                    if opts.deadline.is_some_and(|d| Instant::now() >= d) {
-                        return Err(ToolError::new("deadline", "provider request reached the prompt deadline"));
-                    }
-                    if !e.retryable { return Err(e); }
-                    last_err = Some(e);
-                    self.cool(idx, 10);
-                    if idx + 1 < self.endpoints.len() {
-                        hits.push(FailoverHit { from: idx, to: idx + 1, status: 0, provider: ep.provider.clone() });
-                    }
-                    continue;
-                }
+                break;
             }
         }
         Err(last_err.unwrap_or_else(|| ToolError::retry("provider_chain", "all endpoints exhausted (cooldown)")))
+    }
+}
+
+fn sleep_cancellable(duration: Duration, deadline: Option<Instant>, cancel: &crate::CancellationToken) -> TResult<()> {
+    let target = Instant::now() + duration;
+    let target = deadline.map_or(target, |d| target.min(d));
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ToolError::cancelled());
+        }
+        let now = Instant::now();
+        if now >= target {
+            if deadline.is_some_and(|d| now >= d) {
+                return Err(ToolError::new("deadline", "provider request reached the prompt deadline"));
+            }
+            return Ok(());
+        }
+        std::thread::sleep(target.saturating_duration_since(now).min(Duration::from_millis(50)));
     }
 }
 
@@ -767,5 +885,50 @@ mod tests {
         // Trailing newline in active-provider is tolerated cleanly
         std::fs::write(dir.join("active-provider"), "openai\n").unwrap();
         assert_eq!(v.active_provider().unwrap().as_deref(), Some("openai"));
+    }
+
+    #[test]
+    fn split_spec_url_headers_fast_usage_and_retries() {
+        assert_eq!(
+            split_spec("openai:qwen2.5-coder:32b:http://localhost:11434/v1"),
+            ("openai", "qwen2.5-coder:32b", Some("http://localhost:11434/v1"))
+        );
+        assert_eq!(split_spec("openrouter:vendor/model:nitro"), ("openrouter", "vendor/model:nitro", None));
+        let mut azure = ep("openai", "https://my.openai.azure.com/openai/deployments/d?api-version=2025-01", "gpt-5");
+        assert_eq!(
+            azure.url(),
+            "https://my.openai.azure.com/openai/deployments/d/chat/completions?api-version=2025-01"
+        );
+        assert_eq!(azure.fast().model, "gpt-5", "custom base must keep configured model");
+        azure.api_key.clear();
+        assert!(!azure.headers().iter().any(|(k, _)| k == "authorization"));
+        let or_free = ep("openrouter", "https://openrouter.ai/api/v1", "vendor/m:free");
+        assert_eq!(or_free.fast().model, "vendor/m:free");
+
+        let gem = Usage::parse(
+            WireKind::Gemini,
+            &json!({"usageMetadata": {"promptTokenCount": 100, "thoughtsTokenCount": 40, "cachedContentTokenCount": 60}}),
+        )
+        .unwrap();
+        assert_eq!((gem.input_tokens, gem.output_tokens, gem.cached_tokens), (100, 40, Some(60)));
+        let anth = Usage::parse(
+            WireKind::Anthropic,
+            &json!({"usage": {"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 200, "cache_creation_input_tokens": 100}}),
+        )
+        .unwrap();
+        let prof = crate::profiles::parse_config("[models.m]\ninput_per_mtok=3.0\noutput_per_mtok=15.0\n")
+            .unwrap()
+            .resolve("m");
+        let cost = anth.estimate_price(&prof).unwrap();
+        assert!((cost - (100.0 * 3.0 + 200.0 * 0.3 + 100.0 * 3.75 + 50.0 * 15.0) / 1e6).abs() < 1e-12);
+
+        let mock = std::sync::Arc::new(SeqMock {
+            calls: Mutex::new(vec![]),
+            plan: vec![(503, json!({})), (200, json!({"choices": [{"message": {"content": "recovered"}}]}))],
+        });
+        let chain = ProviderChain::with_transport(vec![ep("openai", "https://api.openai.com/v1", "m")], mock.clone()).with_retries(1);
+        let reply = chain.complete(&[Msg::user("hi")], &[], Default::default()).unwrap();
+        assert_eq!(reply.message.text_only(), "recovered");
+        assert_eq!(mock.calls.lock().unwrap().len(), 2);
     }
 }

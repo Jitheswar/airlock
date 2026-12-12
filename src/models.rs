@@ -158,6 +158,9 @@ pub fn select(input: &str, providers: &[String], vault: &Vault) -> anyhow::Resul
         provider_configured(vault, id),
         "Sign in with /login {id} before selecting a model."
     );
+    if let Some(base) = provider::split_spec(&candidate).2 {
+        airlock::security::validate_service_url(base).map_err(|e| anyhow::anyhow!(e))?;
+    }
     // Switching models on an existing compatible endpoint must not redirect
     // its key or prompts to the provider's public service.
     if provider::split_spec(&candidate).2.is_none() {

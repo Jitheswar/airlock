@@ -7,6 +7,8 @@ const EXTENDED: &[Effort] = &[Low, Medium, High, XHigh];
 const FULL: &[Effort] = &[Low, Medium, High, XHigh, Max];
 
 pub fn levels(provider: &str, model: &str) -> &'static [Effort] {
+    let model_lc = model.to_ascii_lowercase();
+    let model = model_lc.as_str();
     match provider {
         "sub:claude"
             if matches!(
@@ -76,12 +78,15 @@ pub(crate) fn supported(
     requested: Effort,
     fallback: Effort,
 ) -> Effort {
-    levels(provider, model)
-        .iter()
+    let lvls = levels(provider, model);
+    if lvls.is_empty() {
+        return requested.min(fallback);
+    }
+    lvls.iter()
         .copied()
         .rev()
         .find(|level| *level <= requested)
-        .unwrap_or_else(|| requested.min(fallback))
+        .unwrap_or(lvls[0])
 }
 
 #[cfg(test)]

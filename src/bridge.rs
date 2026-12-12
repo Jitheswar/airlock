@@ -216,9 +216,14 @@ impl Vendor {
         for name in [
             "OPENAI_BASE_URL",
             "OPENAI_API_BASE",
+            "OPENAI_API_TYPE",
             "OPENAI_ORG_ID",
             "OPENAI_PROJECT_ID",
             "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            "ANTHROPIC_MODEL",
+            "CLAUDE_CODE_EFFORT_LEVEL",
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",
             "CLAUDE_CODE_USE_FOUNDRY",
@@ -491,6 +496,7 @@ impl Vendor {
             estimated_cost: None,
             failover: vec![],
             truncated: false,
+            model: String::new(),
         })
     }
 }
@@ -517,9 +523,9 @@ impl Subscription {
         signatures: &[String],
         opts: CompleteOpts,
     ) -> TResult<Completion> {
-        let deadline = opts
-            .deadline
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(600));
+        let has_user_deadline = opts.deadline.is_some();
+        let cap = Instant::now() + Duration::from_secs(600);
+        let deadline = opts.deadline.map_or(cap, |d| d.min(cap));
         let remaining = || deadline.saturating_duration_since(Instant::now());
         let dir = tempfile::tempdir().map_err(io_error)?;
         if self.verified.get().is_none() {
@@ -576,15 +582,26 @@ impl Subscription {
         }
         // Streaming JSON includes a separate event for each text fragment.
         let out = cli_output(cmd, remaining(), 4 * 1024 * 1024, &opts.cancel)?;
-        if remaining().is_zero() {
-            return Err(ToolError::new(
-                "deadline",
-                "subscription request reached the prompt deadline",
+        if out.code == -1 && remaining().is_zero() {
+            if has_user_deadline && opts.deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(ToolError::new(
+                    "deadline",
+                    "subscription request reached the prompt deadline",
+                ));
+            }
+            return Err(ToolError::retry(
+                "timeout",
+                "subscription request timed out",
             ));
         }
         let parse_error = if out.code == 0 {
             match self.vendor.parse(&out.stdout) {
-                Ok(response) => return Ok(response),
+                Ok(mut response) => {
+                    if response.model.is_empty() {
+                        response.model = self.model.clone().unwrap_or_default();
+                    }
+                    return Ok(response);
+                }
                 Err(error) => Some(error),
             }
         } else {

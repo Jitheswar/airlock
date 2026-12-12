@@ -7,8 +7,12 @@ use serde_json::Value;
 
 pub(super) fn rejected(vendor: Vendor, output: &str, failed: bool) -> Option<UsageLimit> {
     let now = Utc::now();
-    let mut lines = output.lines().rev().filter(|line| !line.trim().is_empty());
-    let last: Value = serde_json::from_str(lines.next()?).ok()?;
+    let mut lines = output
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let last: Value = lines.next()?;
     match vendor {
         Vendor::Codex if last["type"] == "turn.failed" => {
             let message = last["error"]["message"].as_str()?;
@@ -24,9 +28,7 @@ pub(super) fn rejected(vendor: Vendor, output: &str, failed: bool) -> Option<Usa
         }
         Vendor::Claude if failed || (last["type"] == "result" && last["is_error"] == true) => {
             let mut limit = None;
-            for event in std::iter::once(last)
-                .chain(lines.filter_map(|line| serde_json::from_str(line).ok()))
-            {
+            for event in std::iter::once(last).chain(lines) {
                 if event["type"] == "rate_limit_event" {
                     let info = &event["rate_limit_info"];
                     if info["status"] != "rejected" {
@@ -107,8 +109,8 @@ pub(super) fn gemini_usage(output: &str) -> Option<UsageLimit> {
         .filter_map(|(name, bucket)| {
             let window = Window::from_id(name.strip_prefix("gemini-")?);
             if bucket["disabled"] == true
-                || (bucket["remaining_fraction"].as_f64() != Some(0.0)
-                    && bucket["remaining_amount"].as_f64() != Some(0.0))
+                || (bucket["remaining_fraction"].as_f64().is_none_or(|v| v > 0.0)
+                    && bucket["remaining_amount"].as_f64().is_none_or(|v| v > 0.0))
             {
                 return None;
             }
@@ -230,5 +232,7 @@ mod tests {
             false
         )
         .is_none());
+        let with_warning = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"You've hit your usage limit.\"}}\nWarning: ignored";
+        assert!(rejected(Vendor::Codex, with_warning, true).is_some());
     }
 }

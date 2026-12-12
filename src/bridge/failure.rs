@@ -40,6 +40,9 @@ pub(super) fn explain(
         0 => "reported an error".to_owned(),
         code => format!("exited with code {code}"),
     };
+    if hint == Some(UNAVAILABLE) {
+        return ToolError::retry("bridge", format!("{cli} {status}. {UNAVAILABLE}"));
+    }
     let hint = hint.unwrap_or("Check your subscription, model and CLI version.");
     ToolError::new("bridge", format!("{cli} {status}. {hint}"))
 }
@@ -49,8 +52,8 @@ fn guidance(vendor: Vendor, output: &str) -> Option<&'static str> {
         .lines()
         .rev()
         .filter(|s| !s.trim().is_empty())
-        .map(|s| serde_json::from_str::<Value>(s).ok());
-    let last = events.next()??;
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok());
+    let last = events.next()?;
     let error = match vendor {
         Vendor::Codex if last["type"] == "turn.failed" => {
             let error = &last["error"];
@@ -58,7 +61,9 @@ fn guidance(vendor: Vendor, output: &str) -> Option<&'static str> {
             if msg.starts_with("Codex ran out of room in the model's context window") {
                 return Some(CONTEXT);
             }
-            if msg.starts_with("We’re currently experiencing high demand") {
+            if msg.starts_with("We’re currently experiencing high demand")
+                || msg.starts_with("We're currently experiencing high demand")
+            {
                 return Some(UNAVAILABLE);
             }
             if let Some(status) = msg.strip_prefix("unexpected status ") {
@@ -79,7 +84,7 @@ fn guidance(vendor: Vendor, output: &str) -> Option<&'static str> {
             ) {
                 return Some("No structured reply within the turn limit. Try a simpler request.");
             }
-            for event in events.flatten() {
+            for event in events {
                 if event["type"] == "rate_limit_event"
                     && event["rate_limit_info"]["errorCode"] == "credits_required"
                 {
@@ -175,5 +180,11 @@ mod tests {
         let err = explain(Vendor::Codex, &out, None);
         assert!(err.message.contains("Unsupported command-line option"));
         assert!(!err.message.contains("private"));
+        let retry_out = ShellOutput {
+            code: 1,
+            stdout: r#"{"type":"turn.failed","error":{"message":"We're currently experiencing high demand"}}"#.into(),
+            stderr: String::new(),
+        };
+        assert!(explain(Vendor::Codex, &retry_out, None).retryable);
     }
 }

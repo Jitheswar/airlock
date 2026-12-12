@@ -70,6 +70,8 @@ pub struct ModelProfile {
     pub auto_compact: bool,
     pub input_per_mtok: Option<f64>,
     pub output_per_mtok: Option<f64>,
+    pub cache_read_per_mtok: Option<f64>,
+    pub cache_write_per_mtok: Option<f64>,
     /// True when any field came from explicit config (vs tier default).
     pub explicit: bool,
 }
@@ -83,7 +85,7 @@ impl ModelProfile {
         // Match whole name components. "mini" occurs inside both "gemini"
         // and "minimax", neither of which marks a small model by itself.
         let small = m.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
-            matches!(word, "haiku" | "mini" | "flash" | "flashx" | "lightning" |
+            matches!(word, "haiku" | "mini" | "nano" | "luna" | "flash" | "flashx" | "lightning" |
                 "lite" | "air" | "small" | "fast")
         });
         let frontier = matches!(m.as_str(), "opus" | "sonnet" | "fable")
@@ -105,6 +107,8 @@ impl ModelProfile {
             auto_compact: true,
             input_per_mtok: None,
             output_per_mtok: None,
+            cache_read_per_mtok: None,
+            cache_write_per_mtok: None,
             explicit: false,
         }
     }
@@ -154,6 +158,8 @@ pub struct ProfileConfig {
     pub auto_compact: Option<bool>,
     pub input_per_mtok: Option<f64>,
     pub output_per_mtok: Option<f64>,
+    pub cache_read_per_mtok: Option<f64>,
+    pub cache_write_per_mtok: Option<f64>,
 }
 
 impl ProfileConfig {
@@ -166,6 +172,8 @@ impl ProfileConfig {
         if let Some(v) = self.auto_compact { p.auto_compact = v; }
         if let Some(v) = self.input_per_mtok { p.input_per_mtok = Some(v); }
         if let Some(v) = self.output_per_mtok { p.output_per_mtok = Some(v); }
+        if let Some(v) = self.cache_read_per_mtok { p.cache_read_per_mtok = Some(v); }
+        if let Some(v) = self.cache_write_per_mtok { p.cache_write_per_mtok = Some(v); }
     }
     fn merge_from(&mut self, o: &ProfileConfig) {
         if o.thinking_mode.is_some() { self.thinking_mode = o.thinking_mode; }
@@ -176,11 +184,14 @@ impl ProfileConfig {
         if o.auto_compact.is_some() { self.auto_compact = o.auto_compact; }
         if o.input_per_mtok.is_some() { self.input_per_mtok = o.input_per_mtok; }
         if o.output_per_mtok.is_some() { self.output_per_mtok = o.output_per_mtok; }
+        if o.cache_read_per_mtok.is_some() { self.cache_read_per_mtok = o.cache_read_per_mtok; }
+        if o.cache_write_per_mtok.is_some() { self.cache_write_per_mtok = o.cache_write_per_mtok; }
     }
     pub fn is_empty(&self) -> bool {
         self.thinking_mode.is_none() && self.default_effort.is_none() && self.prompt_profile.is_none()
             && self.context_window.is_none() && self.auto_compact.is_none()
             && self.allow_subagents.is_none() && self.input_per_mtok.is_none() && self.output_per_mtok.is_none()
+            && self.cache_read_per_mtok.is_none() && self.cache_write_per_mtok.is_none()
     }
 }
 
@@ -200,10 +211,28 @@ impl Profiles {
         let mut p = ModelProfile::tier_default(model);
         let defaults = self.by_model.get("default").or_else(|| self.by_model.get(""));
         if let Some(c) = defaults { c.apply_to(&mut p); }
-        let matching = self.by_model.get(model).or_else(|| {
-            self.by_model.iter().filter(|(prefix, _)| {
-                !prefix.is_empty() && prefix.as_str() != "default" && model.starts_with(prefix.as_str())
-            }).max_by_key(|(prefix, _)| prefix.len()).map(|(_, config)| config)
+        let model_lc = model.to_ascii_lowercase();
+        let exact = self.by_model.get(model).or_else(|| {
+            self.by_model
+                .iter()
+                .find(|(k, _)| !k.is_empty() && k.as_str() != "default" && k.eq_ignore_ascii_case(model))
+                .map(|(_, c)| c)
+        });
+        let matching = exact.or_else(|| {
+            self.by_model
+                .iter()
+                .filter(|(prefix, _)| {
+                    let p_lc = prefix.to_ascii_lowercase();
+                    !p_lc.is_empty()
+                        && p_lc != "default"
+                        && model_lc.starts_with(&p_lc)
+                        && model_lc
+                            .as_bytes()
+                            .get(p_lc.len())
+                            .is_some_and(|b| matches!(b, b'-' | b'_' | b'.' | b'/' | b':'))
+                })
+                .max_by_key(|(prefix, _)| prefix.len())
+                .map(|(_, config)| config)
         });
         if let Some(c) = matching { c.apply_to(&mut p); }
         p.explicit = defaults.is_some() || matching.is_some();
@@ -242,13 +271,17 @@ fn read_models(table: &toml::Table, model: &str, profiles: &mut Profiles) -> Res
             "auto_compact" => config.auto_compact = Some(value.as_bool().ok_or_else(error)?),
             "context_window" => {
                 config.context_window = Some(value.as_integer().and_then(|n| usize::try_from(n).ok())
-                    .filter(|n| (4096..=crate::context::DEFAULT_WINDOW).contains(n)).ok_or_else(error)?);
+                    .filter(|n| (4096..=2_000_000).contains(n)).ok_or_else(error)?);
             }
-            "input_per_mtok" | "output_per_mtok" => {
+            "input_per_mtok" | "output_per_mtok" | "cache_read_per_mtok" | "cache_write_per_mtok" => {
                 let price = value.as_float().or_else(|| value.as_integer().map(|n| n as f64))
                     .filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(error)?;
-                if key == "input_per_mtok" { config.input_per_mtok = Some(price); }
-                else { config.output_per_mtok = Some(price); }
+                match key.as_str() {
+                    "input_per_mtok" => config.input_per_mtok = Some(price),
+                    "output_per_mtok" => config.output_per_mtok = Some(price),
+                    "cache_read_per_mtok" => config.cache_read_per_mtok = Some(price),
+                    _ => config.cache_write_per_mtok = Some(price),
+                }
             }
             _ => if let Some(child) = value.as_table() {
                 let child_model = if model.is_empty() { key.clone() } else { format!("{model}.{key}") };
@@ -367,13 +400,19 @@ mod tests {
 
     #[test]
     fn parse_rejects_bad_values() {
-        for field in ["context_window = -1", "context_window = 400001", "auto_compact = 1"] {
+        for field in ["context_window = -1", "context_window = 2000001", "auto_compact = 1"] {
             assert!(parse_config(&format!("[models.x]\n{field}")).is_err());
         }
+        assert!(parse_config("[models.x]\ncontext_window = 1000000").is_ok());
         assert!(parse_config("[models.x]\ndefault_effort = \"turbo\"").is_err());
         assert!(parse_config("[models.x]\nthinking_mode = \"sometimes\"").is_err());
         assert!(parse_config("[models.x]\nallow_subagents = \"yes\"").is_err());
         assert!(parse_config("[models.x\ndefault_effort = \"low\"").is_err());
+        assert_eq!(Profiles::empty().resolve("gpt-6-luna").prompt_profile, PromptProfile::Guided);
+        assert_eq!(Profiles::empty().resolve("gpt-5-nano").prompt_profile, PromptProfile::Guided);
+        let p = parse_config("[models.gpt-5]\ndefault_effort = \"low\"").unwrap();
+        assert_eq!(p.resolve("GPT-5-turbo").default_effort, Effort::Low);
+        assert_eq!(p.resolve("gpt-50").default_effort, Effort::Medium);
     }
 
     #[test]

@@ -67,10 +67,20 @@ fn response_too_large() -> ToolError {
     ToolError::new("provider_size", "provider response exceeded 16 MiB")
 }
 
+fn parse_429_body(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        Ok(Value::Array(mut arr)) if arr.first().is_some_and(Value::is_object) => arr.remove(0),
+        _ => Value::Null,
+    }
+}
+
 fn read_json(status: u16, body: impl Read) -> TResult<(u16, Value, String)> {
     let success = (200..300).contains(&status);
     let limit = if success {
         MAX_RESPONSE_BYTES + 1
+    } else if status == 429 {
+        16 * 1024
     } else {
         4096
     };
@@ -118,7 +128,11 @@ impl ReqwestTransport {
     fn client(&self, local: bool) -> TResult<&reqwest::Client> {
         let cell = if local { &self.local } else { &self.remote };
         cell.get_or_init(|| {
-            let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            let builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(180))
+                .tcp_keepalive(Duration::from_secs(30));
             let builder = if local {
                 builder
                     .no_proxy()
@@ -285,10 +299,7 @@ impl HttpTransport for ReqwestTransport {
             return Err(ToolError::cancelled());
         }
         if let Ok((429, fields, raw)) = &mut result {
-            *fields = serde_json::from_str::<Value>(raw)
-                .ok()
-                .filter(Value::is_object)
-                .unwrap_or(Value::Null);
+            *fields = parse_429_body(raw);
             if let Some(delay) = retry_after.as_ref().and_then(|value| value.to_str().ok()) {
                 fields["retry_after"] = delay.into();
             }
@@ -307,5 +318,10 @@ mod tests {
         assert_eq!(error.code, "provider_size");
         let (status, _, raw) = read_json(503, std::io::repeat(b'x')).unwrap();
         assert_eq!((status, raw.len()), (503, 4096));
+        let (status429, _, raw429) = read_json(429, std::io::repeat(b'y')).unwrap();
+        assert_eq!((status429, raw429.len()), (429, 16 * 1024));
+        let gem_429 = parse_429_body(r#"[{"error":{"code":429,"details":[{"retryDelay":"12s"}]}}]"#);
+        let limit = crate::usage_limit::http_limit(&gem_429).unwrap();
+        assert!(limit.reset_at.is_some());
     }
 }
