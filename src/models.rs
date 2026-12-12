@@ -160,8 +160,14 @@ pub fn active(providers: &[String], vault: &Vault) -> Option<(String, String)> {
 }
 
 pub fn effort_choices(providers: &[String], vault: &Vault) -> Vec<String> {
-    let levels = active(providers, vault)
-        .map_or(&[][..], |(id, model)| airlock::effort::levels(&id, &model));
+    let levels = active(providers, vault).map_or_else(Vec::new, |(id, model)| {
+        if id == "sub:codex" {
+            if let Some(levels) = airlock::catalog::codex_efforts(&model) {
+                return levels;
+            }
+        }
+        airlock::effort::levels(&id, &model).to_vec()
+    });
     std::iter::once("auto")
         .chain(levels.iter().map(|level| level.as_str()))
         .map(str::to_owned)

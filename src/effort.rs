@@ -41,6 +41,7 @@ pub fn levels(provider: &str, model: &str) -> &'static [Effort] {
             }
         }
         "sub:codex" if matches!(model, "" | "default") => EXTENDED,
+        "sub:codex" if model.starts_with("gpt-5.6") => FULL,
         "openai" | "sub:codex" if model.starts_with("gpt-6") => FULL,
         "sub:codex" | "openai" if model.contains("codex") => EXTENDED,
         "openai" | "sub:codex"

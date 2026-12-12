@@ -399,3 +399,45 @@ fn unsupported_effort_is_rejected_before_launching_a_provider() {
         "{stderr}"
     );
 }
+
+#[test]
+fn codex_picker_respects_model_efforts_without_enabling_autonomous_cli_modes() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("models_cache.json"),
+        r#"{"models":[
+            {"slug":"gpt-6-custom","visibility":"list","supported_reasoning_levels":[
+              {"effort":"max"},{"effort":"low"},{"effort":"persistent"},{"effort":"ultra"},{"effort":"low"}
+            ]},
+            {"slug":"gpt-6-auto","visibility":"list","supported_reasoning_levels":[]},
+            {"slug":"gpt-6-legacy","visibility":"list"}
+        ]}"#,
+    ).unwrap();
+    for (model, expected) in [
+        ("gpt-6-custom", "auto, low, max"),
+        ("gpt-6-auto", "auto"),
+        ("gpt-6-legacy", "auto, low, medium, high, xhigh, max"),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_airlock"))
+            .current_dir(root.path())
+            .env("XDG_CONFIG_HOME", root.path())
+            .env("CODEX_HOME", root.path())
+            .args(["--provider", &format!("sub:codex:{model}"), "repl"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"/effort\n/quit\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let out = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(out.trim(), format!("Effort auto · available {expected}"));
+    }
+}
