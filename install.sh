@@ -8,6 +8,8 @@ bin_dir=${AIRLOCK_INSTALL_DIR:-"$HOME/.local/bin"}
 data_dir=${XDG_DATA_HOME:-"$HOME/.local/share"}
 case "$bin_dir" in /*) ;; *) bin_dir=$PWD/$bin_dir ;; esac
 case "$data_dir" in /*) ;; *) data_dir=$PWD/$data_dir ;; esac
+case "$bin_dir" in ?*/) bin_dir=${bin_dir%/} ;; esac
+case "$data_dir" in ?*/) data_dir=${data_dir%/} ;; esac
 base=$data_dir/airlock
 install=$base/install
 launcher=$base/bin/airlock
@@ -112,6 +114,8 @@ if [ "$action" = uninstall ]; then
   if [ -e "$launcher" ] || [ -d "$install" ]; then
     rm -f "$launcher"
     rm -rf "$install"
+    rmdir "$base/bin" 2>/dev/null || true
+    rmdir "$base" 2>/dev/null || true
     step "Removed managed binaries"
   else
     step "No managed binaries found"
@@ -136,10 +140,15 @@ case "$(uname -m)" in
 esac
 
 download() {
+  case "$1" in https://*) ;; *) die "download URL must use HTTPS" ;; esac
   if command -v curl >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -fsSL -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then
-    wget --https-only -q -O "$2" "$1"
+    wget_help=$(wget --help 2>&1 || true)
+    set --
+    case "$wget_help" in *--https-only*) set -- "$@" --https-only ;; esac
+    case "$wget_help" in *--secure-protocol*) set -- "$@" --secure-protocol=TLSv1_2 ;; esac
+    wget "$@" -q -O "$2" "$1"
   else
     die "curl or wget is required"
   fi
@@ -154,7 +163,18 @@ valid_version() {
 }
 
 temporary=$(mktemp -d)
-trap 'rm -rf "$temporary"' EXIT
+release_stage=
+launch_stage=
+version_stage=
+link_stage=
+cleanup() {
+  rm -rf "$temporary"
+  if [ -n "${release_stage:-}" ]; then rm -f "$release_stage"; fi
+  if [ -n "${launch_stage:-}" ]; then rm -f "$launch_stage"; fi
+  if [ -n "${version_stage:-}" ]; then rm -f "$version_stage"; fi
+  if [ -n "${link_stage:-}" ]; then rm -rf "$link_stage"; fi
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 staged=$temporary/airlock
@@ -163,7 +183,7 @@ heading "Installing Airlock"
 if [ "$version" = "latest" ]; then
   step "Finding the latest release"
   download https://api.github.com/repos/Jitheswar/airlock/releases/latest "$temporary/release.json" || die "could not fetch the latest published release. Retry or build from source with AIRLOCK_VERSION=main sh install.sh."
-  version=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$temporary/release.json" | head -n 1)
+  version=$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$temporary/release.json" | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
   valid_version "$version" || die 'invalid latest release metadata'
 fi
 
@@ -183,7 +203,7 @@ else
   step "Downloading $version for $os/$arch"
   download "$release/$asset" "$temporary/$asset" || die "download failed for $asset. Use AIRLOCK_VERSION=main to build from source."
   download "$release/SHA256SUMS" "$temporary/SHA256SUMS" || die "could not download SHA256SUMS"
-  expected=$(awk -v asset="$asset" '$2 == asset || $2 == "*" asset { print tolower($1) }' "$temporary/SHA256SUMS")
+  expected=$(tr -d '\r' < "$temporary/SHA256SUMS" | awk -v asset="$asset" '$2 == asset || $2 == "*" asset { print tolower($1) }')
   case "$expected" in *[!a-f0-9]*) die "invalid checksum for $asset" ;; esac
   [ "${#expected}" -eq 64 ] || die "missing or invalid checksum for $asset"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -218,11 +238,13 @@ remaining=40
 while [ -L "$launcher" ]; do
   [ "$remaining" -gt 0 ] || { printf 'Airlock launcher has a symlink loop.\n' >&2; exit 1; }
   link=$(readlink "$launcher")
-  case "$link" in /*) launcher=$link ;; *) launcher=${launcher%/*}/$link ;; esac
+  case "$launcher" in */*) dir=${launcher%/*} ;; *) dir=. ;; esac
+  case "$link" in /*) launcher=$link ;; *) launcher=$dir/$link ;; esac
   remaining=$((remaining - 1))
 done
-install=${launcher%/*}/../install
-IFS= read -r version < "$install/current-version"
+case "$launcher" in */*) dir=${launcher%/*} ;; *) dir=. ;; esac
+install=$dir/../install
+IFS= read -r version < "$install/current-version" || [ -n "${version:-}" ]
 case "$version" in ""|.|..|*[!A-Za-z0-9._+-]*) printf 'Invalid Airlock version file.\n' >&2; exit 1 ;; esac
 exec "$install/releases/$version/airlock" "$@"
 LAUNCHER

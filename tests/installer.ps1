@@ -3,6 +3,7 @@ param([Parameter(Mandatory)][string]$Binary)
 $ErrorActionPreference = 'Stop'
 $InstallerScript = Join-Path $PSScriptRoot '../install.ps1'
 $Fixture = Join-Path ([IO.Path]::GetTempPath()) ("airlock fixture " + [Guid]::NewGuid())
+$OnWindows = ($PSVersionTable.PSEdition -eq 'Desktop') -or [bool]$IsWindows
 $PriorPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $PriorInput = [Console]::In
 
@@ -26,7 +27,7 @@ try {
   $Checksums = Join-Path $Fixture 'SHA256SUMS'
   $Program = Join-Path $Fixture 'airlock.exe'
   Copy-Item -LiteralPath $Binary -Destination $Program
-  if ($IsWindows) {
+  if ($OnWindows) {
     Compress-Archive -LiteralPath $Program -DestinationPath $Zip -CompressionLevel NoCompression
   } else {
     # Preserve the Unix executable bit when testing with PowerShell on Linux.
@@ -46,7 +47,7 @@ try {
   ((Get-FileHash -LiteralPath $Zip).Hash + "  $Package") | Set-Content -LiteralPath $Checksums -Encoding ASCII
   Invoke-InstallerMenu "1`n"
   & $InstallerScript -Install
-  if ($IsWindows -and (& $LauncherPath --version) -ne $VersionText) { throw 'Launcher failed' }
+  if ($OnWindows -and (& $LauncherPath --version) -ne $VersionText) { throw 'Launcher failed' }
   $ReleaseDir = Join-Path $env:AIRLOCK_INSTALL_DIR "releases/$env:AIRLOCK_VERSION"
   $Unrelated = Join-Path $ReleaseDir 'keep.txt'
   Set-Content -LiteralPath $Unrelated -Value 'untouched'
@@ -61,6 +62,6 @@ try {
   Write-Host 'Installer checks passed'
 } finally {
   [Console]::SetIn($PriorInput)
-  if ($IsWindows) { [Environment]::SetEnvironmentVariable('Path', $PriorPath, 'User') }
+  if ($OnWindows) { [Environment]::SetEnvironmentVariable('Path', $PriorPath, 'User') }
   if (Test-Path -LiteralPath $Fixture) { Remove-Item -LiteralPath $Fixture -Recurse -Force }
 }

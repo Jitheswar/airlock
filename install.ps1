@@ -36,10 +36,13 @@ if ($Help) {
 }
 
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}
 $Repo = 'Jitheswar/airlock'
 $Version = if ($env:AIRLOCK_VERSION) { $env:AIRLOCK_VERSION } else { 'latest' }
 $InstallDir = if ($env:AIRLOCK_INSTALL_DIR) { $env:AIRLOCK_INSTALL_DIR } else { "$env:LOCALAPPDATA\Programs\airlock" }
-$InstallDir = [IO.Path]::GetFullPath($InstallDir)
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
 $Releases = Join-Path $InstallDir 'releases'
 $Launcher = Join-Path $InstallDir 'airlock.cmd'
 $VersionFile = Join-Path $InstallDir 'current-version.txt'
@@ -64,7 +67,8 @@ function Show-AirlockMenu {
       '^(1|i|install|update)$' { return 'install' }
       '^(2|u|uninstall)$' {
         Write-Host 'Remove managed binaries and keep settings and sessions? [y/N]  ' -NoNewline
-        if ([Console]::ReadLine() -match '^y(es)?$') { return 'uninstall' }
+        $Confirm = [Console]::ReadLine()
+        if ($null -ne $Confirm -and $Confirm.Trim() -match '^y(es)?$') { return 'uninstall' }
         Write-Host '  Nothing removed'
         return 'exit'
       }
@@ -86,9 +90,25 @@ if ($Menu) {
 if ($Action -eq 'exit') { return }
 
 function Set-AirlockPath([bool]$Enabled) {
+  $NormalizedTarget = $InstallDir.TrimEnd('\', '/')
+  if ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows) {
+    $RegKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if ($null -eq $RegKey) {
+      $RegKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    }
+    try {
+      $Raw = $RegKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      $Directories = @("$Raw" -split ';' | Where-Object { $_ -and $_.TrimEnd('\', '/') -ine $NormalizedTarget })
+      if ($Enabled) { $Directories += $NormalizedTarget }
+      $RegKey.SetValue('Path', ($Directories -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } finally {
+      $RegKey.Dispose()
+    }
+    return
+  }
   $Current = [Environment]::GetEnvironmentVariable('Path', 'User')
-  $Directories = @($Current -split ';' | Where-Object { $_ -and $_ -ne $InstallDir })
-  if ($Enabled) { $Directories += $InstallDir }
+  $Directories = @($Current -split ';' | Where-Object { $_ -and $_.TrimEnd('\', '/') -ne $NormalizedTarget })
+  if ($Enabled) { $Directories += $NormalizedTarget }
   [Environment]::SetEnvironmentVariable('Path', ($Directories -join ';'), 'User')
 }
 
@@ -96,7 +116,7 @@ function Publish-AirlockFile([string]$Staged, [string]$Destination) {
   if ([IO.File]::Exists($Destination)) {
     $Backup = "$Staged.backup"
     [IO.File]::Replace($Staged, $Destination, $Backup)
-    Remove-Item -LiteralPath $Backup -Force
+    try { Remove-Item -LiteralPath $Backup -Force } catch {}
   } else {
     [IO.File]::Move($Staged, $Destination)
   }
@@ -109,6 +129,9 @@ function Remove-EmptyAirlockDirectory([string]$Directory) {
 }
 
 if (Test-Path -LiteralPath $Launcher) {
+  if (-not (Test-Path -LiteralPath $Launcher -PathType Leaf)) {
+    throw "Another program or directory owns $Launcher. Choose AIRLOCK_INSTALL_DIR or move it."
+  }
   $ExistingLauncher = Get-Content -LiteralPath $Launcher -Raw
   if ($ExistingLauncher -notmatch 'set /p AIRLOCK_VER=.*current-version\.txt') {
     throw "Another program owns $Launcher. Choose AIRLOCK_INSTALL_DIR or move it."
@@ -144,8 +167,8 @@ if ($Action -eq 'uninstall') {
   return
 }
 
-if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64') {
-  throw 'The Windows release requires x86-64.'
+if ($Version -ne 'main' -and $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64') {
+  throw 'Prebuilt Windows binaries require x86-64. Set AIRLOCK_VERSION=main to build from source.'
 }
 Write-Host 'Installing Airlock'
 if ($Version -eq 'latest') {
@@ -214,6 +237,7 @@ try {
     '@echo off',
     'setlocal',
     'set /p AIRLOCK_VER=<"%~dp0current-version.txt"',
+    'echo %AIRLOCK_VER%| findstr /r "^v[0-9][0-9A-Za-z._+-]*$" >nul || exit /b 1',
     '"%~dp0releases\%AIRLOCK_VER%\airlock.exe" %*'
   ) | Set-Content -LiteralPath $StagedLauncher -Encoding ASCII
   Publish-AirlockFile $StagedLauncher $Launcher
@@ -224,5 +248,10 @@ try {
   Write-Host "  Installed Airlock $Expected at $Launcher"
   Write-Host '  Open a new terminal and run airlock to get started'
 } finally {
+  if (Test-Path -LiteralPath $InstallDir) {
+    Get-ChildItem -LiteralPath $InstallDir -Filter '*.backup' -File -ErrorAction SilentlyContinue | ForEach-Object {
+      try { Remove-Item -LiteralPath $_.FullName -Force } catch {}
+    }
+  }
   Remove-Item -LiteralPath $Temporary -Recurse -Force
 }
