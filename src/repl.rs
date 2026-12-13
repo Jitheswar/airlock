@@ -1,7 +1,7 @@
 use super::{
     bold, dim, ensure_provider_interactive, login, models, open_default_session, paint,
-    print_notice, run_turns_observed, Broker, RunConfig, Sandbox, SandboxLimits,
-    SessionStore, TrustState, Vault, MAX_TURNS,
+    print_notice, requested_session, run_turns_observed, sanitize_notice, Broker, RunConfig,
+    Sandbox, SandboxLimits, SessionStore, TrustState, Vault, MAX_TURNS,
 };
 use airlock::session::git_rewind;
 use std::path::{Path, PathBuf};
@@ -240,6 +240,102 @@ fn unescape_leading_slash(input: &str) -> Option<&str> {
         .map(|_| &input[1..])
 }
 
+const REPL_TRANSCRIPT_LIMIT: usize = 30;
+
+pub(super) fn format_transcript(
+    store: &SessionStore,
+    limit: usize,
+) -> anyhow::Result<Vec<String>> {
+    let entries: Vec<String> = store
+        .read_all()?
+        .into_iter()
+        .filter_map(|event| match event.kind.as_str() {
+            "user" => {
+                let text = sanitize_notice(event.data["text"].as_str()?);
+                (!text.trim().is_empty()).then(|| format!("You: {text}"))
+            }
+            "assistant" => {
+                let text = sanitize_notice(
+                    &airlock::ir::Msg::from_value(&event.data["msg"])?.text_only(),
+                );
+                (!text.trim().is_empty()).then(|| format!("Airlock: {text}"))
+            }
+            "cancelled" => {
+                Some("Airlock: Turn cancelled. Changes already made are kept.".to_owned())
+            }
+            "goal_start" => {
+                let obj = sanitize_notice(event.data["objective"].as_str()?);
+                (!obj.trim().is_empty()).then(|| format!("Goal: {obj}"))
+            }
+            "goal_end" => Some(format!(
+                "Goal: {} ({}/{} rounds): {}",
+                sanitize_notice(event.data["state"].as_str().unwrap_or("finished")),
+                event.data["rounds_used"].as_u64().unwrap_or(0),
+                event.data["max_rounds"].as_u64().unwrap_or(0),
+                sanitize_notice(event.data["reason"].as_str().unwrap_or("")),
+            )),
+            "steering" => {
+                let text = sanitize_notice(event.data["text"].as_str()?);
+                (!text.trim().is_empty()).then(|| format!("Queued steering: {text}"))
+            }
+            "rewind" => {
+                let turn = event.data["turn"].as_u64().unwrap_or(0);
+                Some(format!("Rewind: Restored workspace to turn {turn}"))
+            }
+            "clarify" => {
+                let q = sanitize_notice(event.data["question"].as_str().unwrap_or(""));
+                (!q.trim().is_empty()).then(|| format!("Airlock: [awaiting clarification] {q}"))
+            }
+            "handoff" => serde_json::from_value::<airlock::handoff::Handoff>(event.data)
+                .ok()
+                .map(|h| format!("Airlock: {}", sanitize_notice(&h.render()))),
+            "tool" => {
+                let status = if event.data["is_error"].as_bool() == Some(true) {
+                    "Failed"
+                } else {
+                    "Done"
+                };
+                let calls = event.data["result"]["calls"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(sanitize_notice)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                if calls.is_empty() {
+                    Some(format!("  › exec · {status}"))
+                } else {
+                    Some(format!("  › exec ({calls}) · {status}"))
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    if limit > 0 && entries.len() > limit {
+        let omitted = entries.len() - limit;
+        let mut out = Vec::with_capacity(limit + 1);
+        out.push(format!("… ({omitted} earlier entries)"));
+        out.extend(entries.into_iter().skip(omitted));
+        Ok(out)
+    } else {
+        Ok(entries)
+    }
+}
+
+pub(super) fn print_transcript(store: &SessionStore) {
+    match format_transcript(store, REPL_TRANSCRIPT_LIMIT) {
+        Ok(lines) => {
+            for line in lines {
+                outln!("{line}");
+            }
+        }
+        Err(e) => eprintln!("could not load transcript: {e}"),
+    }
+}
+
 pub(super) fn run(
     root: &Path,
     cfg: &RunConfig,
@@ -247,12 +343,22 @@ pub(super) fn run(
     vault: &Vault,
     fresh: bool,
 ) -> anyhow::Result<()> {
+    let store = open_default_session(root, fresh)?;
+    run_session(root, cfg, providers_in, vault, store)
+}
+
+pub(super) fn run_session(
+    root: &Path,
+    cfg: &RunConfig,
+    providers_in: &[String],
+    vault: &Vault,
+    mut store: SessionStore,
+) -> anyhow::Result<()> {
     use rustyline::error::ReadlineError;
     use std::io::IsTerminal as _;
 
     let mut cfg = cfg.clone();
     let interactive = std::io::stdin().is_terminal();
-    let mut store = open_default_session(root, fresh)?;
     let mut providers = providers_in.to_vec();
     let hist_path = Vault::default_dir().join("history");
     let behavior = if interactive {
@@ -285,6 +391,7 @@ pub(super) fn run(
             store.id,
             root.display()
         );
+        print_transcript(&store);
     }
     let mut last_cancel: Option<std::time::Instant> = None;
     let mut input = String::new();
@@ -397,12 +504,28 @@ pub(super) fn run(
                         outln!("(none)");
                     }
                     for s in v {
-                        outln!("  {s}");
+                        let label = airlock::kv::session_summary(root, &s).label(s == store.id);
+                        outln!("  {s}  {label}");
                     }
                 }
-                "resume" => match SessionStore::resume(root, arg) {
+                "resume" if arg.is_empty() => {
+                    let v = airlock::kv::list_sessions(root)?;
+                    if v.is_empty() {
+                        outln!("(no saved sessions)");
+                    } else {
+                        for s in v {
+                            let label = airlock::kv::session_summary(root, &s).label(s == store.id);
+                            outln!("  {s}  {label}");
+                        }
+                        outln!("use /resume <session-id>");
+                    }
+                }
+                "resume" => match requested_session(root, Some(arg))
+                    .and_then(|id| Ok(SessionStore::resume(root, &id)?))
+                {
                     Ok(s) => {
                         outln!("resumed {}", s.id);
+                        print_transcript(&s);
                         store = s;
                     }
                     Err(e) => outln!("resume failed: {e}"),
@@ -805,5 +928,55 @@ mod tests {
         assert_eq!(super::split_slash_command("status"), ("status", ""));
         assert_eq!(super::unescape_leading_slash("//etc/hosts"), Some("/etc/hosts"));
         assert_eq!(super::unescape_leading_slash("/status"), None);
+    }
+
+    #[test]
+    fn format_transcript_renders_past_conversation_and_truncates_old_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::SessionStore::open(root.path(), "past").unwrap();
+        store
+            .append("user", serde_json::json!({"text": "first\x1b[31m question"}))
+            .unwrap();
+        store
+            .append(
+                "assistant",
+                serde_json::json!({
+                    "msg": airlock::ir::Msg::assistant_text("first answer").to_value()
+                }),
+            )
+            .unwrap();
+        store
+            .append(
+                "tool",
+                serde_json::json!({
+                    "is_error": false,
+                    "result": { "calls": ["fs.read"] }
+                }),
+            )
+            .unwrap();
+        store
+            .append("user", serde_json::json!({"text": "second question"}))
+            .unwrap();
+
+        let full = super::format_transcript(&store, 10).unwrap();
+        assert_eq!(
+            full,
+            vec![
+                "You: first question",
+                "Airlock: first answer",
+                "  › exec (fs.read) · Done",
+                "You: second question",
+            ]
+        );
+
+        let tail = super::format_transcript(&store, 2).unwrap();
+        assert_eq!(
+            tail,
+            vec![
+                "… (2 earlier entries)",
+                "  › exec (fs.read) · Done",
+                "You: second question",
+            ]
+        );
     }
 }

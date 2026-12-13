@@ -427,15 +427,29 @@ fn render_tool_detail_line(line: &str, theme: Theme) -> Line<'static> {
 
 #[derive(Clone, PartialEq, Eq)]
 enum EntrySig {
-    Text(&'static str, usize),
-    Tool(usize, usize),
+    Text(&'static str, usize, u64),
+    Tool(usize, usize, u64),
+}
+
+fn content_fingerprint(parts: &[&str]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for part in parts {
+        part.hash(&mut hasher);
+        0xffu8.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl EntrySig {
     fn of(entry: &Entry) -> Self {
         match entry {
-            Entry::Text(label, text) => Self::Text(label, text.len()),
-            Entry::Tool { label, detail } => Self::Tool(label.len(), detail.len()),
+            Entry::Text(label, text) => {
+                Self::Text(label, text.len(), content_fingerprint(&[label, text]))
+            }
+            Entry::Tool { label, detail } => {
+                Self::Tool(label.len(), detail.len(), content_fingerprint(&[label, detail]))
+            }
         }
     }
 }

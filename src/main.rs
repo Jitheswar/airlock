@@ -159,8 +159,15 @@ enum Cmd {
     },
     #[command(hide = true)]
     Run { prompt: String, #[arg(long)] session: Option<String>, #[arg(long, default_value = "25")] max_turns: usize },
-    /// Send a prompt in an existing session
-    Resume { session: String, prompt: String, #[arg(long, default_value = "25")] max_turns: usize },
+    /// Resume an existing session interactively or send a prompt in it
+    Resume {
+        /// Session ID to resume (defaults to latest)
+        session: Option<String>,
+        /// Optional prompt to send headlessly; omit to open interactively
+        prompt: Option<String>,
+        #[arg(long, default_value = "25")]
+        max_turns: usize,
+    },
     /// Restore the workspace to a session's Git snapshot
     Rewind { turn: u64, #[arg(long)] session: Option<String> },
     /// Run an autonomous multi-round goal loop until complete or verified
@@ -799,10 +806,27 @@ fn run() -> anyhow::Result<()> {
         }
         Some(Cmd::Resume { session, prompt, max_turns }) => {
             let cfg = build_run_config(&root, &cli, boundary)?;
-            let id = requested_session(&root, Some(session))?;
+            let id = requested_session(&root, session.as_deref())?;
             let store = SessionStore::resume(&root, &id)?;
-            let _sig = CliCancelGuard::arm(&cfg.cancel);
-            outln!("{}", run_turns_observed(&root, &cfg, store, prompt, &cli.providers, *max_turns, &vault, cli_observer())?);
+            if let Some(prompt) = prompt {
+                let _sig = CliCancelGuard::arm(&cfg.cancel);
+                outln!("{}", run_turns_observed(&root, &cfg, store, prompt, &cli.providers, *max_turns, &vault, cli_observer())?);
+                return Ok(());
+            }
+            let stdin = std::io::stdin();
+            if stdin.is_terminal() {
+                if std::io::stdout().is_terminal() {
+                    return tui::run_session(&root, &cfg, &cli.providers, &vault, store);
+                }
+                return repl::run_session(&root, &cfg, &cli.providers, &vault, store);
+            }
+            let piped = read_bounded_stdin(&stdin)?;
+            if !piped.trim().is_empty() {
+                let _sig = CliCancelGuard::arm(&cfg.cancel);
+                outln!("{}", run_turns_observed(&root, &cfg, store, piped.trim(), &cli.providers, *max_turns, &vault, cli_observer())?);
+            } else {
+                repl::print_transcript(&store);
+            }
             Ok(())
         }
         Some(Cmd::Rewind { turn, session }) => {
@@ -1315,7 +1339,11 @@ mod tests {
         let cli = super::Cli::try_parse_from(["airlock", "goal", "--max-rounds", "4", "--check", "cargo test", "ship it"]).unwrap();
         assert!(matches!(cli.cmd, Some(super::Cmd::Goal { max_rounds: 4, check: Some(_), .. })));
         let cli = super::Cli::try_parse_from(["airlock", "resume", "s1", "hi", "--verbose", "--new"]).unwrap();
-        assert!(cli.verbose && cli.new_session && matches!(cli.cmd, Some(super::Cmd::Resume { .. })));
+        assert!(cli.verbose && cli.new_session && matches!(cli.cmd, Some(super::Cmd::Resume { session: Some(_), prompt: Some(_), .. })));
+        let cli = super::Cli::try_parse_from(["airlock", "resume", "s1"]).unwrap();
+        assert!(matches!(cli.cmd, Some(super::Cmd::Resume { session: Some(ref s), prompt: None, .. }) if s == "s1"));
+        let cli = super::Cli::try_parse_from(["airlock", "resume"]).unwrap();
+        assert!(matches!(cli.cmd, Some(super::Cmd::Resume { session: None, prompt: None, .. })));
         let cli = super::Cli::try_parse_from(["airlock", "doctor", "--json"]).unwrap();
         assert!(matches!(cli.cmd, Some(super::Cmd::Doctor { json: true })));
         let cli = super::Cli::try_parse_from(["airlock", "untrust", "."]).unwrap();

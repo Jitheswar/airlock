@@ -415,6 +415,90 @@ pub fn list_sessions(root: &Path) -> TResult<Vec<String>> {
     Ok(sessions.into_iter().map(|(_, _, id)| id).collect())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub messages: usize,
+    pub events: usize,
+    pub preview: Option<String>,
+}
+
+impl SessionSummary {
+    pub fn label(&self, current: bool) -> String {
+        let mut parts = Vec::new();
+        if current {
+            parts.push("current".to_owned());
+        }
+        if self.messages > 0 {
+            let unit = if self.messages == 1 { "msg" } else { "msgs" };
+            parts.push(format!("{} {unit}", self.messages));
+        } else if self.events > 0 {
+            let unit = if self.events == 1 { "event" } else { "events" };
+            parts.push(format!("{} {unit}", self.events));
+        } else {
+            parts.push("(empty)".to_owned());
+        }
+        if let Some(preview) = &self.preview {
+            parts.push(preview.clone());
+        }
+        parts.join(" · ")
+    }
+}
+
+fn compact_preview(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        Some(collapsed)
+    } else {
+        let truncated: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        Some(format!("{}…", truncated.trim_end()))
+    }
+}
+
+/// Read-only summary of a saved session for pickers and listings.
+pub fn session_summary(root: &Path, id: &str) -> SessionSummary {
+    let events = SessionStore::history(root, id).unwrap_or_default();
+    let mut messages = 0usize;
+    let mut preview = None;
+    for ev in &events {
+        match ev.kind.as_str() {
+            "user" => {
+                if let Some(text) = ev.data["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                    messages += 1;
+                    if preview.is_none() {
+                        preview = compact_preview(text, 56);
+                    }
+                }
+            }
+            "goal_start" => {
+                if let Some(obj) = ev.data["objective"].as_str().filter(|t| !t.trim().is_empty()) {
+                    messages += 1;
+                    if preview.is_none() {
+                        preview = compact_preview(obj, 56);
+                    }
+                }
+            }
+            "assistant"
+                if crate::ir::Msg::from_value(&ev.data["msg"])
+                    .is_some_and(|m| !m.text_only().trim().is_empty()) =>
+            {
+                messages += 1;
+            }
+            _ => {}
+        }
+    }
+    SessionSummary {
+        id: id.to_owned(),
+        messages,
+        events: events.len(),
+        preview,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

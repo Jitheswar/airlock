@@ -1103,3 +1103,47 @@ fn latest_follows_conversation_activity_and_ignores_empty_sessions() {
     assert!(follow.status.success(), "{follow:?}");
     assert!(old.dir().join("steering.jsonl").exists());
 }
+
+#[test]
+fn repl_and_cli_resume_show_past_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let saved = airlock::kv::SessionStore::open(root.path(), "saved-chat").unwrap();
+    saved.append("user", json!({"text": "explain the parser"})).unwrap();
+    saved
+        .append(
+            "assistant",
+            json!({ "msg": airlock::ir::Msg::assistant_text("It uses a recursive descent pass.").to_value() }),
+        )
+        .unwrap();
+
+    // REPL /resume prints the saved conversation and bare /resume lists previews.
+    let mut child = airlock_cli(root.path())
+        .args(["--new", "repl"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "/resume\n/resume saved-chat\n/quit").unwrap();
+    drop(stdin);
+    let repl_out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&repl_out.stdout);
+    let stderr = String::from_utf8_lossy(&repl_out.stderr);
+    assert!(repl_out.status.success(), "{stderr}");
+    assert!(stdout.contains("saved-chat") && stdout.contains("explain the parser"), "{stdout}");
+    assert!(stdout.contains("resumed saved-chat"), "{stdout}");
+    assert!(stdout.contains("You: explain the parser"), "{stdout}");
+    assert!(stdout.contains("Airlock: It uses a recursive descent pass."), "{stdout}");
+
+    // Non-TTY `airlock resume <id>` without a prompt prints the past conversation.
+    let cli_out = airlock_cli(root.path())
+        .args(["resume", "saved-chat"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(cli_out.status.success(), "{}", String::from_utf8_lossy(&cli_out.stderr));
+    let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(cli_stdout.contains("You: explain the parser"), "{cli_stdout}");
+    assert!(cli_stdout.contains("Airlock: It uses a recursive descent pass."), "{cli_stdout}");
+}

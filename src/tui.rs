@@ -121,6 +121,7 @@ const COMMANDS: &[(&str, &str)] = &[
 struct Picker {
     command: String,
     options: Vec<String>,
+    descriptions: Vec<String>,
 }
 
 struct ActiveTurn {
@@ -444,26 +445,34 @@ impl Screen {
         }
         let filter = self.input.trim();
         if let Some(picker) = &self.picker {
+            let needle = filter.to_ascii_lowercase();
             return picker
                 .options
                 .iter()
-                .filter(|option| {
+                .enumerate()
+                .filter(|(idx, option)| {
+                    let desc = picker.descriptions.get(*idx).map_or("", String::as_str);
                     (picker.command == "/login"
                         && (login::label(option)
                             .to_ascii_lowercase()
-                            .contains(&filter.to_ascii_lowercase())
-                            || option.contains(&filter.to_ascii_lowercase())
+                            .contains(&needle)
+                            || option.contains(&needle)
                             || login::methods(filter)
                                 .is_some_and(|methods| methods.contains(option))))
                         || (picker.command == "/model"
                             && option.to_lowercase().contains(&filter.to_lowercase()))
+                        || (picker.command == "/resume"
+                            && (option.to_ascii_lowercase().contains(&needle)
+                                || desc.to_ascii_lowercase().contains(&needle)))
                         || option.starts_with(filter)
                         || option
                             .strip_prefix("sub:")
                             .is_some_and(|cli| cli.starts_with(filter))
                 })
-                .map(|option| {
-                    let description = if picker.command == "/access" {
+                .map(|(idx, option)| {
+                    let description = if let Some(desc) = picker.descriptions.get(idx) {
+                        desc.as_str()
+                    } else if picker.command == "/access" {
                         if option == "full" {
                             "No approvals · unrestricted files and network"
                         } else {
@@ -635,6 +644,7 @@ impl Screen {
                     .take(rows)
                     .map(|(index, (command, desc))| {
                         let name = safe(command);
+                        let desc = safe(desc);
                         let text = if desc.is_empty() {
                             name
                         } else if menu.width < 40 && command.starts_with("sub:") {
@@ -1028,6 +1038,16 @@ pub(super) fn run(
     fresh: bool,
 ) -> anyhow::Result<()> {
     let store = open_default_session(root, fresh)?;
+    run_session(root, cfg, providers, vault, store)
+}
+
+pub(super) fn run_session(
+    root: &Path,
+    cfg: &RunConfig,
+    providers: &[String],
+    vault: &Vault,
+    store: SessionStore,
+) -> anyhow::Result<()> {
     let model = model_label(providers, vault, cfg);
     #[cfg(unix)]
     let _signals = unix_signal::SignalGuard::install();
@@ -1608,6 +1628,7 @@ fn event_loop(
                                     screen.picker = Some(Picker {
                                         command: "/login".into(),
                                         options: options.into(),
+                                        descriptions: Vec::new(),
                                     });
                                     continue;
                                 }
@@ -1739,9 +1760,21 @@ impl Workspace<'_> {
                     };
                     screen.selected = options.iter().position(|opt| opt == current).unwrap_or(0);
                 }
+                let descriptions = if cmd == "/resume" {
+                    options
+                        .iter()
+                        .map(|id| {
+                            airlock::kv::session_summary(self.root, id)
+                                .label(id == &self.store.id)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 screen.picker = Some(Picker {
                     command: cmd.to_owned(),
                     options,
+                    descriptions,
                 });
                 return Ok(());
             }
@@ -1794,10 +1827,13 @@ impl Workspace<'_> {
             }
             "/resume" if arg.is_empty() => screen.message("Sessions", "No saved sessions"),
             "/resume" => {
-                let next = SessionStore::resume(self.root, arg)?;
+                let id = requested_session(self.root, Some(arg))?;
+                let next = SessionStore::resume(self.root, &id)?;
                 let entries = transcript(&next)?;
                 *self.store = next;
+                screen.session_id.clone_from(&self.store.id);
                 screen.entries = entries;
+                screen.render_cache.clear();
                 screen.scroll = None;
                 screen.allowed.clear();
                 screen.meter = None;
@@ -1805,7 +1841,9 @@ impl Workspace<'_> {
             }
             "/new" => {
                 *self.store = SessionStore::create(self.root)?;
+                screen.session_id.clone_from(&self.store.id);
                 screen.entries.clear();
+                screen.render_cache.clear();
                 screen.scroll = None;
                 screen.allowed.clear();
                 screen.meter = None;
@@ -1831,7 +1869,15 @@ impl Workspace<'_> {
                 let body = if sessions.is_empty() {
                     "(none)".to_owned()
                 } else {
-                    sessions.join("\n")
+                    sessions
+                        .iter()
+                        .map(|id| {
+                            let label = airlock::kv::session_summary(self.root, id)
+                                .label(id == &self.store.id);
+                            format!("{id}  {label}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 };
                 screen.message("Sessions", body);
             }
@@ -2061,6 +2107,7 @@ mod tests {
                 picker: Some(Picker {
                     command: command.into(),
                     options,
+                    descriptions: Vec::new(),
                 }),
                 ..Screen::default()
             };
@@ -2103,6 +2150,7 @@ mod tests {
         screen.picker = Some(Picker {
             command: "/model".into(),
             options: vec!["anthropic".into(), "openai".into()],
+            descriptions: Vec::new(),
         });
         screen.input = "openai:custom-model".into();
         assert_eq!(screen.take_input(), "/model openai:custom-model");
@@ -2577,5 +2625,114 @@ mod tests {
             0
         ));
         assert!(screen.model_picker.is_none());
+    }
+
+    #[test]
+    fn resume_clears_render_cache_for_same_length_entries_and_shows_previews() {
+        let root = tempfile::tempdir().unwrap();
+        let vault_dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(vault_dir.path().to_path_buf());
+
+        let first = SessionStore::open(root.path(), "sess-alpha").unwrap();
+        first
+            .append("user", serde_json::json!({"text": "aaaa"}))
+            .unwrap();
+        first
+            .append(
+                "assistant",
+                serde_json::json!({
+                    "msg": airlock::ir::Msg::assistant_text("reply-1111").to_value()
+                }),
+            )
+            .unwrap();
+
+        let second = SessionStore::open(root.path(), "sess-beta").unwrap();
+        second
+            .append("user", serde_json::json!({"text": "bbbb"}))
+            .unwrap();
+        second
+            .append(
+                "assistant",
+                serde_json::json!({
+                    "msg": airlock::ir::Msg::assistant_text("reply-2222").to_value()
+                }),
+            )
+            .unwrap();
+
+        let mut cfg = RunConfig {
+            cancel: Default::default(),
+            idle_cache: None,
+            hitl: "prompt".into(),
+            deadline_ms: 60_000,
+            boundary: Boundary::Host,
+            tier: None,
+            effort: None,
+            stream: false,
+            speed: Speed::Standard,
+            policy: PolicyConfig::default(),
+            profiles: airlock::profiles::Profiles::empty(),
+            mcp_servers: Default::default(),
+        };
+        let mut providers = vec!["openai".to_owned()];
+        let mut store = first;
+        let mut screen = Screen {
+            entries: transcript(&store).unwrap(),
+            session_id: store.id.clone(),
+            ..Screen::default()
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(72, 16)).unwrap();
+        let frame = terminal
+            .draw(|frame| {
+                screen.draw(frame, "gpt-6.1-terra");
+            })
+            .unwrap();
+        let before: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(before.contains("aaaa") && before.contains("reply-1111"), "{before}");
+
+        // Open /resume picker and verify preview descriptions + preview filtering.
+        {
+            let mut ws = Workspace {
+                root: root.path(),
+                cfg: &mut cfg,
+                providers: &mut providers,
+                store: &mut store,
+                vault: &vault,
+            };
+            ws.command(&mut screen, "/resume").unwrap();
+        }
+        let picker = screen.picker.as_ref().expect("resume picker should open");
+        assert!(picker.descriptions.iter().any(|d| d.contains("bbbb")));
+        assert!(picker.descriptions.iter().any(|d| d.contains("current")));
+        screen.input = "bbbb".into();
+        let selected = screen.take_input();
+        assert_eq!(selected, "/resume sess-beta");
+
+        // Resume sess-beta (same-length messages at identical indices) and redraw.
+        {
+            let mut ws = Workspace {
+                root: root.path(),
+                cfg: &mut cfg,
+                providers: &mut providers,
+                store: &mut store,
+                vault: &vault,
+            };
+            ws.command(&mut screen, &selected).unwrap();
+        }
+        assert_eq!(screen.session_id, "sess-beta");
+        let frame = terminal
+            .draw(|frame| {
+                screen.draw(frame, "gpt-6.1-terra");
+            })
+            .unwrap();
+        let after: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(
+            after.contains("bbbb") && after.contains("reply-2222"),
+            "resumed conversation should be rendered: {after}"
+        );
+        assert!(
+            !after.contains("aaaa") && !after.contains("reply-1111"),
+            "stale render cache leaked previous session: {after}"
+        );
     }
 }
