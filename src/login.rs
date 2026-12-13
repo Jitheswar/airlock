@@ -33,6 +33,39 @@ pub fn label(id: &str) -> &'static str {
     subscription_of_spec(id).map_or("API key", Vendor::label)
 }
 
+pub fn provider_summary(vault: &Vault) -> Vec<serde_json::Value> {
+    let active = vault.active_provider().ok().flatten();
+    let subs = VENDORS.iter().map(|cli| {
+        let id = format!("sub:{}", cli.id());
+        serde_json::json!({
+            "id": id,
+            "kind": "subscription",
+            "label": cli.label(),
+            "status": if cli.executable().is_some() { "installed" } else { "not_installed" },
+            "active": active.as_deref() == Some(id.as_str()),
+        })
+    });
+    let apis = provider::catalogue().into_iter().map(|p| {
+        let status = if std::env::var(p.env_var).is_ok_and(|key| !key.trim().is_empty()) {
+            "environment"
+        } else {
+            match vault.get(p.id) {
+                Ok(Some(_)) => "stored",
+                Ok(None) => "missing",
+                Err(_) => "unavailable",
+            }
+        };
+        serde_json::json!({
+            "id": p.id,
+            "kind": "api_key",
+            "env_var": p.env_var,
+            "status": status,
+            "active": active.as_deref() == Some(p.id),
+        })
+    });
+    subs.chain(apis).collect()
+}
+
 pub fn print(vault: &Vault) {
     outln!("Subscriptions");
     for (i, cli) in VENDORS.iter().enumerate() {
@@ -134,8 +167,17 @@ pub fn connect(vault: &Vault, pid: &str) -> anyhow::Result<()> {
     }
     let info = provider::provider_info(pid)
         .ok_or_else(|| anyhow::anyhow!("unknown provider {pid} — try `airlock providers`"))?;
-    let key = match std::env::var(info.env_var) {
-        Ok(key) if !key.trim().is_empty() => key,
+    let key = match (std::env::var(info.env_var), std::io::stdin().is_terminal()) {
+        (Ok(env_key), false) if !env_key.trim().is_empty() => env_key,
+        (Ok(env_key), true) if !env_key.trim().is_empty() => {
+            let prompt = format!(
+                "{} is set in the environment; enter key to store (or Enter to use {}): ",
+                info.env_var, info.env_var
+            );
+            let typed = airlock::prompt_reply(&prompt, true)?
+                .ok_or_else(|| anyhow::anyhow!("Login cancelled"))?;
+            if typed.trim().is_empty() { env_key } else { typed }
+        }
         _ => airlock::prompt_reply(&format!("API key for {pid}: "), true)?
             .ok_or_else(|| anyhow::anyhow!("Login cancelled"))?,
     };

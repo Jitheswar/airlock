@@ -126,6 +126,7 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
     let mut cached_input_tokens = 0u64;
     let mut measured_cache_input_tokens = 0u64;
     let mut observed = (0u64, 0u64, 0usize);
+    let mut task_cache = (0u64, 0u64);
     let mut measured_cost = Some(0.0f64);
 
     macro_rules! finish_task {
@@ -136,9 +137,12 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
                 if observed.2 == t.turns && t.turns > 0 {
                     t.input_tokens_est = observed.0 as usize;
                     t.output_tokens_est = observed.1 as usize;
+                    cached_input_tokens = cached_input_tokens.saturating_add(task_cache.0);
+                    measured_cache_input_tokens = measured_cache_input_tokens.saturating_add(task_cache.1);
                 }
-                t.cost_usd = if t.turns == 0 { Some(0.0) }
-                    else { measured_cost.or_else(|| task_cost_usd(t.input_tokens_est, t.output_tokens_est, pricing)) };
+                t.cost_usd = if t.turns == 0 { pricing.map(|_| 0.0) }
+                    else if pricing.is_some() { task_cost_usd(t.input_tokens_est, t.output_tokens_est, pricing).or(measured_cost) }
+                    else { measured_cost };
                 tasks.push(t);
             }
         }};
@@ -159,6 +163,7 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
                 stopped = false;
                 finished = false;
                 observed = (0, 0, 0);
+                task_cache = (0, 0);
                 measured_cost = Some(0.0);
                 seg_first = Some(ev.ts_ms);
                 seg_last = Some(ev.ts_ms);
@@ -183,8 +188,8 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
                         observed.1 = observed.1.saturating_add(output);
                         observed.2 += 1;
                         if let Some(cached) = usage["cached_tokens"].as_u64() {
-                            cached_input_tokens = cached_input_tokens.saturating_add(cached.min(input));
-                            measured_cache_input_tokens = measured_cache_input_tokens.saturating_add(input);
+                            task_cache.0 = task_cache.0.saturating_add(cached.min(input));
+                            task_cache.1 = task_cache.1.saturating_add(input);
                         }
                     }
                     measured_cost = measured_cost.zip(ev.data["estimated_cost"].as_f64()).map(|(sum, cost)| sum + cost);
@@ -209,7 +214,7 @@ pub fn analyze_events(events: &[Event], session_id: &str, pricing: Option<(f64, 
             }
             "failover" => failover_hops += 1,
             "completed" | "handoff" => { finished = true; last_tool_error = None; }
-            "cancelled" | "deadline" | "turn_limit" | "provider_error" | "bridge_error" | "clarify" => stopped = true,
+            "cancelled" | "deadline" | "turn_limit" | "context_limit" | "usage_limit" | "provider_error" | "bridge_error" | "clarify" => stopped = true,
             _ => {}
         }
     }
@@ -316,7 +321,12 @@ pub fn render_text(r: &BenchReport) -> String {
 
 /// Run the caller's verification command in its selected workspace.
 pub fn run_check(root: &Path, source: &str) -> CheckReport {
-    let outcome = crate::process::shell(root, source, std::time::Duration::from_secs(300), None, &Default::default());
+    run_check_with_timeout(root, source, std::time::Duration::from_secs(300))
+}
+
+/// Run the caller's verification command with an explicit timeout.
+pub fn run_check_with_timeout(root: &Path, source: &str, timeout: std::time::Duration) -> CheckReport {
+    let outcome = crate::process::shell(root, source, timeout, None, &Default::default());
     match outcome {
         Ok(out) => {
             let diagnostic = (out.code != 0).then(|| crate::tools::truncate(
@@ -387,10 +397,9 @@ pub fn replay(root: &Path, original_session_id: &str, events: &[Event],
     let copy_root = copy.path().to_path_buf();
     copy_workspace(root, &copy_root)?;
 
-    let mut all_events: Vec<Event> = Vec::new();
+    let store = SessionStore::open(&copy_root, "bench")?;
     let mut profile_desc = None;
-    for (i, prompt) in prompts.iter().enumerate() {
-        let store = SessionStore::open(&copy_root, &format!("bench-{i}"))?;
+    for prompt in &prompts {
         let broker = Broker::new(copy_root.clone(), approver.clone());
         let chain = chain_factory()?;
         if profile_desc.is_none() {
@@ -411,10 +420,15 @@ pub fn replay(root: &Path, original_session_id: &str, events: &[Event],
                 store.append("provider_error", serde_json::json!(e))?;
             }
         }
-        all_events.extend(store.read_all()?);
     }
+    let all_events = store.read_all()?;
     let session = analyze_events(&all_events, &format!("replay:{original_session_id}"), opts.pricing);
-    let check_rep = opts.check.as_deref().map(|c| run_check(&copy_root, c));
+    let check_timeout = if opts.deadline_ms > 0 {
+        std::time::Duration::from_millis(opts.deadline_ms).min(std::time::Duration::from_secs(300))
+    } else {
+        std::time::Duration::from_secs(300)
+    };
+    let check_rep = opts.check.as_deref().map(|c| run_check_with_timeout(&copy_root, c, check_timeout));
     let report = aggregate("replay", vec![session], check_rep, opts.ablation.clone(), profile_desc);
     Ok((report, copy))
 }
@@ -550,4 +564,53 @@ mod tests {
         assert!(report.totals.cost_usd_per_completed_task.is_some());
     }
 
+    #[test]
+    fn analyze_handles_context_limit_and_zero_turn_cost() {
+        let events = vec![
+            ev(0, 1000, "user", json!({"text": "no turns yet"})),
+            ev(1, 2000, "user", json!({"text": "overflowed"})),
+            ev(2, 2100, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"text","text":"working"}]}})),
+            ev(3, 2200, "context_limit", json!({"message": "too long"})),
+        ];
+        let without_pricing = analyze_events(&events, "s-lim", None);
+        assert_eq!(without_pricing.tasks[0].cost_usd, None);
+        assert!(!without_pricing.tasks[1].completed);
+    }
+
+    struct MultiTurnReplayMock {
+        requests: Mutex<Vec<Value>>,
+    }
+    impl HttpTransport for MultiTurnReplayMock {
+        fn post_json(&self, _u: &str, b: &Value, _h: &[(String, String)]) -> TResult<(u16, Value, String)> {
+            self.requests.lock().unwrap().push(b.clone());
+            let v = json!({"choices":[{"message":{"content":"ok"}}]});
+            Ok((200, v.clone(), v.to_string()))
+        }
+    }
+
+    #[test]
+    fn multi_prompt_replay_preserves_session_continuity() {
+        let fixture = tempfile::tempdir().unwrap();
+        let events = vec![
+            ev(0, 1000, "user", json!({"text": "first question"})),
+            ev(1, 1500, "assistant", json!({"msg": {"role":"assistant","content":[{"kind":"text","text":"first reply"}]}})),
+            ev(2, 2000, "user", json!({"text": "follow up"})),
+        ];
+        let mock = Arc::new(MultiTurnReplayMock { requests: Mutex::new(Vec::new()) });
+        let mock2 = mock.clone();
+        let factory = move || Ok(ProviderChain::with_transport(vec![Endpoint {
+            provider: "mock".into(), kind: WireKind::OpenAiCompat, base: "http://mock/v1".into(),
+            model: "gpt-mock".into(), fast_model: None, api_key: "k".into(),
+            caps: crate::ir::ProviderCapabilities::default(),
+        }], mock2.clone()));
+        let opts = ReplayOpts { max_turns: 2, ..Default::default() };
+        let (_rep, _copy) = replay(fixture.path(), "s-multi", &events, &factory, crate::allow_approver(), &opts).unwrap();
+        let reqs = mock.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let second_msgs = reqs[1]["messages"].as_array().unwrap();
+        assert!(
+            second_msgs.iter().any(|m| m["content"].as_str() == Some("first question")),
+            "follow-up prompt lost prior conversation history: {second_msgs:?}"
+        );
+    }
 }

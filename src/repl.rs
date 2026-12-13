@@ -113,7 +113,12 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "trust",
         "/trust [path]",
-        "trust a workspace so its AGENTS.md/.harness.toml load",
+        "trust a workspace and reload its AGENTS.md/.harness.toml",
+    ),
+    (
+        "untrust",
+        "/untrust [path]",
+        "revoke trust for a workspace directory",
     ),
     (
         "goal",
@@ -131,7 +136,7 @@ fn print_slash_help() {
     }
     outln!(
         "  {}",
-        dim("aliases: ? = /help · q, exit = /quit · press Tab after / for completion")
+        dim("aliases: ? = /help · q, exit = /quit · // = literal leading / · Tab completes /")
     );
 }
 
@@ -223,6 +228,18 @@ impl rustyline::Helper for SlashHelper {}
 impl rustyline::highlight::Highlighter for SlashHelper {}
 impl rustyline::validate::Validator for SlashHelper {}
 
+fn split_slash_command(rest: &str) -> (&str, &str) {
+    rest.split_once(char::is_whitespace)
+        .map_or((rest.trim(), ""), |(cmd, arg)| (cmd, arg.trim()))
+}
+
+fn unescape_leading_slash(input: &str) -> Option<&str> {
+    input
+        .strip_prefix("//")
+        .filter(|rest| !rest.starts_with('/'))
+        .map(|_| &input[1..])
+}
+
 pub(super) fn run(
     root: &Path,
     cfg: &RunConfig,
@@ -234,11 +251,12 @@ pub(super) fn run(
     use std::io::IsTerminal as _;
 
     let mut cfg = cfg.clone();
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let interactive = std::io::stdin().is_terminal();
     let mut store = open_default_session(root, fresh)?;
     let mut providers = providers_in.to_vec();
     let hist_path = Vault::default_dir().join("history");
     let config = rustyline::Config::builder()
+        .behavior(rustyline::config::Behavior::PreferTerm)
         .completion_type(rustyline::CompletionType::List)
         .build();
     let mut editor = rustyline::Editor::<SlashHelper, _>::with_config(config)?;
@@ -248,7 +266,7 @@ pub(super) fn run(
     }));
     let mut history_enabled = interactive;
     if interactive {
-        let load = std::fs::create_dir_all(Vault::default_dir())
+        let load = airlock::kv::ensure_private_dir(&Vault::default_dir())
             .map_err(ReadlineError::Io)
             .and_then(|()| editor.load_history(&hist_path));
         if let Err(e) = load {
@@ -265,7 +283,11 @@ pub(super) fn run(
     }
     let mut last_cancel: Option<std::time::Instant> = None;
     let mut input = String::new();
+    let mut eof_pending = false;
     loop {
+        if eof_pending {
+            return Ok(());
+        }
         let prompt = if !interactive {
             String::new()
         } else if !input.is_empty() {
@@ -286,7 +308,13 @@ pub(super) fn run(
         }
         let line = match editor.readline(&prompt) {
             Ok(line) => line,
-            Err(ReadlineError::Eof) => return Ok(()),
+            Err(ReadlineError::Eof) => {
+                if input.trim().is_empty() {
+                    return Ok(());
+                }
+                eof_pending = true;
+                String::new()
+            }
             Err(ReadlineError::Interrupted) => {
                 if last_cancel.is_some_and(|t| t.elapsed().as_millis() < 1500) {
                     return Ok(());
@@ -299,10 +327,12 @@ pub(super) fn run(
             Err(e) => return Err(e.into()),
         };
         last_cancel = None;
-        if let Some(line) = line.strip_suffix('\\').filter(|s| !s.ends_with('\\')) {
-            input.push_str(line);
-            input.push('\n');
-            continue;
+        if !eof_pending {
+            if let Some(line) = line.strip_suffix('\\').filter(|s| !s.ends_with('\\')) {
+                input.push_str(line);
+                input.push('\n');
+                continue;
+            }
         }
         input.push_str(&line);
         let input = std::mem::take(&mut input);
@@ -317,28 +347,34 @@ pub(super) fn run(
             {
                 eprintln!("Could not save history {}: {e}", hist_path.display());
                 history_enabled = false;
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&hist_path, std::fs::Permissions::from_mode(0o600));
+                }
             }
         }
 
-        if let Some(rest) = input.strip_prefix('/') {
-            if let Some(source) = models::Refresh::command(input) {
-                match source.and_then(models::Refresh::run) {
-                    Ok(message) => {
-                        outln!("{message}. Use /models to choose one.");
-                        if models::reset_unsupported(&mut cfg, &providers, vault) {
-                            outln!("Effort → auto");
+        let prompt_override = unescape_leading_slash(input);
+        if prompt_override.is_none() {
+            if let Some(rest) = input.strip_prefix('/') {
+                if let Some(source) = models::Refresh::command(input) {
+                    match source.and_then(models::Refresh::run) {
+                        Ok(message) => {
+                            outln!("{message}. Use /models to choose one.");
+                            if models::reset_unsupported(&mut cfg, &providers, vault) {
+                                outln!("Effort → auto");
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("Model refresh failed. Kept the existing list. {error}")
                         }
                     }
-                    Err(error) => {
-                        eprintln!("Model refresh failed. Kept the existing list. {error}")
-                    }
+                    continue;
                 }
-                continue;
-            }
-            let mut parts = rest.splitn(2, ' ');
-            let cmd = parts.next().unwrap_or("");
-            let arg = parts.next().unwrap_or("").trim();
-            match cmd {
+                let (cmd, arg) = split_slash_command(rest);
+                match cmd {
                 "" | "help" | "?" => print_slash_help(),
                 "quit" | "exit" | "q" => return Ok(()),
                 "clear" => {
@@ -464,16 +500,45 @@ pub(super) fn run(
                     let target = if arg.is_empty() {
                         root.to_path_buf()
                     } else {
-                        PathBuf::from(arg)
+                        let p = PathBuf::from(arg);
+                        if p.is_relative() { root.join(p) } else { p }
                     };
                     match TrustState::trust(&target) {
-                        Ok(s) => outln!(
-                            "{} trusted {} — repo-local config will load next run\n{}",
-                            paint("32", "✓"),
-                            target.display(),
-                            s.render()
-                        ),
+                        Ok(s) => {
+                            if let Ok(policy) = airlock::policy::load_policy(root, &s) {
+                                cfg.policy = policy;
+                            }
+                            if let Ok(profiles) = airlock::profiles::load_profiles_gated(root, s.is_trusted(root)) {
+                                cfg.profiles = profiles;
+                            }
+                            outln!(
+                                "{} trusted {} — repo-local config loaded\n{}",
+                                paint("32", "✓"),
+                                target.display(),
+                                s.render()
+                            );
+                        }
                         Err(e) => outln!("trust failed: {e}"),
+                    }
+                }
+                "untrust" => {
+                    let target = if arg.is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        let p = PathBuf::from(arg);
+                        if p.is_relative() { root.join(p) } else { p }
+                    };
+                    match TrustState::untrust(&target) {
+                        Ok(s) => {
+                            if let Ok(policy) = airlock::policy::load_policy(root, &s) {
+                                cfg.policy = policy;
+                            }
+                            if let Ok(profiles) = airlock::profiles::load_profiles_gated(root, s.is_trusted(root)) {
+                                cfg.profiles = profiles;
+                            }
+                            outln!("untrusted {}\n{}", target.display(), s.render());
+                        }
+                        Err(e) => eprintln!("untrust failed: {e}"),
                     }
                 }
                 "update" => match airlock::update::run_update(false) {
@@ -527,6 +592,9 @@ pub(super) fn run(
                     if interactive {
                         eprintln!("Goal · {}…", goal_cfg.objective);
                     }
+                    let root_cancel = cfg.cancel.clone();
+                    cfg.cancel = root_cancel.child_token();
+                    let _sig = crate::CliCancelGuard::arm(&cfg.cancel);
                     match crate::run_goal_with_approval(
                         root,
                         &cfg,
@@ -552,12 +620,15 @@ pub(super) fn run(
                         }
                         Err(e) => eprintln!("goal error: {e}"),
                     }
+                    cfg.cancel = root_cancel;
                 }
                 _ => outln!("unknown command /{cmd} — try /help"),
+                }
+                continue;
             }
-            continue;
         }
 
+        let prompt_text = prompt_override.unwrap_or(input);
         if !ensure_provider_interactive(vault, &mut providers) {
             eprintln!("No provider selected. Use /login to connect one.");
             continue;
@@ -566,11 +637,14 @@ pub(super) fn run(
         if interactive {
             eprintln!("Working…");
         }
+        let root_cancel = cfg.cancel.clone();
+        cfg.cancel = root_cancel.child_token();
+        let _sig = crate::CliCancelGuard::arm(&cfg.cancel);
         match run_turns_observed(
             root,
             &cfg,
             store.clone(),
-            input,
+            prompt_text,
             &providers,
             MAX_TURNS,
             vault,
@@ -580,6 +654,7 @@ pub(super) fn run(
             Ok(_) => {}
             Err(e) => eprintln!("error: {e}"),
         }
+        cfg.cancel = root_cancel;
     }
 }
 
@@ -703,5 +778,13 @@ mod tests {
             super::status_label(&["sub:claude:sonnet".into()], &vault, &profiles, None, None),
             "sonnet • low"
         );
+    }
+
+    #[test]
+    fn tab_split_and_escaped_slash_prompt_work() {
+        assert_eq!(super::split_slash_command("model\topus"), ("model", "opus"));
+        assert_eq!(super::split_slash_command("status"), ("status", ""));
+        assert_eq!(super::unescape_leading_slash("//etc/hosts"), Some("/etc/hosts"));
+        assert_eq!(super::unescape_leading_slash("/status"), None);
     }
 }

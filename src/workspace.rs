@@ -308,10 +308,12 @@ impl WorkspaceFile {
             ToolError::new("not_found", format!("no file {}", self.name.display()))
         })?;
         let source = input.into_std();
-        let permissions = source
+        let mut permissions = source
             .metadata()
             .map_err(|e| io_error(&self.name, e))?
             .permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
         let result = (|| -> io::Result<()> {
             std::fs::create_dir_all(destination.parent().expect("copy has a parent"))?;
             let mut output = std::fs::File::create(destination)?;

@@ -55,10 +55,24 @@ pub fn prompt_reply(prompt: &str, secret: bool) -> rustyline::Result<Option<Stri
         return Ok((std::io::stdin().read_line(&mut line)? != 0)
             .then(|| line.trim().to_owned()));
     }
-    if secret && std::env::var("TERM").is_ok_and(|term| ["dumb", "cons25", "emacs"].iter().any(|name| term.eq_ignore_ascii_case(name))) {
-        return Err(ReadlineError::Io(std::io::Error::other("this terminal cannot hide credentials; use the provider's environment variable")));
+    if secret {
+        let unsupported = match std::env::var("TERM") {
+            Ok(term) => ["dumb", "cons25", "emacs"]
+                .iter()
+                .any(|name| term.eq_ignore_ascii_case(name))
+                || (cfg!(unix) && term.trim().is_empty()),
+            Err(_) => cfg!(unix),
+        };
+        if unsupported {
+            return Err(ReadlineError::Io(std::io::Error::other(
+                "this terminal cannot hide credentials; use the provider's environment variable",
+            )));
+        }
     }
-    let config = rustyline::Config::builder().color_mode(rustyline::ColorMode::Forced).build();
+    let config = rustyline::Config::builder()
+        .behavior(rustyline::config::Behavior::PreferTerm)
+        .color_mode(rustyline::ColorMode::Forced)
+        .build();
     let mut editor = rustyline::Editor::<ReplyEditor, _>::with_config(config)?;
     editor.set_helper(Some(ReplyEditor { secret }));
     match editor.readline(prompt) {

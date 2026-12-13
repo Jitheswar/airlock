@@ -105,7 +105,7 @@ impl DiskKv {
     pub fn has(&self, key: &str) -> bool { self.entry(key, false).and_then(|entry| entry.open(false)).is_ok() }
 }
 
-pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     let existed = dir.exists();
     fs::create_dir_all(dir)?;
