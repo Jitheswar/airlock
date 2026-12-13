@@ -39,6 +39,7 @@ pub enum TurnNotice {
     Message(String),
     Meter(ResourceMeter),
     Exec { code: String, outcome: Box<SandboxOutcome> },
+    GoalProgress { round: usize, max_rounds: usize, status: String },
 }
 pub type TurnObserver = std::sync::Arc<dyn Fn(&TurnNotice) + Send + Sync>;
 

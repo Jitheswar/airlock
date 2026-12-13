@@ -156,6 +156,23 @@ enum Cmd {
     Resume { session: String, prompt: String, #[arg(long, default_value = "25")] max_turns: usize },
     /// Restore the workspace to a session's Git snapshot
     Rewind { turn: u64, #[arg(long)] session: Option<String> },
+    /// Run an autonomous multi-round goal loop until complete or verified
+    Goal {
+        /// Objective to accomplish
+        objective: String,
+        /// Session to continue (defaults to active/new session)
+        #[arg(long)]
+        session: Option<String>,
+        /// Maximum autonomous rounds
+        #[arg(long, default_value_t = airlock::goal::DEFAULT_MAX_ROUNDS)]
+        max_rounds: usize,
+        /// Maximum model turns per round
+        #[arg(long, default_value_t = airlock::goal::DEFAULT_TURNS_PER_ROUND)]
+        turns_per_round: usize,
+        /// Verification command that must exit 0 before completion
+        #[arg(long)]
+        check: Option<String>,
+    },
     /// List sessions in the workspace
     Sessions,
     #[command(hide = true)]
@@ -388,7 +405,7 @@ fn run() -> anyhow::Result<()> {
     let root = root_path(&cli)?;
     let vault = Vault::new(Vault::default_dir());
     if cli.providers.is_empty() && matches!(cli.cmd,
-        None | Some(Cmd::Repl | Cmd::Run { .. } | Cmd::Resume { .. } | Cmd::Models { .. })
+        None | Some(Cmd::Repl | Cmd::Run { .. } | Cmd::Resume { .. } | Cmd::Models { .. } | Cmd::Goal { .. })
     ) {
         cli.providers.extend(vault.active_provider()?);
     }
@@ -512,6 +529,53 @@ fn run() -> anyhow::Result<()> {
             outln!("rewound session {id} to turn {turn} (tree {tree})");
             Ok(())
         }
+        Some(Cmd::Goal { objective, session, max_rounds, turns_per_round, check }) => {
+            anyhow::ensure!(*max_rounds >= 1, "--max-rounds must be at least 1");
+            anyhow::ensure!(*turns_per_round >= 1, "--turns-per-round must be at least 1");
+            let cfg = build_run_config(&root, &cli)?;
+            let store = match session {
+                Some(id) => SessionStore::open(&root, id)?,
+                None => open_default_session(&root, cli.new_session)?,
+            };
+            let goal = airlock::goal::GoalConfig {
+                objective: objective.clone(),
+                max_rounds: *max_rounds,
+                turns_per_round: *turns_per_round,
+                check_cmd: check.clone(),
+            };
+            let observer: Option<airlock::session::TurnObserver> = Some(if cli.verbose {
+                eprintln!("Session {}", store.id);
+                Arc::new(print_notice)
+            } else {
+                Arc::new(|n| {
+                    if matches!(n, airlock::session::TurnNotice::GoalProgress { .. }) {
+                        print_notice(n);
+                    }
+                })
+            });
+            let summary = run_goal_with_approval(
+                &root,
+                &cfg,
+                store,
+                &goal,
+                &cli.providers,
+                &vault,
+                observer,
+                airlock::approver_from_policy(&cfg.hitl),
+                None,
+            )?;
+            if !summary.last_reply.trim().is_empty() {
+                outln!("{}", summary.last_reply);
+            }
+            eprintln!(
+                "goal {} ({}/{} rounds): {}",
+                summary.state, summary.rounds_used, summary.max_rounds, summary.reason
+            );
+            if summary.state != airlock::goal::GoalState::Completed {
+                anyhow::bail!("goal {}: {}", summary.state, summary.reason);
+            }
+            Ok(())
+        }
         Some(Cmd::Bridge { cli: which, prompt, session }) => {
             anyhow::ensure!(Vendor::from_id(which).is_some(), "Unknown subscription. See airlock providers.");
             let cfg = build_run_config(&root, &cli)?;
@@ -602,6 +666,9 @@ fn dim(s: &str) -> String { paint("2", s) }
 fn print_notice(n: &airlock::session::TurnNotice) {
     match n {
         airlock::session::TurnNotice::ResponseStarted | airlock::session::TurnNotice::TextDelta(_) | airlock::session::TurnNotice::Message(_) | airlock::session::TurnNotice::Meter(_) => {}
+        airlock::session::TurnNotice::GoalProgress { status, .. } => {
+            eprintln!("  {} {}", paint("35", "◎ goal"), dim(status));
+        }
         airlock::session::TurnNotice::Exec { code, outcome } => {
             let preview: String = code.lines().take(4).collect::<Vec<_>>().join("\n        ");
             let preview = if preview.chars().count() > 240 { format!("{}…", preview.chars().take(240).collect::<String>()) } else { preview };
@@ -628,9 +695,7 @@ fn run_turns_observed(root: &Path, cfg: &RunConfig, store: SessionStore, prompt:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver,
-    wait: Option<&dyn Fn(airlock::usage_limit::UsageLimit) -> bool>,
-) -> anyhow::Result<String> {
+fn build_runner(root: &Path, cfg: &RunConfig, store: SessionStore, providers: &[String], max_turns: usize, vault: &Vault, approver: airlock::tools::Approver) -> anyhow::Result<Runner> {
     if let Some(level) = cfg.effort {
         models::effort(level.as_str(), providers, vault)?;
     }
@@ -660,7 +725,7 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
         models::automatic_effort(&format!("sub:{}", vendor.id()), &profile, cfg.tier)
     });
     let steering = store.steering();
-    let runner = Runner {
+    Ok(Runner {
         root: root.to_path_buf(), store, broker, chain,
         limits: SandboxLimits::default(), max_turns,
         deadline_ms: cfg.deadline_ms,
@@ -671,8 +736,24 @@ fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, pr
             ..Default::default()
         },
         routing, steering, boundary: cfg.boundary, policy: cfg.policy.clone(),
-    };
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_turns_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, providers: &[String], max_turns: usize, vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver,
+    wait: Option<&dyn Fn(airlock::usage_limit::UsageLimit) -> bool>,
+) -> anyhow::Result<String> {
+    let runner = build_runner(root, cfg, store, providers, max_turns, vault, approver)?;
     runner.run_prompt_with_wait(prompt, observer, cfg.stream, wait).map_err(|e| anyhow::anyhow!(e))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_goal_with_approval(root: &Path, cfg: &RunConfig, store: SessionStore, goal: &airlock::goal::GoalConfig, providers: &[String], vault: &Vault, observer: Option<airlock::session::TurnObserver>, approver: airlock::tools::Approver,
+    wait: Option<&dyn Fn(airlock::usage_limit::UsageLimit) -> bool>,
+) -> anyhow::Result<airlock::goal::GoalSummary> {
+    let runner = build_runner(root, cfg, store, providers, goal.turns_per_round, vault, approver)?;
+    airlock::goal::run_goal(&runner, goal, observer.as_ref(), cfg.stream, wait)
+        .map_err(anyhow::Error::msg)
 }
 
 fn chain_for(providers: &[String], vault: &Vault, profiles: &airlock::profiles::Profiles) -> TResult<provider::ProviderChain> {
@@ -867,6 +948,8 @@ mod tests {
         assert!(cli.cmd.is_none());
         let cli = super::Cli::try_parse_from(["airlock", "--root", "/tmp", "exec", "text(1)"]).unwrap();
         assert!(matches!(cli.cmd, Some(super::Cmd::Exec { .. })));
+        let cli = super::Cli::try_parse_from(["airlock", "goal", "--max-rounds", "4", "--check", "cargo test", "ship it"]).unwrap();
+        assert!(matches!(cli.cmd, Some(super::Cmd::Goal { max_rounds: 4, check: Some(_), .. })));
         // no args = interactive
         let cli = super::Cli::try_parse_from(["airlock"]).unwrap();
         assert!(cli.prompt.is_none() && cli.cmd.is_none());

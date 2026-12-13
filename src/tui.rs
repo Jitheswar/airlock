@@ -18,6 +18,7 @@ enum Update {
     Message(String),
     Meter(ResourceMeter),
     Tool(String, String),
+    GoalProgress(String),
     Approval(HitlRequest, Sender<bool>),
     UsageLimit(airlock::usage_limit::UsageLimit, Sender<bool>),
     Finished(anyhow::Result<String>),
@@ -30,6 +31,7 @@ enum Entry {
 }
 
 const COMMANDS: &[(&str, &str)] = &[
+    ("/goal", "Run an autonomous multi-round goal"),
     ("/model", "Choose a model"),
     ("/login", "Subscription or API key"),
     ("/access", "Change access for this process"),
@@ -63,6 +65,7 @@ struct Screen {
     entries: Vec<Entry>,
     input: String,
     active: Option<ActiveTurn>,
+    goal_status: Option<String>,
     pause: Option<usage::Pause>,
     approvals: VecDeque<(HitlRequest, Sender<bool>)>,
     allowed: Vec<HitlRequest>,
@@ -186,6 +189,7 @@ impl Screen {
             }
             Update::Meter(meter) => self.meter = Some(meter),
             Update::Tool(label, detail) => self.entries.push(Entry::Tool { label, detail }),
+            Update::GoalProgress(status) => self.goal_status = Some(status),
             Update::UsageLimit(limit, reply) => {
                 self.response.clear();
                 if self.active.is_none() || self.stopping() || self.pause.is_some() {
@@ -218,6 +222,7 @@ impl Screen {
             Update::Finished(result) => {
                 self.cancel_wait();
                 self.active = None;
+                self.goal_status = None;
                 self.response.clear();
                 match result {
                     Ok(text) => self.message("Airlock", text),
@@ -500,7 +505,10 @@ impl Screen {
         let activity = match &self.active {
             None => "Ready".to_owned(),
             Some(_) if self.stopping() => "Stopping…".to_owned(),
-            Some(turn) => format!("Working · {}s", turn.started.elapsed().as_secs()),
+            Some(turn) => match &self.goal_status {
+                Some(status) => format!("Goal · {status} · {}s", turn.started.elapsed().as_secs()),
+                None => format!("Working · {}s", turn.started.elapsed().as_secs()),
+            },
         };
         let numbers = self.meter.as_ref().map_or_else(
             || "ctx — · cache — · cost —".to_owned(),
@@ -543,6 +551,45 @@ impl Screen {
     }
 }
 
+fn build_tui_callbacks(cfg: &RunConfig, tx: &Sender<Update>) -> (Approver, TurnObserver) {
+    let approvals = tx.clone();
+    let approver: Approver = if cfg.hitl == "prompt" {
+        Arc::new(move |request| {
+            let (reply, answer) = mpsc::channel();
+            approvals
+                .send(Update::Approval(request.clone(), reply))
+                .is_ok()
+                && answer.recv().unwrap_or(false)
+        })
+    } else {
+        airlock::approver_from_policy(&cfg.hitl)
+    };
+    let notices = tx.clone();
+    let observer: TurnObserver = Arc::new(move |notice| {
+        let update = match notice {
+            TurnNotice::ResponseStarted => Update::ResponseStarted,
+            TurnNotice::TextDelta(text) => Update::TextDelta(text.clone()),
+            TurnNotice::Message(text) => Update::Message(text.clone()),
+            TurnNotice::Meter(meter) => Update::Meter(meter.clone()),
+            TurnNotice::GoalProgress { status, .. } => Update::GoalProgress(status.clone()),
+            TurnNotice::Exec { code, outcome } => {
+                let status = if outcome.error.is_some() {
+                    "Failed"
+                } else {
+                    "Done"
+                };
+                let detail = format!("{code}\n{}", outcome.ledger.join("\n"));
+                Update::Tool(
+                    format!("exec · {status} · {} ms", outcome.elapsed_ms),
+                    detail,
+                )
+            }
+        };
+        let _ = notices.send(update);
+    });
+    (approver, observer)
+}
+
 fn start_turn(
     root: PathBuf,
     cfg: RunConfig,
@@ -552,40 +599,7 @@ fn start_turn(
     tx: Sender<Update>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let approvals = tx.clone();
-        let approver: Approver = if cfg.hitl == "prompt" {
-            Arc::new(move |request| {
-                let (reply, answer) = mpsc::channel();
-                approvals
-                    .send(Update::Approval(request.clone(), reply))
-                    .is_ok()
-                    && answer.recv().unwrap_or(false)
-            })
-        } else {
-            airlock::approver_from_policy(&cfg.hitl)
-        };
-        let notices = tx.clone();
-        let observer: TurnObserver = Arc::new(move |notice| {
-            let update = match notice {
-                TurnNotice::ResponseStarted => Update::ResponseStarted,
-                TurnNotice::TextDelta(text) => Update::TextDelta(text.clone()),
-                TurnNotice::Message(text) => Update::Message(text.clone()),
-                TurnNotice::Meter(meter) => Update::Meter(meter.clone()),
-                TurnNotice::Exec { code, outcome } => {
-                    let status = if outcome.error.is_some() {
-                        "Failed"
-                    } else {
-                        "Done"
-                    };
-                    let detail = format!("{code}\n{}", outcome.ledger.join("\n"));
-                    Update::Tool(
-                        format!("exec · {status} · {} ms", outcome.elapsed_ms),
-                        detail,
-                    )
-                }
-            };
-            let _ = notices.send(update);
-        });
+        let (approver, observer) = build_tui_callbacks(&cfg, &tx);
         let vault = Vault::new(Vault::default_dir());
         let wait = |limit| {
             let (reply, answer) = mpsc::channel();
@@ -603,6 +617,55 @@ fn start_turn(
             approver,
             Some(&wait),
         );
+        let _ = tx.send(Update::Finished(result));
+    })
+}
+
+fn start_goal(
+    root: PathBuf,
+    cfg: RunConfig,
+    store: SessionStore,
+    goal: airlock::goal::GoalConfig,
+    providers: Vec<String>,
+    tx: Sender<Update>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (approver, observer) = build_tui_callbacks(&cfg, &tx);
+        let vault = Vault::new(Vault::default_dir());
+        let wait = |limit| {
+            let (reply, answer) = mpsc::channel();
+            tx.send(Update::UsageLimit(limit, reply)).is_ok() && answer.recv().unwrap_or(false)
+        };
+        let result = run_goal_with_approval(
+            &root,
+            &cfg,
+            store,
+            &goal,
+            &providers,
+            &vault,
+            Some(observer),
+            approver,
+            Some(&wait),
+        )
+        .map(|summary| {
+            if summary.state == airlock::goal::GoalState::Cancelled {
+                CANCELLED.to_owned()
+            } else if summary.last_reply.trim().is_empty() {
+                format!(
+                    "[Goal {} · {}/{} rounds — {}]",
+                    summary.state, summary.rounds_used, summary.max_rounds, summary.reason
+                )
+            } else {
+                format!(
+                    "{}\n\n[Goal {} · {}/{} rounds — {}]",
+                    summary.last_reply.trim_end(),
+                    summary.state,
+                    summary.rounds_used,
+                    summary.max_rounds,
+                    summary.reason
+                )
+            }
+        });
         let _ = tx.send(Update::Finished(result));
     })
 }
@@ -895,6 +958,52 @@ fn event_loop(
                     }
                     "/" | "/help" => screen.input = "/".into(),
                     text if text.starts_with('/') => {
+                        if text == "/goal" || text.starts_with("/goal ") {
+                            let arg = text.strip_prefix("/goal").unwrap_or("").trim();
+                            if arg.eq_ignore_ascii_case("stop") {
+                                if screen.active.is_some() {
+                                    screen.cancel_turn();
+                                    screen.message("Goal", "Stopping goal…");
+                                } else {
+                                    screen.message("Goal", "No active goal.");
+                                }
+                            } else if arg.is_empty() || arg.eq_ignore_ascii_case("status") {
+                                if let Some(status) = &screen.goal_status {
+                                    screen.message("Goal", format!("Active: {status}"));
+                                } else {
+                                    screen.message("Goal", airlock::goal::last_goal_status(&store));
+                                }
+                            } else if screen.active.is_some() {
+                                screen.message(
+                                    "Goal",
+                                    "Wait for the active turn to finish, or run /goal stop.",
+                                );
+                            } else {
+                                match airlock::goal::parse_goal_args(arg) {
+                                    Ok(goal_cfg) => {
+                                        screen.message("Goal", &goal_cfg.objective);
+                                        cfg.cancel = session_cancel.child_token();
+                                        cfg.idle_cache = provider::IdleCache::from_env(
+                                            &cfg.cancel,
+                                            store.steering(),
+                                        );
+                                        screen.begin_turn(cfg.cancel.clone());
+                                        screen.goal_status =
+                                            Some(format!("Round 1/{}", goal_cfg.max_rounds));
+                                        worker = Some(start_goal(
+                                            root.to_path_buf(),
+                                            cfg.clone(),
+                                            store.clone(),
+                                            goal_cfg,
+                                            providers.to_vec(),
+                                            tx.clone(),
+                                        ));
+                                    }
+                                    Err(err) => screen.message("Goal", err),
+                                }
+                            }
+                            continue;
+                        }
                         if let Some(source) = models::Refresh::command(text) {
                             match source {
                                 Err(error) => screen.message("Models", error.to_string()),
@@ -1175,6 +1284,20 @@ fn transcript(store: &SessionStore) -> anyhow::Result<Vec<Entry>> {
             let (label, text) = match event.kind.as_str() {
                 "user" => ("You", event.data["text"].as_str()?.to_owned()),
                 "cancelled" => ("Airlock", CANCELLED.to_owned()),
+                "goal_start" => (
+                    "Goal",
+                    event.data["objective"].as_str()?.to_owned(),
+                ),
+                "goal_end" => (
+                    "Goal",
+                    format!(
+                        "{} ({}/{} rounds): {}",
+                        event.data["state"].as_str().unwrap_or("finished"),
+                        event.data["rounds_used"].as_u64().unwrap_or(0),
+                        event.data["max_rounds"].as_u64().unwrap_or(0),
+                        event.data["reason"].as_str().unwrap_or(""),
+                    ),
+                ),
                 "assistant" => (
                     "Airlock",
                     airlock::ir::Msg::from_value(&event.data["msg"])?.text_only(),
@@ -1431,5 +1554,54 @@ mod tests {
             .any(|row| row.contains("Y yes  N no  A allow  E steer")));
         assert!(rows[7..9].iter().any(|row| row.starts_with("│")));
         assert!(rows[9].starts_with("test model"));
+    }
+
+    #[test]
+    fn goal_palette_progress_footer_and_transcript_roundtrip() {
+        let mut screen = Screen {
+            input: "/go".into(),
+            ..Screen::default()
+        };
+        assert_eq!(screen.take_input(), "/goal");
+
+        screen.begin_turn(Default::default());
+        screen.update(Update::GoalProgress("Round 2/4".into()));
+        let mut terminal = Terminal::new(TestBackend::new(60, 9)).unwrap();
+        let frame = terminal
+            .draw(|frame| {
+                screen.draw(frame, "test-model");
+            })
+            .unwrap();
+        let status: String = frame.buffer.content[8 * 60..]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(status.contains("Goal · Round 2/4"), "{status}");
+
+        screen.update(Update::Finished(Ok("done".into())));
+        assert!(screen.goal_status.is_none());
+
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(root.path()).unwrap();
+        store
+            .append("goal_start", serde_json::json!({"objective": "ship tests"}))
+            .unwrap();
+        store
+            .append(
+                "goal_end",
+                serde_json::json!({
+                    "state": "completed",
+                    "rounds_used": 2,
+                    "max_rounds": 4,
+                    "reason": "verified"
+                }),
+            )
+            .unwrap();
+        let loaded = transcript(&store).unwrap();
+        assert!(matches!(
+            loaded.as_slice(),
+            [Entry::Text("Goal", start), Entry::Text("Goal", end)]
+                if start == "ship tests" && end.contains("completed (2/4 rounds): verified")
+        ));
     }
 }

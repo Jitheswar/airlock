@@ -15,6 +15,7 @@ pub mod bench;
 pub mod bridge;
 pub mod catalog;
 pub mod context;
+pub mod goal;
 pub mod handoff;
 pub mod policy;
 mod process;

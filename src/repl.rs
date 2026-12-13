@@ -115,6 +115,11 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/trust [path]",
         "trust a workspace so its AGENTS.md/.harness.toml load",
     ),
+    (
+        "goal",
+        "/goal [--max-rounds N] [--check CMD] <objective>",
+        "run an autonomous multi-round goal loop",
+    ),
     ("clear", "/clear", "clear the terminal"),
     ("quit", "/quit", "exit the session"),
 ];
@@ -144,6 +149,7 @@ fn completion_items(root: &Path, providers: &[String], cmd: &str) -> Vec<String>
             .map(String::from)
             .to_vec(),
         "effort" => models::effort_choices(providers, &Vault::new(Vault::default_dir())),
+        "goal" => vec!["status".into()],
         "resume" => airlock::kv::list_sessions(root).unwrap_or_else(|e| {
             eprintln!("{e}");
             Vec::new()
@@ -502,6 +508,51 @@ pub(super) fn run(
                         eprintln!("  {}", paint("31", &e.to_string()));
                     }
                 }
+                "goal" if arg.is_empty() || arg.eq_ignore_ascii_case("status") => {
+                    outln!("{}", airlock::goal::last_goal_status(&store));
+                }
+                "goal" => {
+                    let goal_cfg = match airlock::goal::parse_goal_args(arg) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            continue;
+                        }
+                    };
+                    if !ensure_provider_interactive(vault, &mut providers) {
+                        eprintln!("No provider selected. Use /login to connect one.");
+                        continue;
+                    }
+                    let observer: airlock::session::TurnObserver = Arc::new(print_notice);
+                    if interactive {
+                        eprintln!("Goal · {}…", goal_cfg.objective);
+                    }
+                    match crate::run_goal_with_approval(
+                        root,
+                        &cfg,
+                        store.clone(),
+                        &goal_cfg,
+                        &providers,
+                        vault,
+                        Some(observer),
+                        airlock::approver_from_policy(&cfg.hitl),
+                        None,
+                    ) {
+                        Ok(summary) => {
+                            if !summary.last_reply.trim().is_empty() {
+                                outln!("{}", summary.last_reply);
+                            }
+                            eprintln!(
+                                "Goal {} ({}/{} rounds): {}",
+                                summary.state,
+                                summary.rounds_used,
+                                summary.max_rounds,
+                                summary.reason
+                            );
+                        }
+                        Err(e) => eprintln!("goal error: {e}"),
+                    }
+                }
                 _ => outln!("unknown command /{cmd} — try /help"),
             }
             continue;
@@ -566,6 +617,13 @@ mod tests {
         let (_, cands) = super::slash_complete(&dir, &[], "/resume bbb");
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].replacement, "bbb-two");
+        // goal command and status sub-arg
+        let (_, cands) = super::slash_complete(&dir, &[], "/go");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].replacement, "goal");
+        let (_, cands) = super::slash_complete(&dir, &[], "/goal st");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].replacement, "status");
         // non-slash lines complete nothing
         let (_, cands) = super::slash_complete(&dir, &[], "hello");
         assert!(cands.is_empty());
