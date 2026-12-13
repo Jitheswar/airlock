@@ -255,8 +255,13 @@ pub(super) fn run(
     let mut store = open_default_session(root, fresh)?;
     let mut providers = providers_in.to_vec();
     let hist_path = Vault::default_dir().join("history");
+    let behavior = if interactive {
+        rustyline::config::Behavior::PreferTerm
+    } else {
+        rustyline::config::Behavior::Stdio
+    };
     let config = rustyline::Config::builder()
-        .behavior(rustyline::config::Behavior::PreferTerm)
+        .behavior(behavior)
         .completion_type(rustyline::CompletionType::List)
         .build();
     let mut editor = rustyline::Editor::<SlashHelper, _>::with_config(config)?;
