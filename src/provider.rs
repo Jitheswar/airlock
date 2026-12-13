@@ -583,6 +583,16 @@ pub struct Vault { dir: PathBuf }
 impl Vault {
     pub fn new(dir: PathBuf) -> Self { Self { dir } }
     pub fn dir(&self) -> &std::path::Path { &self.dir }
+    /// True only when this vault points at the user's real config directory
+    /// (not a unit test or a temporary test directory).
+    pub fn uses_host_state(&self) -> bool {
+        !cfg!(test)
+            && self.dir == Self::default_dir()
+            && !self.dir.starts_with(std::env::temp_dir())
+    }
+    fn use_keychain(&self) -> bool {
+        cfg!(target_os = "linux") && self.uses_host_state()
+    }
     pub fn default_dir() -> PathBuf {
         if let Some(config) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(config).join("airlock");
@@ -772,7 +782,7 @@ impl Vault {
         Ok(())
     }
     pub fn store(&self, name: &str, secret: &str) -> TResult<&'static str> {
-        if cfg!(target_os = "linux") && self.kc_store(name, secret) {
+        if self.use_keychain() && self.kc_store(name, secret) {
             let _lock = self.lock_vault()?;
             let mut entries = self.load_enc()?;
             if entries.remove(name).is_some() {
@@ -781,13 +791,13 @@ impl Vault {
             return Ok("os-keychain");
         }
         self.enc_put(name, secret)?;
-        if cfg!(target_os = "linux") {
+        if self.use_keychain() {
             let _ = self.kc_delete(name);
         }
         Ok("aes-256-gcm-file")
     }
     pub fn get(&self, name: &str) -> TResult<Option<String>> {
-        if cfg!(target_os = "linux") {
+        if self.use_keychain() {
             if let Some(secret) = self.kc_get(name) { return Ok(Some(secret)); }
         }
         self.enc_get(name)
@@ -796,7 +806,7 @@ impl Vault {
         let _lock = self.lock_vault()?;
         let mut entries = self.load_enc()?;
         if entries.remove(name).is_some() { self.save_enc(&entries)?; }
-        if cfg!(target_os = "linux") && self.kc_get(name).is_some() && !self.kc_delete(name) {
+        if self.use_keychain() && self.kc_get(name).is_some() && !self.kc_delete(name) {
             return Err(ToolError::new("vault", format!("could not remove {name} from the OS keychain")));
         }
         Ok(())
@@ -995,5 +1005,18 @@ mod tests {
         let reply = chain.complete(&[Msg::user("hi")], &[], Default::default()).unwrap();
         assert_eq!(reply.message.text_only(), "recovered");
         assert_eq!(mock.calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn vault_in_tempdir_never_uses_os_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path().to_path_buf());
+        assert!(!vault.uses_host_state());
+        assert!(!vault.use_keychain());
+        let backend = vault.store("anthropic", "test-only-key").unwrap();
+        assert_eq!(backend, "aes-256-gcm-file");
+        assert_eq!(vault.get("anthropic").unwrap().as_deref(), Some("test-only-key"));
+        vault.delete("anthropic").unwrap();
+        assert_eq!(vault.get("anthropic").unwrap(), None);
     }
 }

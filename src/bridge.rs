@@ -257,6 +257,19 @@ impl Vendor {
         self.check_login(dir.path(), Duration::from_secs(8), &Default::default())
     }
 
+    /// Non-interactive check whether this subscription CLI is installed and
+    /// currently signed into its consumer plan (never an API-key login).
+    pub fn is_signed_in(self) -> bool {
+        if self.executable().is_none() {
+            return false;
+        }
+        let Ok(dir) = tempfile::tempdir() else {
+            return false;
+        };
+        self.check_login(dir.path(), Duration::from_secs(2), &Default::default())
+            .is_ok()
+    }
+
     // A successful process exit alone can mean an API-key or Console login.
     // Only check the auth method. Status output can include account details.
     fn check_login(

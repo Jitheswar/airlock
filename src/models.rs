@@ -922,14 +922,14 @@ pub fn configured_providers(providers: &[String], vault: &Vault) -> Vec<Provider
     let active_pair = active(providers, vault);
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut push_pid = |id: &str| {
+    fn push_pid(ids: &mut Vec<String>, seen: &mut BTreeSet<String>, id: &str) {
         if valid_provider_id(id) && seen.insert(id.to_owned()) {
             ids.push(id.to_owned());
         }
-    };
+    }
 
     if let Some((active_id, _)) = &active_pair {
-        push_pid(active_id);
+        push_pid(&mut ids, &mut seen, active_id);
     }
     for spec in providers {
         let pid = split(spec).0;
@@ -937,7 +937,7 @@ pub fn configured_providers(providers: &[String], vault: &Vault) -> Vec<Provider
             .is_some_and(|vendor| vendor.executable().is_some())
             || provider_configured(vault, pid);
         if ready {
-            push_pid(pid);
+            push_pid(&mut ids, &mut seen, pid);
         }
     }
     for pid in &prefs.connected {
@@ -947,12 +947,20 @@ pub fn configured_providers(providers: &[String], vault: &Vault) -> Vec<Provider
             provider_configured(vault, pid)
         };
         if ready {
-            push_pid(pid);
+            push_pid(&mut ids, &mut seen, pid);
+        }
+    }
+    if vault.uses_host_state() {
+        for &vendor in crate::VENDORS {
+            let id = format!("sub:{}", vendor.id());
+            if !seen.contains(&id) && vendor.is_signed_in() {
+                push_pid(&mut ids, &mut seen, &id);
+            }
         }
     }
     for info in provider::catalogue() {
         if provider_configured(vault, info.id) {
-            push_pid(info.id);
+            push_pid(&mut ids, &mut seen, info.id);
         }
     }
 
