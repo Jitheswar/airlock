@@ -59,6 +59,7 @@ pub(crate) fn read(
 #[derive(Default)]
 struct Stream {
     complete: bool,
+    model: Option<String>,
     stop_reason: Option<String>,
     usage: Value,
     response: Value,
@@ -104,6 +105,14 @@ fn stream_error(event: &Value) -> ToolError {
 
 impl Stream {
     fn accept(&mut self, kind: WireKind, event: Value, on_text: &dyn Fn(&str)) -> TResult<()> {
+        if self.model.is_none() && kind != WireKind::OpenAiResponses {
+            let id = match kind {
+                WireKind::Anthropic => &event["message"]["model"],
+                WireKind::Gemini => &event["modelVersion"],
+                _ => &event["model"],
+            };
+            self.model = id.as_str().filter(|id| id.len() <= 128).map(str::to_owned);
+        }
         if event["type"].as_str() == Some("response.incomplete")
             && event["response"].is_object()
             && event["response"]["incomplete_details"]["reason"].as_str() == Some("max_output_tokens")
@@ -296,7 +305,7 @@ impl Stream {
     }
 
     fn finish(mut self, kind: WireKind) -> TResult<Value> {
-        Ok(match kind {
+        let mut result = match kind {
             WireKind::OpenAiCompat => {
                 for (index, args) in self.arguments {
                     if let Some(block) = self.blocks.get_mut(&index) {
@@ -353,7 +362,11 @@ impl Stream {
                 }
                 json!({"candidates":[candidate],"usageMetadata":self.usage})
             }
-        })
+        };
+        if let Some(model) = self.model {
+            result["model"] = model.into();
+        }
+        Ok(result)
     }
 }
 
@@ -383,18 +396,19 @@ mod tests {
         let (chat, preview) = stream(
             WireKind::OpenAiCompat,
             vec![
-                json!({"choices":[{"delta":{"content":"reading"}}]}),
+                json!({"model":"chat-model","choices":[{"delta":{"content":"reading"}}]}),
                 json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"exec","arguments":first}}]}}]}),
                 json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":last}}]},"finish_reason":"tool_calls"}]}),
                 json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":9}}),
             ],
         );
         assert_eq!(preview, "reading");
+        assert_eq!(chat["model"], "chat-model");
         assert_eq!(chat["usage"]["prompt_tokens"], 12);
         let (claude, _) = stream(
             WireKind::Anthropic,
             vec![
-                json!({"type":"message_start","message":{"usage":{"input_tokens":12}}}),
+                json!({"type":"message_start","message":{"model":"claude-model","usage":{"input_tokens":12}}}),
                 json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"exec","id":"a"}}),
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":first}}),
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":last}}),
@@ -402,6 +416,7 @@ mod tests {
                 json!({"type":"message_stop"}),
             ],
         );
+        assert_eq!(claude["model"], "claude-model");
         assert_eq!(
             claude["usage"],
             json!({"input_tokens":12,"output_tokens":9})
@@ -430,10 +445,11 @@ mod tests {
         let (gemini, visible) = stream(
             WireKind::Gemini,
             vec![
-                json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"internal"},{"text":"hel"}]}}]}),
+                json!({"modelVersion":"gemini-model","candidates":[{"content":{"parts":[{"thought":true,"text":"internal"},{"text":"hel"}]}}]}),
                 json!({"candidates":[{"content":{"parts":[{"text":"lo"}]},"finishReason":"STOP"}]}),
             ],
         );
+        assert_eq!(gemini["model"], "gemini-model");
         for (kind, body, text) in [
             (WireKind::OpenAiResponses, responses, preview),
             (WireKind::Gemini, gemini, visible),

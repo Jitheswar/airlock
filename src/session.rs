@@ -2,6 +2,7 @@
 //! `write-tree` snapshots before mutating turns, subagents, and resume.
 
 mod budget;
+pub(crate) mod controls;
 
 use crate::context::{ContextManager, DEFAULT_WINDOW};
 use crate::error::{ToolError, TResult};
@@ -10,7 +11,7 @@ use crate::ir::{extract_exec_code, Block, Msg, Role};
 use crate::kv::{DiskKv, SessionStore};
 use crate::profiles::{Ablation, ModelProfile};
 use crate::provider::{CompleteOpts, ProviderChain};
-use crate::routing::{Route, RoutingPolicy, TurnSignal};
+use crate::routing::{RoutingPolicy, TurnSignal};
 use crate::sandbox::{Sandbox, SandboxLimits, SandboxOutcome};
 use crate::security::Boundary;
 use crate::steering::SteeringQueue;
@@ -68,7 +69,7 @@ pub fn render_ledger_value(out: &SandboxOutcome) -> Value {
 /// an agent turn.
 pub fn apply_exec_meter(out: &mut SandboxOutcome, turn: usize, deadline_ms: u64, ctx_limit: usize) {
     let ctx_tokens = out.texts.iter().map(|t| crate::kv::est_tokens(t)).sum();
-    let meter = ResourceMeter { ctx_tokens, ctx_limit, cache_hit_rate: None, cost_usd: None };
+    let meter = ResourceMeter { ctx_tokens, ctx_limit, ..Default::default() };
     let status = meter.render(turn, out.elapsed_ms, deadline_ms);
     out.status_line = Some(status.clone());
     out.ledger.push(status);
@@ -183,6 +184,10 @@ fn close_unfinished_tool_call(history: &mut Vec<Msg>) {
 /// provider KV caches over the static system+tool prefix stay intact.
 #[derive(Debug, Clone)]
 pub struct ResourceMeter {
+    /// Model that supplied this response. Empty for an undisclosed vendor default.
+    pub model: String,
+    pub effort: Option<crate::ir::Effort>,
+    pub speed: crate::ir::Speed,
     pub ctx_tokens: usize,
     pub ctx_limit: usize,
     pub cache_hit_rate: Option<f64>,
@@ -190,7 +195,10 @@ pub struct ResourceMeter {
 }
 
 impl Default for ResourceMeter {
-    fn default() -> Self { Self { ctx_tokens: 0, ctx_limit: DEFAULT_WINDOW, cache_hit_rate: None, cost_usd: None } }
+    fn default() -> Self {
+        Self { model: String::new(), effort: None, speed: Default::default(),
+            ctx_tokens: 0, ctx_limit: DEFAULT_WINDOW, cache_hit_rate: None, cost_usd: None }
+    }
 }
 
 impl ResourceMeter {
@@ -205,6 +213,7 @@ impl ResourceMeter {
     }
 }
 
+#[derive(Clone)]
 pub struct TurnClock {
     start: Instant,
     pub deadline_ms: u64,
@@ -264,7 +273,7 @@ impl Runner {
             vec![
                 "tools.search(q:string):Promise<string[]>".into(),
                 "tools.describe(name:string):Promise<string>".into(),
-                format!("({} tools total — search before use)", tools.len()),
+                format!("({} tools total — search before use, including 'harness' for run controls)", tools.len()),
             ]
         }
     }
@@ -303,16 +312,8 @@ impl Runner {
             RoutingPolicy::for_profile(profile.prompt_profile, profile.default_effort,
                 caps.may_switch_effort(), None, crate::ir::Speed::Standard)
         } else { self.routing.clone() };
-        let hitl_pause = Arc::new(std::sync::Mutex::new(std::time::Duration::ZERO));
-        let raw_approver = self.broker.approver();
-        let pause_tracker = hitl_pause.clone();
-        let timed_approver = Arc::new(move |req: &crate::tools::HitlRequest| {
-            let started = Instant::now();
-            let approved = raw_approver(req);
-            *pause_tracker.lock().unwrap() += started.elapsed();
-            approved
-        });
-        let broker = self.broker.clone().with_approver(timed_approver).with_boundary(self.boundary)
+        let ceilings = Arc::new(controls::Ceilings::new(self, &routing, &profile));
+        let broker = self.broker.clone().with_boundary(self.boundary)
             .with_policy(self.policy.clone()).with_subagents(profile.allow_subagents);
         for event in &events {
             for source in event.data["taint"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -380,12 +381,26 @@ impl Runner {
             Ok(())
         };
 
-        for turn in start_turn..start_turn.saturating_add(self.max_turns as u64) {
+        let mut max_turns = self.max_turns;
+        let mut turn_no = 0;
+        let mut next = controls::Request::default();
+        while turn_no < max_turns {
+            let turn = start_turn.saturating_add(turn_no as u64);
+            turn_no += 1;
             check_turn(turn, &clock)?;
             drain_notes(&mut history)?;
 
-            let turn_no = (turn - start_turn + 1) as usize;
-            let route: Route = routing.decide(signal);
+            // Consume once per model turn, not once per transport attempt.
+            let requested = std::mem::take(&mut next);
+            let mut route = routing.decide(signal);
+            // Crash recovery must respect a configured effort budget too.
+            if profile.effort_configured || routing.tier == crate::routing::Tier::Bulk {
+                route.effort = route.effort.min(routing.base_effort);
+            }
+            // A bare subscription leaves effort to its CLI unless the user
+            // configured a default or this turn has a specific request.
+            let routed_effort = requested.effort.or(self.ablation.effort)
+                .or_else(|| self.chain.subscription_vendor().is_none().then_some(route.effort));
             let observe_text = |text: Option<&str>| {
                 if let Some(obs) = &observer {
                     match text {
@@ -410,7 +425,8 @@ impl Runner {
                     effort_override: self.ablation.effort,
                     thinking_override: self.ablation.thinking_mode,
                     speed: Some(route.speed),
-                    routed_effort: Some(route.effort),
+                    routed_speed: requested.speed,
+                    routed_effort,
                     managed_context: budget.automatic,
                     max_output_tokens: Some(budget.output),
                     cancel: broker.cancellation().clone(),
@@ -452,6 +468,9 @@ impl Runner {
                 budget.observe(prompt_bytes, usage.input_tokens);
             }
             clock.meter = ResourceMeter {
+                model: if response.model.is_empty() { profile.model.clone() } else { response.model },
+                effort: response.effort,
+                speed: response.speed,
                 ctx_tokens: budget.estimate(prompt_bytes),
                 ctx_limit: budget.window,
                 cache_hit_rate: response.usage.as_ref().and_then(|u| u.cache_rate()),
@@ -480,7 +499,7 @@ impl Runner {
                     invalid_calls += 1;
                     self.store.append("assistant", json!({
                         "msg": assistant.to_value(), "usage": response.usage, "estimated_cost": response.estimated_cost,
-                        "model": if response.model.is_empty() { profile.model.clone() } else { response.model.clone() },
+                        "model": clock.meter.model,
                         "prompt_bytes": prompt_bytes,
                     }))?;
                     self.store.append("invalid_tool_call", json!({"turn": turn, "error": err}))?;
@@ -518,7 +537,7 @@ impl Runner {
             check_turn(turn, &clock)?;
             self.store.append("assistant", json!({
                 "msg": assistant.to_value(), "usage": response.usage, "estimated_cost": response.estimated_cost,
-                "model": if response.model.is_empty() { profile.model.clone() } else { response.model.clone() },
+                "model": clock.meter.model,
                 "prompt_bytes": prompt_bytes,
             }))?;
             history.push(assistant);
@@ -535,10 +554,18 @@ impl Runner {
             };
             if let Some(obs) = &observer { obs(&TurnNotice::Message(final_text.clone())); }
             let checkpoint = crate::snapshots::Checkpoint::new(&self.store, Some(turn));
-            let step = broker.clone().with_deadline(clock.deadline()).with_checkpoint(std::sync::Arc::new(checkpoint));
-            let mut outcome = Sandbox::new(step, kv.clone(), self.limits.clone()).run(&code);
-            let paused = std::mem::take(&mut *hitl_pause.lock().unwrap());
-            clock.start += paused;
+            let controls = Arc::new(controls::Controls {
+                ceilings: ceilings.clone(), clock: clock.clone(), turn: turn_no, max_turns, tier: route.tier, pending: Default::default(),
+            });
+            let step = broker.clone().with_deadline(clock.deadline())
+                .with_checkpoint(Arc::new(checkpoint)).with_controls(controls.clone());
+            let mut outcome = Sandbox::new(step.clone(), kv.clone(), self.limits.clone()).run(&code);
+            clock.start += step.approval_time();
+            if outcome.error.is_none() {
+                next = std::mem::take(&mut *controls.pending.lock().unwrap());
+                max_turns = next.max_turns.unwrap_or(max_turns);
+                clock.deadline_ms = next.deadline_ms.unwrap_or(clock.deadline_ms);
+            }
             let status = clock.status(turn_no);
             outcome.status_line = Some(status.clone());
             outcome.ledger.push(status);
@@ -613,13 +640,15 @@ impl Runner {
             }
             let mutating = outcome.done.iter().filter(|d| !d.starts_with("[JOB_WAIT]")).count();
             let text_bytes: usize = outcome.texts.iter().map(|t| t.len()).sum();
-            signal = if is_err { TurnSignal::CrashRecovery }
+            // A refusal is a user decision, never a reason to buy more compute.
+            signal = if outcome.error.as_ref().is_some_and(|e| e.code == "hitl_denied") { TurnSignal::Normal }
+                else if is_err { TurnSignal::CrashRecovery }
                 else if mutating == 0 && text_bytes < 2000 { TurnSignal::MechanicalRead }
                 else { TurnSignal::Normal };
         }
         if !completed {
-            self.store.append("turn_limit", json!({"max_turns":self.max_turns}))?;
-            return Err(ToolError::retry("turn_limit", format!("reached {} model turns; resume the session to continue", self.max_turns)));
+            self.store.append("turn_limit", json!({"max_turns":max_turns}))?;
+            return Err(ToolError::retry("turn_limit", format!("reached {max_turns} model turns; resume the session to continue")));
         }
         self.store.append("completed", json!({}))?;
         Ok(final_text)
@@ -642,15 +671,16 @@ pub fn install_agent_runner(broker: &Broker, chain: ProviderChain, limits: Sandb
         let base = chain.primary_profile().prompt_profile.prompt();
         let system = format!("{base}\nYou are a subagent. Return JSON matching this schema: {}.", crate::ir::deterministic_json(schema));
         let mut messages = vec![Msg::system(&system), Msg::user(prompt)];
-        let options = CompleteOpts {
-            deadline: broker.deadline(), cancel: broker.cancellation().clone(), ..Default::default()
+        // The subagent's tool call may have paused the shared prompt clock.
+        let options = || CompleteOpts {
+            deadline: parent.deadline(), cancel: parent.cancellation().clone(), ..Default::default()
         };
-        let assistant = chain.complete(&messages, &signatures, options.clone())?.message;
+        let assistant = chain.complete(&messages, &signatures, options())?.message;
         let reply = if let Some((id, code)) = extract_exec_code(&assistant)? {
             let outcome = Sandbox::new(broker, kv.clone(), limits.clone()).run(&code);
             messages.push(assistant);
             messages.push(Msg::tool_result(&id, render_ledger_value(&outcome), outcome.error.is_some()));
-            let reply = chain.complete(&messages, &signatures, options)?.message;
+            let reply = chain.complete(&messages, &signatures, options())?.message;
             if extract_exec_code(&reply)?.is_some() {
                 return Err(ToolError::new("agent_turn_limit", "subagent can execute at most one tool call"));
             }
@@ -925,15 +955,172 @@ mod tests {
     }
 
     #[test]
+    fn harness_compacts_with_recall_and_resets_budgets_on_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path(), "controls").unwrap();
+        let broker = Broker::new(dir.path().into(), Arc::new(|r| {
+            assert!(r.reason.contains("7 turns (limit 6)"));
+            false
+        }));
+        let status = "text(JSON.stringify((await tools.harness.status({})).run))";
+        let mut adjust = exec_response(&format!(r#"
+            try {{ await tools.harness.request({{compact:true,maxTurns:7}}); }}
+            catch(e) {{ if (e.code !== "hitl_denied") throw e; }}
+            text((await tools.harness.request({{compact:true,maxTurns:5,deadlineMs:30000}})).pruned);
+            await tools.harness.request({{effort:'medium'}});
+            {status}
+        "#));
+        adjust["model"] = json!("actual-model");
+        adjust["usage"] = json!({"prompt_tokens":1200,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":600}});
+        let mock = Arc::new(SeqMock { bodies: Mutex::new(vec![
+            exec_response("text('z'.repeat(2000))"), exec_response("text('b')"),
+            exec_response("text('c')"), adjust, exec_response(status),
+            exec_response(status), text_response("done"),
+        ]), requests: Mutex::new(vec![]) });
+        let mut chain = seq_chain(mock.clone(), "gpt-5", Default::default(), Default::default());
+        chain.endpoints[0].provider = "openai".into();
+        let mut runner = full_runner(dir.path(), store.clone(), broker, chain);
+        runner.deadline_ms = 60_000;
+        assert_eq!(runner.run_prompt("work").unwrap_err().code, "turn_limit");
+        let events = store.read_all().unwrap();
+        assert_eq!(events.last().unwrap().data["max_turns"], 5);
+        let adjust = events.iter().filter(|e| e.kind == "tool").nth(3).unwrap();
+        assert_eq!(adjust.data["result"]["texts"][0], "1");
+        assert!(adjust.data["pruned"]["t0"].as_str().unwrap().contains("load("));
+        assert_eq!(store.kv().get("context/t0").unwrap()["texts"][0], "z".repeat(2000));
+        let run = |turn| {
+            let result = store.kv().get(&format!("context/t{turn}")).unwrap();
+            let last = result["texts"].as_array().unwrap().last().unwrap();
+            serde_json::from_str::<Value>(last.as_str().unwrap()).unwrap()
+        };
+        let pending = run(3);
+        assert_eq!(pending["model"], "actual-model");
+        assert_eq!(pending["contextTokens"], 1200);
+        assert_eq!(pending["cacheHitRate"], 0.5);
+        assert_eq!(pending["nextEffort"], "medium");
+        assert_eq!(run(4)["maxTurns"], 5);
+        assert_eq!(run(4)["deadlineMs"], 30000);
+        assert_eq!(runner.run_prompt("resume").unwrap(), "done");
+        let fresh = run(5);
+        assert_eq!(fresh["turn"], 1);
+        assert_eq!(fresh["maxTurns"], 6);
+        assert_eq!(fresh["deadlineMs"], 60000);
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests[4]["reasoning_effort"], "medium");
+        for request in &requests[4..] {
+            let wire = request.to_string();
+            assert!(wire.contains("context/t0") && !wire.contains(&"z".repeat(2000)));
+        }
+    }
+
+    #[test]
+    fn harness_denial_is_atomic_even_with_pre_authorized_or_unconfined_tools() {
+        for boundary in [Boundary::Host, Boundary::External, Boundary::FullAccess] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SessionStore::open(dir.path(), "denied").unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let requests = seen.clone();
+            let broker = Broker::new(dir.path().into(), Arc::new(move |r| {
+                requests.lock().unwrap().push(r.clone());
+                false
+            }));
+            let script = r#"
+                await tools.harness.request({deadlineMs:30000});
+                try { await tools.harness.request({maxTurns:3, deadlineMs:10000, effort:'high'}); }
+                catch(e) { text(e.code); }
+                const s = await tools.harness.status({});
+                text([s.boundary,s.run.deadlineMs,s.run.maxTurns,s.run.nextEffort].join('/'));
+            "#;
+            let mock = Arc::new(SeqMock { bodies: Mutex::new(vec![
+                exec_response(script), text_response("done")]), requests: Mutex::new(vec![]) });
+            let mut chain = seq_chain(mock.clone(), "gpt-5", Default::default(), Default::default());
+            chain.endpoints[0].provider = "openai".into();
+            let mut runner = full_runner(dir.path(), store.clone(), broker, chain);
+            runner.max_turns = 2;
+            runner.boundary = boundary;
+            runner.policy.pre_authorized.push("*".into());
+            runner.run_prompt("stay within budget").unwrap();
+            let approvals = seen.lock().unwrap();
+            assert_eq!(approvals.len(), 1);
+            assert_eq!(approvals[0].tool, "harness.request");
+            assert!(approvals[0].reason.contains("3 turns (limit 2)"));
+            assert!(approvals[0].args_summary.contains("high"));
+            assert_eq!(store.kv().get("context/t0").unwrap()["texts"],
+                json!(["hitl_denied", format!("{}/30000/2/", boundary.as_str())]));
+            assert_eq!(mock.requests.lock().unwrap()[1]["reasoning_effort"], "low");
+        }
+    }
+
+    #[test]
+    fn harness_denial_and_failed_exec_cannot_raise_configured_effort() {
+        for configured in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SessionStore::open(dir.path(), "recovery").unwrap();
+            let broker = Broker::new(dir.path().into(), Arc::new(|req| {
+                assert!(req.reason.contains("disable the 60000 ms deadline"));
+                false
+            }));
+            let mock = Arc::new(SeqMock { bodies: Mutex::new(vec![
+                exec_response("await tools.harness.request({deadlineMs:0,effort:'high'})"),
+                exec_response("await tools.harness.request({maxTurns:2}); throw Error('failed')"),
+                text_response("done"),
+            ]), requests: Mutex::new(vec![]) });
+            let profiles = if configured {
+                crate::profiles::parse_config("[models.default]\ndefault_effort = 'low'").unwrap()
+            } else { Default::default() };
+            let mut chain = seq_chain(mock.clone(), "gpt-5", Default::default(), profiles);
+            chain.endpoints[0].provider = "openai".into();
+            let mut runner = full_runner(dir.path(), store, broker, chain);
+            runner.deadline_ms = 60_000;
+            assert_eq!(runner.run_prompt("work").unwrap(), "done");
+            let requests = mock.requests.lock().unwrap();
+            assert_eq!(requests[1]["reasoning_effort"], if configured { "low" } else { "medium" });
+            assert_eq!(requests[2]["reasoning_effort"], if configured { "low" } else { "high" });
+        }
+    }
+
+    #[test]
+    fn harness_rejects_unsupported_routes_and_does_not_delegate_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path(), "strict").unwrap();
+        let broker = Broker::new(dir.path().into(), Arc::new(|_| panic!("invalid request prompted")));
+        broker.set_agent_runner(Arc::new(|parent, _, _| {
+            let child = parent.for_subagent();
+            assert!(child.call("harness", "status", &json!({}))?["run"].is_null());
+            child.call("harness", "request", &json!({"maxTurns":1}))
+        }));
+        let script = r#"
+            for (const arg of [{effort:'high',maxTurns:1},{speed:'fast'}, {}, {maxTurns:0},
+                               {deadlineMs:-1}, {boundary:'full'}, {hitl:'allow'}, {snapshot:false}]) {
+                try { await tools.harness.request(arg); } catch(e) { text(e.code); }
+            }
+            try { await tools.agent.run({prompt:'test'}); } catch(e) { text(e.code); }
+            tools.harness.request({maxTurns:1});
+        "#;
+        let mock = Arc::new(SeqMock { bodies: Mutex::new(vec![
+            exec_response(script), text_response("done")]), requests: Mutex::new(vec![]) });
+        let chain = seq_chain(mock.clone(), "m", crate::ir::ProviderCapabilities::none(), Default::default());
+        let runner = full_runner(dir.path(), store.clone(), broker, chain);
+        assert_eq!(runner.run_prompt("strict").unwrap(), "done");
+        let result = store.kv().get("context/t0").unwrap();
+        assert_eq!(result["texts"], json!(["unsupported_route","unsupported_route",
+            "validation","validation","validation","validation","validation","validation","harness_unavailable"]));
+        assert_eq!(result["aborted_orphans"].as_array().unwrap().len(), 1);
+        assert!(mock.requests.lock().unwrap()[1].get("reasoning_effort").is_none());
+    }
+
+    #[test]
     fn waiting_retries_only_the_interrupted_request_without_spending_another_turn() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path(), "pause").unwrap();
         let broker = Broker::new(dir.path().to_owned(), StdArc::new(|_| false));
         let limited = json!({"error":{"type":"usage_limit_reached","resets_in_seconds":200}});
         let mock = StdArc::new(SeqMock { bodies: Mutex::new(vec![
-            exec_response("text('once')"), limited.clone(), limited, text_response("done")
+            exec_response("await tools.harness.request({effort:'medium'}); text('once')"),
+            limited.clone(), limited, text_response("done")
         ]), requests: Mutex::new(vec![]) });
-        let chain = seq_chain(mock.clone(), "m", Default::default(), crate::profiles::Profiles::empty());
+        let mut chain = seq_chain(mock.clone(), "gpt-5", Default::default(), Default::default());
+        chain.endpoints[0].provider = "openai".into();
         let mut runner = full_runner(dir.path(), store.clone(), broker, chain);
         runner.max_turns = 2;
         let waits = std::cell::Cell::new(0);
@@ -948,6 +1135,7 @@ mod tests {
         let requests = mock.requests.lock().unwrap();
         assert_eq!(requests.len(), 4);
         assert_eq!(requests[1], requests[2]);
+        assert!(requests[1..].iter().all(|r| r["reasoning_effort"] == "medium"));
         assert!(requests[3].to_string().contains("keep edits small"));
         let events = store.read_all().unwrap();
         for (kind, expected) in [("user",1),("tool",1),("assistant",2),("usage_limit",2),("usage_resumed",2),("completed",1)] {

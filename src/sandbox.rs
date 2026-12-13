@@ -37,6 +37,11 @@ impl Default for SandboxLimits {
 }
 
 const MIB: usize = 1024 * 1024;
+const HOST_CALL_LIMIT: usize = 512;
+const HOST_BYTE_LIMIT: usize = 8 * MIB;
+const REPLY_BYTE_LIMIT: usize = 16 * MIB;
+const MEDIA_BYTE_LIMIT: usize = 4 * MIB;
+const MEDIA_ITEM_LIMIT: usize = 16;
 
 struct PendingCall {
     namespace: String,
@@ -75,7 +80,7 @@ impl Shared {
     // Once exhausted, catching the JS error cannot authorize more mutations.
     fn charge(&self, bytes: usize, per_call: usize) -> crate::TResult<()> {
         let mut state = self.inner.lock().unwrap();
-        if state.limited || state.host_calls >= 512 || bytes > per_call || bytes > 8 * MIB - state.host_bytes {
+        if state.limited || state.host_calls >= HOST_CALL_LIMIT || bytes > per_call || bytes > HOST_BYTE_LIMIT - state.host_bytes {
             state.limited = true;
             return Err(error::resources());
         }
@@ -85,7 +90,7 @@ impl Shared {
     }
     fn reply(&self, encoded: String) -> String {
         let mut state = self.inner.lock().unwrap();
-        if encoded.len() > 16 * MIB - state.reply_bytes {
+        if encoded.len() > REPLY_BYTE_LIMIT - state.reply_bytes {
             state.limited = true;
             return host_result(Err(error::resources()));
         }
@@ -98,6 +103,22 @@ impl Shared {
     // Subtract at full precision so repeated short pauses do not accumulate.
     fn active_ms(&self, elapsed: Duration) -> u64 {
         elapsed.saturating_sub(self.inner.lock().unwrap().paused).as_millis() as u64
+    }
+    fn resources(&self, limits: &SandboxLimits, start: Instant, ticks: u64) -> Value {
+        let active = self.active_ms(start.elapsed());
+        let state = self.inner.lock().unwrap();
+        json!({
+            "wallMsLeft": limits.wall_ms.saturating_sub(active),
+            "cpuTicksLeft": limits.cpu_ticks.saturating_sub(ticks),
+            "heapLimitBytes": limits.heap_bytes,
+            "stackLimitBytes": limits.max_stack,
+            "hostCallsLeft": HOST_CALL_LIMIT - state.host_calls,
+            "hostBytesLeft": HOST_BYTE_LIMIT - state.host_bytes,
+            "replyBytesLeft": REPLY_BYTE_LIMIT - state.reply_bytes,
+            "textBytesLeft": TEXT_TURN_CAP.saturating_sub(state.text_bytes),
+            "mediaBytesLeft": MEDIA_BYTE_LIMIT - state.media_bytes,
+            "mediaItemsLeft": MEDIA_ITEM_LIMIT - state.media.len(),
+        })
     }
     // JS may successfully handle a failing build. Keep the exit signal even
     // when the script emits only a selected excerpt or no text at all.
@@ -303,7 +324,7 @@ fn host_result_tracked(shared: &Shared, result: crate::TResult<Value>) -> String
     }
 }
 
-fn host_exec(broker: &Broker, shared: &Shared, id: i64) -> crate::TResult<Value> {
+fn host_exec(broker: &Broker, shared: &Shared, id: i64, resources: impl FnOnce() -> Value) -> crate::TResult<Value> {
     shared.charge(0, 0)?;
     let call = shared.inner.lock().unwrap().pending.remove(&id)
         .ok_or_else(|| crate::ToolError::new("orphan_expired", format!("call {id} is no longer pending")))?;
@@ -313,7 +334,10 @@ fn host_exec(broker: &Broker, shared: &Shared, id: i64) -> crate::TResult<Value>
     let t = Instant::now();
     let result = broker.call(&call.namespace, &call.name, &args);
     shared.add_pause(t.elapsed());
-    let result = result?;
+    let mut result = result?;
+    if call.namespace == "harness" && call.name == "status" {
+        result["sandbox"] = resources();
+    }
     if call.namespace == "sh" && call.name == "run" { shared.observe_command(&result); }
     if broker.is_mutating(&call.namespace, &call.name) {
         shared.inner.lock().unwrap().done.push(format!("{}.{}", call.namespace, call.name));
@@ -357,18 +381,17 @@ impl Sandbox {
         runtime.set_max_stack_size(self.limits.max_stack);
         let start = Instant::now();
         let shared = Arc::new(Shared::new());
-        let deadline = self.broker.deadline();
         let ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let limits = self.limits.clone();
         {
             let ticks = ticks.clone();
             let shared = shared.clone();
-            let cancel = self.broker.cancellation().clone();
+            let broker = self.broker.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
                 ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= limits.cpu_ticks
-                    || cancel.is_cancelled()
+                    || broker.cancellation().is_cancelled()
                     || shared.limited()
-                    || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    || broker.deadline().is_some_and(|deadline| Instant::now() >= deadline)
                     || shared.active_ms(start.elapsed()) >= limits.wall_ms
             })));
         }
@@ -477,8 +500,11 @@ impl Sandbox {
             {
                 let hb = broker.clone();
                 let hs = shared.clone();
+                let limits = self.limits.clone();
+                let ticks = ticks.clone();
                 g.set("exec", Func::from(move |id: i64| {
-                    hs.reply(host_result_tracked(&hs, host_exec(&hb, &hs, id)))
+                    let resources = || hs.resources(&limits, start, ticks.load(std::sync::atomic::Ordering::Relaxed));
+                    hs.reply(host_result_tracked(&hs, host_exec(&hb, &hs, id, resources)))
                 }))?;
             }
             {
@@ -492,7 +518,7 @@ impl Sandbox {
                     if let Err(e) = sh.charge(kind.len() + mime.len(), 256)
                         .and_then(|_| sh.charge(b64.len(), 4 * MIB)) { return host_result_tracked(&sh, Err(e)); }
                     let mut state = sh.inner.lock().unwrap();
-                    let result = if b64.len() > (4 * 1024 * 1024_usize).saturating_sub(state.media_bytes) || state.media.len() >= 16 {
+                    let result = if b64.len() > MEDIA_BYTE_LIMIT - state.media_bytes || state.media.len() >= MEDIA_ITEM_LIMIT {
                         Err(crate::ToolError::new("output_limit", "media exceeds the per-turn output limit"))
                     } else if !matches!(kind.as_str(), "image" | "audio") || !mime.starts_with(&format!("{kind}/")) {
                         Err(crate::ToolError::new("validation", "invalid media type"))
@@ -584,7 +610,7 @@ impl Sandbox {
                 Some(error::resources())
             } else if ticks.load(std::sync::atomic::Ordering::Relaxed) >= self.limits.cpu_ticks {
                 Some(error::cpu())
-            } else if deadline.is_some_and(|d| Instant::now() >= d) || shared.active_ms(start.elapsed()) >= self.limits.wall_ms {
+            } else if self.broker.deadline().is_some_and(|d| Instant::now() >= d) || shared.active_ms(start.elapsed()) >= self.limits.wall_ms {
                 Some(error::timeout())
             } else {
                 None
@@ -978,7 +1004,8 @@ mod tests {
             *approval.lock().unwrap() = Some(start.elapsed());
             true
         }));
-        let sb = Sandbox::new(broker, kv, SandboxLimits::default());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let sb = Sandbox::new(broker.with_deadline(Some(deadline)), kv, SandboxLimits::default());
         let start = Instant::now();
         let out = sb.run(r#"await tools.fs.edit({path:"hello.txt", search:"world", replace:"paused-ok"}); text("survived");"#);
         let total = start.elapsed();
@@ -986,6 +1013,8 @@ mod tests {
         assert!(out.error.is_none(), "ledger: {:?}", out.ledger);
         assert!(out.texts.join("").contains("survived"));
         assert!(Duration::from_millis(out.elapsed_ms) + pause <= total);
+        assert!(sb.broker.approval_time() >= pause);
+        assert_eq!(sb.broker.deadline(), Some(deadline + sb.broker.approval_time()));
     }
 
     #[test]

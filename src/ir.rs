@@ -84,7 +84,14 @@ pub enum WireKind { Anthropic, OpenAiCompat, OpenAiResponses, Gemini }
 /// when the model's capability matrix says the wire mode supports them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Effort { Low, Medium, High, XHigh, Max }
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    #[serde(alias = "xhigh")]
+    XHigh,
+    Max,
+}
 
 /// Native reasoning mode. `BetweenTools` asks the provider to defer thinking
 /// until between tool calls; it is never combined with xhigh/max effort.

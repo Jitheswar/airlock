@@ -6,6 +6,16 @@ const STANDARD: &[Effort] = &[Low, Medium, High];
 const EXTENDED: &[Effort] = &[Low, Medium, High, XHigh];
 const FULL: &[Effort] = &[Low, Medium, High, XHigh, Max];
 
+/// The picker and the runner must agree, including an explicit empty list
+/// in the locally refreshed subscription catalog.
+pub fn available(provider: &str, model: &str) -> Vec<Effort> {
+    provider
+        .strip_prefix("sub:")
+        .and_then(crate::bridge::Vendor::from_id)
+        .and_then(|vendor| crate::catalog::subscription_efforts(vendor, model))
+        .unwrap_or_else(|| levels(provider, model).to_vec())
+}
+
 pub fn levels(provider: &str, model: &str) -> &'static [Effort] {
     let model_lc = model.to_ascii_lowercase();
     let model = model_lc.as_str();

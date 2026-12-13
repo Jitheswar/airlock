@@ -45,9 +45,9 @@ pub(super) fn status_label(
     if let Some(vendor) = super::subscription_of_spec(&provider) {
         let name = if model == "default" {
             match vendor {
-                super::Vendor::Claude => "Claude",
-                super::Vendor::Codex => "ChatGPT",
-                super::Vendor::Gemini => "Gemini",
+                super::Vendor::Claude => "Claude default",
+                super::Vendor::Codex => "ChatGPT default",
+                super::Vendor::Gemini => "Gemini default",
             }
         } else {
             &model
@@ -868,7 +868,7 @@ mod tests {
         let vault = crate::provider::Vault::new(dir);
         let profiles = airlock::profiles::Profiles::empty();
         let label = super::status_label(&["sub:claude".into()], &vault, &profiles, None, None);
-        assert_eq!(label, "Claude • auto");
+        assert_eq!(label, "Claude default • auto");
         // explicit sub spec resolves regardless of PATH; API spec does not
         assert_eq!(
             crate::subscription_for(&["sub:claude".into()]),

@@ -297,14 +297,36 @@ pub struct Completion {
     pub failover: Vec<FailoverHit>,
     pub truncated: bool,
     pub model: String,
+    /// Native controls actually sent to the endpoint that answered.
+    pub effort: Option<Effort>,
+    pub speed: Speed,
+}
+
+/// Read only transport metadata, never the assistant's text or tool arguments.
+pub(crate) fn reported_model(provider: &str, metadata: &Value) -> Option<String> {
+    ["model", "modelVersion", "model_id"].into_iter()
+        .filter_map(|key| metadata[key].as_str())
+        .find(|id| *id != "default" && crate::catalog::safe_id(provider, id))
+        .map(|id| crate::security::redact(id).into_owned())
+}
+
+// Read the compiled request after capability checks and model-specific
+// clamping. A token budget or an omitted field is not a named effort.
+fn sent_effort(kind: WireKind, body: &Value) -> Option<Effort> {
+    let level = match kind {
+        WireKind::Anthropic => &body["output_config"]["effort"],
+        WireKind::OpenAiCompat => &body["reasoning_effort"],
+        WireKind::OpenAiResponses => &body["reasoning"]["effort"],
+        WireKind::Gemini => &body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+    };
+    Effort::parse(level.as_str()?)
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FailoverHit { pub from: usize, pub to: usize, pub status: u16, pub provider: String }
 
-/// Per-request native-control overrides. `None` means "use the resolved
-/// per-model profile" (the normal path); `Some` is a bench ablation that
-/// changes exactly one variable for one run.
+/// Per-request controls. Routed fields apply only to the primary endpoint.
+/// Failover retains the user's original pin, speed and local model profiles.
 #[derive(Debug, Clone, Default)]
 pub struct CompleteOpts {
     pub effort_override: Option<Effort>,
@@ -313,6 +335,7 @@ pub struct CompleteOpts {
     pub speed: Option<Speed>,
     pub deadline: Option<Instant>,
     pub routed_effort: Option<Effort>,
+    pub routed_speed: Option<Speed>,
     pub managed_context: bool,
     pub max_output_tokens: Option<u32>,
     pub cancel: crate::CancellationToken,
@@ -321,6 +344,7 @@ pub struct CompleteOpts {
 pub struct ProviderChain {
     pub endpoints: Vec<Endpoint>,
     subscription: Option<crate::bridge::Subscription>,
+    subscription_effort: Option<Effort>,
     idle_cache: Option<std::sync::Arc<IdleCache>>,
     transport: std::sync::Arc<dyn HttpTransport>,
     cooldown_until: Mutex<HashMap<usize, Instant>>,
@@ -338,11 +362,21 @@ impl ProviderChain {
                 crate::security::register_secret(&endpoint.api_key);
             }
         }
-        Self { endpoints, subscription: None, idle_cache: None, transport: t, cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty(), retries: 0 }
+        Self { endpoints, subscription: None, subscription_effort: None, idle_cache: None, transport: t,
+            cooldown_until: Mutex::new(HashMap::new()), profiles: Profiles::empty(), retries: 0 }
     }
     pub fn with_retries(mut self, retries: usize) -> Self { self.retries = retries; self }
     pub fn subscription(backend: crate::bridge::Subscription) -> Self {
         Self { subscription: Some(backend), retries: 0, ..Self::new(vec![]) }
+    }
+    pub(crate) fn subscription_vendor(&self) -> Option<crate::bridge::Vendor> {
+        self.subscription.as_ref().map(|sub| sub.vendor)
+    }
+    /// A profile or tier supplies a default. An explicit effort pin is
+    /// handled separately so the two have different approval semantics.
+    pub fn with_subscription_effort(mut self, effort: Option<Effort>) -> Self {
+        self.subscription_effort = effort;
+        self
     }
     pub fn with_profiles(mut self, profiles: Profiles) -> Self { self.profiles = profiles; self }
     pub fn profiles(&self) -> &Profiles { &self.profiles }
@@ -403,7 +437,8 @@ impl ProviderChain {
         if let Some(sub) = &self.subscription {
             if let Some(observer) = observer { observer(None); }
             if opts.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
-            return sub.complete(msgs, signatures, opts);
+            let effort_override = opts.routed_effort.or(opts.effort_override).or(self.subscription_effort);
+            return sub.complete(msgs, signatures, CompleteOpts { effort_override, ..opts });
         }
         let mut hits = Vec::new();
         let mut last_err: Option<ToolError> = None;
@@ -416,13 +451,17 @@ impl ProviderChain {
             }
             if self.is_cooling(idx) { continue; }
             let prof = self.profiles.resolve(&ep.model);
-            let effort = opts.effort_override.or_else(|| (idx == 0).then_some(opts.routed_effort).flatten()).unwrap_or(prof.default_effort);
+            let (effort, speed) = if idx == 0 {
+                (opts.routed_effort.or(opts.effort_override), opts.routed_speed.or(opts.speed))
+            } else {
+                (opts.effort_override, opts.speed)
+            };
             let thinking_mode = opts.thinking_override.unwrap_or(prof.thinking_mode);
             let caps = ep.caps;
             let wire = CompileOpts {
-                model: ep.model.clone(), effort, thinking_mode,
+                model: ep.model.clone(), effort: effort.unwrap_or(prof.default_effort), thinking_mode,
                 tool_signatures: signatures.to_vec(), max_tokens: opts.max_output_tokens.unwrap_or(8192), caps,
-                speed: opts.speed.unwrap_or_default(),
+                speed: speed.unwrap_or_default(),
             };
             let attempts = if self.retries > 0 && !ep.is_local() && self.endpoints.len() == 1 {
                 1 + self.retries
@@ -454,10 +493,13 @@ impl ProviderChain {
                                     let truncated = crate::ir::is_truncated(ep.kind, &parsed);
                                     let usage = Usage::parse(ep.kind, &parsed);
                                     let estimated_cost = usage.as_ref().and_then(|u| u.estimate_price(&prof));
+                                    let effort = sent_effort(ep.kind, &body);
+                                    let speed = if body["service_tier"] == "priority" { Speed::Fast } else { Speed::Standard };
                                     if let Some((idle, sent)) = cache {
                                         idle.remember(sent, self, body, &parsed, &message);
                                     }
-                                    return Ok(Completion { message, usage, estimated_cost, failover: hits, truncated, model: ep.model.clone() });
+                                    let model = reported_model(&ep.provider, &parsed).unwrap_or_else(|| ep.model.clone());
+                                    return Ok(Completion { message, usage, estimated_cost, failover: hits, truncated, model, effort, speed });
                                 }
                                 _ => {
                                     last_err = Some(ToolError::retry("provider_parse", format!("empty or invalid response from {}", ep.provider)));
@@ -828,6 +870,28 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].status, 429);
         assert!(chain.is_cooling(0));
+    }
+    #[test]
+    fn primary_route_does_not_leak_to_the_answering_fallback() {
+        let mock = std::sync::Arc::new(SeqMock { calls: Mutex::new(vec![]), plan: vec![
+            (429, json!({"error":{"type":"rate_limit_error"}})),
+            (200, json!({"model":"gpt-6-resolved","output":[
+                {"type":"message","content":[{"type":"output_text","text":"ok"}]}
+            ]})),
+        ]});
+        let endpoints = ["primary", "fallback"].map(|name| Endpoint {
+            kind: WireKind::OpenAiResponses, caps: ProviderCapabilities::openai_responses(),
+            ..ep("openai", &format!("https://{name}/v1"), "gpt-6")
+        });
+        let chain = ProviderChain::with_transport(endpoints.into(), mock);
+        let reply = chain.complete(&[Msg::user("work")], &[], CompleteOpts {
+            effort_override: Some(Effort::Low), routed_effort: Some(Effort::High),
+            routed_speed: Some(Speed::Fast), ..Default::default()
+        }).unwrap();
+        assert_eq!(reply.model, "gpt-6-resolved");
+        assert_eq!(reply.effort, Some(Effort::Low));
+        assert_eq!(reply.speed, Speed::Standard);
+        assert_eq!(reply.failover.len(), 1);
     }
     #[test]
     fn single_provider_can_retry_after_a_short_reset() {

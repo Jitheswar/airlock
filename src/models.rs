@@ -1,5 +1,6 @@
 //! Local model choices. Opening a picker never sends credentials to a model-list endpoint.
 use super::{provider, provider_configured, subscription_of_spec, Vault, Vendor};
+use airlock::effort::available as available_efforts;
 use airlock::ir::Effort;
 use airlock::profiles::ModelProfile;
 use airlock::routing::{RoutingPolicy, Tier};
@@ -130,7 +131,7 @@ fn valid_provider_id(id: &str) -> bool {
     subscription_of_spec(id).is_some() || provider::provider_info(id).is_some()
 }
 
-fn valid_model_id(id: &str) -> bool {
+pub(super) fn valid_model_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && !id.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -1157,12 +1158,6 @@ pub fn active(providers: &[String], vault: &Vault) -> Option<(String, String)> {
         }
         .into(),
     ))
-}
-
-fn available_efforts(id: &str, model: &str) -> Vec<Effort> {
-    subscription_of_spec(id)
-        .and_then(|vendor| airlock::catalog::subscription_efforts(vendor, model))
-        .unwrap_or_else(|| airlock::effort::levels(id, model).to_vec())
 }
 
 /// Used for both the initial status label and the subscription CLI arguments.

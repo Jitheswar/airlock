@@ -135,6 +135,7 @@ const CANCELLED: &str = "Turn cancelled. Changes already made are kept.";
 struct Screen {
     response: String,
     meter: Option<ResourceMeter>,
+    reply_model: Option<String>,
     entries: Vec<Entry>,
     input: String,
     cursor: usize,
@@ -296,6 +297,7 @@ impl Screen {
     }
 
     fn begin_turn(&mut self, cancel: airlock::CancellationToken) {
+        self.reply_model = None;
         self.active = Some(ActiveTurn {
             started: Instant::now(),
             cancel,
@@ -338,7 +340,13 @@ impl Screen {
                     self.message("Airlock", text);
                 }
             }
-            Update::Meter(meter) => self.meter = Some(meter),
+            Update::Meter(meter) => {
+                self.reply_model = display_model(&meter.model).map(|id| match meter.effort {
+                    Some(level) => format!("{id} • {}", level.as_str()),
+                    None => id,
+                });
+                self.meter = Some(meter);
+            }
             Update::Tool(label, detail) => self.entries.push(Entry::Tool { label, detail }),
             Update::GoalProgress(status) => self.goal_status = Some(status),
             Update::UsageLimit(limit, reply) => {
@@ -474,7 +482,7 @@ impl Screen {
                         desc.as_str()
                     } else if picker.command == "/access" {
                         if option == "full" {
-                            "No approvals · unrestricted files and network"
+                            "Unrestricted files and network · run limits still apply"
                         } else {
                             "Workspace file tools · host policy"
                         }
@@ -813,7 +821,7 @@ impl Screen {
         if self.full_access {
             status.push_span(Span::styled("FULL ACCESS · ", theme.error));
         }
-        let model = Span::styled(safe(model), theme.bold);
+        let model = Span::styled(safe(self.reply_model.as_deref().unwrap_or(model)), theme.bold);
         let activity_style = if self.stopping() {
             theme.warn
         } else if self.goal_status.is_some() {
@@ -1279,11 +1287,11 @@ fn event_loop(
         .to_owned();
     let mut screen = Screen {
         full_access: cfg.boundary == Boundary::FullAccess,
-        entries: transcript(&store)?,
         workspace_name,
         session_id: store.id.clone(),
         ..Screen::default()
     };
+    screen.load_transcript(&store, &providers)?;
     let (tx, rx) = mpsc::channel();
     let mut worker = None::<std::thread::JoinHandle<()>>;
     let session_cancel = cfg.cancel.clone();
@@ -1450,6 +1458,7 @@ fn event_loop(
                             Ok(_) => {
                                 models::record_connected(vault, &provider);
                                 models::activate_login(&mut providers, &provider);
+                                screen.reply_model = None;
                                 if models::reset_unsupported(&mut cfg, &providers, vault) {
                                     screen.message("Effort", "Reset to auto for this model");
                                 }
@@ -1643,6 +1652,7 @@ fn event_loop(
                                     continue;
                                 }
                                 models::activate_login(&mut providers, spec);
+                                screen.reply_model = None;
                                 if models::reset_unsupported(&mut cfg, &providers, vault) {
                                     screen.message("Effort", "Reset to auto for this model");
                                 }
@@ -1795,6 +1805,7 @@ impl Workspace<'_> {
                 let spec = models::select(arg, self.providers, self.vault)?;
                 models::record_selection(self.vault, &spec);
                 *self.providers = vec![spec];
+                screen.reply_model = None;
                 if models::reset_unsupported(self.cfg, self.providers, self.vault) {
                     screen.message("Effort", "Reset to auto for this model");
                 }
@@ -1809,6 +1820,7 @@ impl Workspace<'_> {
             }
             "/tier" => {
                 self.cfg.set_tier(arg)?;
+                screen.reply_model = None;
                 if let Some(level) = self.cfg.effort {
                     screen.message(
                         "Tier",
@@ -1823,16 +1835,16 @@ impl Workspace<'_> {
             }
             "/effort" => {
                 self.cfg.effort = models::effort(arg, self.providers, self.vault)?;
+                screen.reply_model = None;
                 screen.message("Effort", arg);
             }
             "/resume" if arg.is_empty() => screen.message("Sessions", "No saved sessions"),
             "/resume" => {
                 let id = requested_session(self.root, Some(arg))?;
                 let next = SessionStore::resume(self.root, &id)?;
-                let entries = transcript(&next)?;
+                screen.load_transcript(&next, self.providers)?;
                 *self.store = next;
                 screen.session_id.clone_from(&self.store.id);
-                screen.entries = entries;
                 screen.render_cache.clear();
                 screen.scroll = None;
                 screen.allowed.clear();
@@ -1843,6 +1855,7 @@ impl Workspace<'_> {
                 *self.store = SessionStore::create(self.root)?;
                 screen.session_id.clone_from(&self.store.id);
                 screen.entries.clear();
+                screen.reply_model = None;
                 screen.render_cache.clear();
                 screen.scroll = None;
                 screen.allowed.clear();
@@ -1965,9 +1978,32 @@ impl Workspace<'_> {
     }
 }
 
-fn transcript(store: &SessionStore) -> anyhow::Result<Vec<Entry>> {
-    Ok(store
-        .read_all()?
+fn display_model(id: &str) -> Option<String> {
+    (id != "default" && models::valid_model_id(id) && !id.contains("://"))
+        .then(|| airlock::security::redact(id).into_owned())
+}
+
+impl Screen {
+    fn load_transcript(&mut self, store: &SessionStore, providers: &[String]) -> anyhow::Result<()> {
+        let events = store.read_all()?;
+        // History is display-only. Never use it to select a provider or
+        // override an explicit model choice for the next request.
+        self.reply_model = if subscription_for(providers).is_some()
+            && providers.first().and_then(|s| models::subscription_model(s)).is_none()
+        {
+            events.iter().rev().find(|e| e.kind == "assistant")
+                .and_then(|e| display_model(e.data["model"].as_str()?))
+                .map(|id| format!("{id} (last reply)"))
+        } else {
+            None
+        };
+        self.entries = transcript(events);
+        Ok(())
+    }
+}
+
+fn transcript(events: Vec<airlock::kv::Event>) -> Vec<Entry> {
+    events
         .into_iter()
         .filter_map(|event| match event.kind.as_str() {
             "user" => {
@@ -2050,13 +2086,49 @@ fn transcript(store: &SessionStore) -> anyhow::Result<Vec<Entry>> {
             }
             _ => None,
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn footer_distinguishes_resumed_live_and_explicit_models() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(root.path()).unwrap();
+        store.append("assistant", serde_json::json!({
+            "model": "gpt-6.1-sol", "msg": airlock::ir::Msg::assistant_text("done")
+        })).unwrap();
+        store.append("completed", serde_json::json!({})).unwrap();
+        let mut screen = Screen::default();
+        let mut terminal = Terminal::new(TestBackend::new(96, 12)).unwrap();
+        let mut footer = |screen: &mut Screen, selected| {
+            let frame = terminal.draw(|frame| { screen.draw(frame, selected); }).unwrap();
+            frame.buffer.content.chunks(96).last().unwrap().iter()
+                .map(|c| c.symbol()).collect::<String>()
+        };
+        let default = "Gemini default • auto";
+        screen.load_transcript(&store, &["sub:gemini".into()]).unwrap();
+        let line = footer(&mut screen, default);
+        assert!(line.contains("gpt-6.1-sol (last reply)") && !line.contains("Gemini"), "{line}");
+
+        screen.begin_turn(Default::default());
+        assert!(footer(&mut screen, default).contains(default));
+        screen.update(Update::Meter(ResourceMeter {
+            model: "gemini-4-neon".into(),
+            effort: Some(airlock::ir::Effort::Low),
+            ..Default::default()
+        }));
+        screen.update(Update::Finished(Ok("done".into())));
+        let line = footer(&mut screen, default);
+        assert!(line.contains("gemini-4-neon • low") && !line.contains("last reply"), "{line}");
+        screen.load_transcript(&store, &["sub:codex:gpt-6.2-sol".into()]).unwrap();
+        assert!(footer(&mut screen, "gpt-6.2-sol").contains("gpt-6.2-sol"));
+        assert!(display_model("https://host/key").is_none());
+        assert!(display_model("fake\nlabel").is_none());
+    }
 
     #[test]
     fn paste_is_text_and_cannot_answer_approvals_or_rewinds() {
@@ -2168,7 +2240,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert!(matches!(transcript(&store).unwrap().as_slice(),
+        assert!(matches!(transcript(store.read_all().unwrap()).as_slice(),
             [Entry::Text("Airlock", text)] if text == "Saved response"));
     }
 
@@ -2343,7 +2415,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let loaded = transcript(&store).unwrap();
+        let loaded = transcript(store.read_all().unwrap());
         assert!(matches!(
             loaded.as_slice(),
             [Entry::Text("Goal", start), Entry::Text("Goal", end)]
@@ -2546,7 +2618,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let loaded = transcript(&store).unwrap();
+        let loaded = transcript(store.read_all().unwrap());
         assert_eq!(loaded.len(), 3);
         assert!(matches!(&loaded[0], Entry::Text("Queued steering", t) if t == "check tests too"));
         assert!(matches!(&loaded[1], Entry::Tool { label, detail } if label == "exec (fs.read) · Done" && detail.contains("[DONE] fs.read")));
@@ -2676,7 +2748,7 @@ mod tests {
         let mut providers = vec!["openai".to_owned()];
         let mut store = first;
         let mut screen = Screen {
-            entries: transcript(&store).unwrap(),
+            entries: transcript(store.read_all().unwrap()),
             session_id: store.id.clone(),
             ..Screen::default()
         };

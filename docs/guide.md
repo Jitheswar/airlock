@@ -62,6 +62,8 @@ The TUI `/model` picker opens with a compact shortlist (3–5 flagship, balanced
 
 Open `/effort` to override reasoning effort (`auto`, `low`, `medium`, `high`, `xhigh`, `max`) or `/tier` (`auto`, `workhorse`, `heavy`, `bulk`). Request lower-latency endpoints with `--speed fast` where supported.
 
+The footer shows the selected model and updates when a provider reports the model that answered. If a subscription leaves the choice to its CLI, the footer says `default`. On resume, `(last reply)` identifies the model from session history. That label never changes the provider for the next request.
+
 ## Autonomous goal mode
 
 Run long-horizon, multi-round tasks until verified or until diminishing returns:
@@ -99,11 +101,33 @@ Airlock compacts old tool results and archives older messages locally when appro
 
 When a rate/usage limit occurs in the TUI, press **Space** to arm **Resume after reset** (or type a duration like `30m`, `2h`, `1d` + **Enter** when reset timestamps are omitted) to pause deadlines and retry once automatically on reset.
 
+### Run controls inside `exec(code)`
+
+The model can check a budget and act on it in one script without printing the full report. For example, before a routine read it can reclaim stale output and request less reasoning for the next response.
+
+```js
+const { run } = await tools.harness.status({})
+if (run && run.contextTokens > 0.75 * run.contextWindow) {
+  const { pruned } = await tools.harness.request({ compact: true })
+  text(`Compacted ${pruned} old results`)
+}
+if (run?.efforts.includes("low") && !run.ceilings.pinned) {
+  await tools.harness.request({ effort: "low" })
+}
+```
+
+- `status({})` reports the current boundary, taint, remaining deadline, checkpoint and sandbox limits. The main model also sees the turn, total budgets, context estimate, cache and cost when available, model, supported routing choices and original ceilings. Standalone scripts and subagents see `run: null` and cannot change the parent run.
+- `request({ maxTurns: 8, deadlineMs: 120000 })` sets totals measured from the start of this prompt or goal round. Repeating a request adds no time or turns. Zero milliseconds disables the deadline. After a successful script, pacing lasts for this prompt and `effort` or `speed` applies to the next primary model response, including retries. Fallback providers keep their own settings. A new prompt restores the CLI settings.
+- `compact: true` immediately replaces eligible old tool outputs with recoverable `load("context/t…")` references. The latest plan, recent results and recent failures stay protected. Use `tools.context.list({})` and `tools.context.prune({ turnIds })` for specific results.
+- `await tools.harness.snapshot({})` saves the current session's Git checkpoint before edits. Further calls and automatic snapshots in the same script reuse it. Only the user can rewind.
+
+Rust checks the whole request before applying any field. A longer run, a higher effort than the starting budget, a change to pinned effort or an upgrade to fast speed goes through the existing approval policy, even with full or external access. In the TUI, **Y** approves once, **N** denies, **A** remembers the exact action for this session, and **E** denies and sends steering. The command line respects `--hitl prompt|allow|deny`. Unsupported routes and unknown fields fail validation. Scripts cannot change the boundary, approval policy, sandbox limits or automatic checkpoint protection.
+
 ## Permissions and policy
 
 - **Host boundary (default)**: File tools are workspace-confined (`fs.read`, `fs.write`, `fs.edit`, `fs.list`, `fs.glob`, `fs.grep`, `fs.delete`, `fs.rename`, plus `git.*`) and skip protected paths/symlinks/hardlinks. Offline shell commands use Linux **Bubblewrap (`bwrap`)** with private `/workspace` bind, private `$HOME`, and no network. On **macOS and Windows**, Bubblewrap is absent, so `sh.run` requires `--full-access`, `--boundary external`, or approved network shell commands.
-- **`--full-access` (`/access full`)**: Runs without approvals with full host file and network access for the current process.
-- **`--boundary external`**: Delegates isolation to an outer container/VM and skips internal HITL prompts. Note that CLI `--boundary host --full-access` conflicts explicitly, whereas `AIRLOCK_BOUNDARY=host` in your shell env is overridden cleanly by `--full-access`.
+- **`--full-access` (`/access full`)** grants full host file and network access for the current process and skips workspace approvals.
+- **`--boundary external`** delegates isolation to an outer container/VM and skips workspace approvals. CLI `--boundary host --full-access` conflicts explicitly, whereas `AIRLOCK_BOUNDARY=host` in your shell env is overridden by `--full-access`.
 
 ### Trust and repo configuration
 

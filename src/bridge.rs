@@ -5,7 +5,7 @@ mod gemini;
 mod limits;
 
 use crate::ir::{self, Block, Msg, Role, WireKind};
-use crate::provider::{CompleteOpts, Completion, Usage};
+use crate::provider::{reported_model, CompleteOpts, Completion, Usage};
 use crate::{TResult, ToolError};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -432,6 +432,7 @@ impl Vendor {
         let event = |line: &str| serde_json::from_str::<Value>(line).map_err(|_| invalid());
         let mut lines = output.lines().rev().filter(|line| !line.trim().is_empty());
         let last = event(lines.next().ok_or_else(invalid)?)?;
+        let mut model = None;
         let action;
         let (action, usage) = match self {
             Self::Claude => {
@@ -443,6 +444,7 @@ impl Vendor {
                 {
                     return Err(invalid());
                 }
+                model = reported_model(self.id(), &last);
                 for line in lines {
                     let prior = event(line)?;
                     if prior["type"] == "result" {
@@ -451,6 +453,13 @@ impl Vendor {
                     if claude_native_tool(&prior) {
                         return Err(native());
                     }
+                    if model.is_none() {
+                        model = match prior["type"].as_str() {
+                            Some("assistant") => reported_model(self.id(), &prior["message"]),
+                            Some("system") if prior["subtype"] == "init" => reported_model(self.id(), &prior),
+                            _ => None,
+                        };
+                    }
                 }
                 (
                     &last["structured_output"],
@@ -458,10 +467,15 @@ impl Vendor {
                 )
             }
             Self::Codex if last["type"] == "turn.completed" => {
+                model = reported_model(self.id(), &last);
                 let mut message = None;
                 for line in lines {
                     let prior = event(line)?;
                     match prior["type"].as_str() {
+                        Some("turn.started") if model.is_none() => {
+                            model = reported_model(self.id(), &prior);
+                            continue;
+                        }
                         Some("turn.completed" | "turn.failed") => return Err(invalid()),
                         Some("item.started" | "item.updated" | "item.completed") => {}
                         _ => continue,
@@ -496,7 +510,9 @@ impl Vendor {
             estimated_cost: None,
             failover: vec![],
             truncated: false,
-            model: String::new(),
+            model: model.unwrap_or_default(),
+            effort: None,
+            speed: Default::default(),
         })
     }
 }
@@ -558,13 +574,12 @@ impl Subscription {
             }
         }
         cmd.stdin(stdin);
-        if let Some(model) = &self.model {
-            if self.vendor == Vendor::Gemini {
-                cmd.arg("--model")
-                    .arg(gemini::model_id(model, opts.effort_override));
-            } else {
-                cmd.args(["--model", model]);
-            }
+        let selected = self.model.as_ref().map(|model| match self.vendor {
+            Vendor::Gemini => gemini::model_id(model, opts.effort_override),
+            _ => model.clone(),
+        });
+        if let Some(model) = &selected {
+            cmd.args(["--model", model]);
         }
         if let Some(level) = opts.effort_override {
             match self.vendor {
@@ -598,8 +613,9 @@ impl Subscription {
             match self.vendor.parse(&out.stdout) {
                 Ok(mut response) => {
                     if response.model.is_empty() {
-                        response.model = self.model.clone().unwrap_or_default();
+                        response.model = selected.unwrap_or_default();
                     }
+                    response.effort = opts.effort_override;
                     return Ok(response);
                 }
                 Err(error) => Some(error),
@@ -642,20 +658,23 @@ mod tests {
     #[test]
     fn parse_terminal_events_and_usage_from_subscription_streams() {
         let codex = r#"{"type":"thread.started"}
-{"type":"turn.started"}
+{"type":"turn.started","model":"gpt-6.1-sol"}
 {"type":"item.completed","item":{"type":"agent_message","text":"{\"action\":\"reply\",\"content\":\"done\"}"}}
 {"type":"turn.completed","usage":{"input_tokens":15,"cached_input_tokens":10,"output_tokens":5}}"#;
         let response = Vendor::Codex.parse(codex).unwrap();
+        assert_eq!(response.model, "gpt-6.1-sol");
         assert_eq!(response.message.text_only(), "done");
         assert_eq!(response.usage.unwrap().cached_tokens, Some(10));
         assert!(Vendor::Codex.parse(codex.lines().nth(2).unwrap()).is_err());
         assert!(Vendor::Codex
             .parse(&codex.replace("turn.completed", "turn.failed"))
             .is_err());
-        let claude = r#"{"type":"system"}
+        let claude = r#"{"type":"system","subtype":"init","model":"opus"}
+{"type":"assistant","message":{"model":"claude-opus-4-7"}}
 {"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}
 {"type":"result","is_error":false,"structured_output":{"action":"reply","content":"done"},"usage":{"input_tokens":12,"output_tokens":9}}"#;
         let response = Vendor::Claude.parse(claude).unwrap();
+        assert_eq!(response.model, "claude-opus-4-7");
         assert_eq!(response.usage.unwrap().input_tokens, 12);
         assert!(Vendor::Claude
             .parse(&claude.replace("false", "true"))

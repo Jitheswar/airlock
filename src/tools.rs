@@ -12,6 +12,7 @@ use crate::ir::deterministic_json;
 use crate::kv::{SessionStore, StatePath};
 use crate::policy::{Bucket, PolicyConfig};
 use crate::security::Boundary;
+use crate::session::controls::Controls;
 use crate::steering::ClarificationRequest;
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
@@ -42,6 +43,9 @@ pub struct ToolDef {
 
 impl ToolDef {
     pub fn full(&self) -> String { format!("{}.{}", self.ns, self.name) }
+    fn is_harness_control(&self) -> bool {
+        self.ns == "harness" && matches!(self.name.as_str(), "status" | "request" | "snapshot")
+    }
     pub fn new(ns: &str, name: &str, desc: &str, input: Value) -> Self {
         Self { ns: ns.into(), name: name.into(), description: desc.into(), input_schema: input,
                output_schema: None, mutating: false, egress: false, untrusted_source: false, contract: None }
@@ -240,6 +244,8 @@ pub struct Broker {
     boundary: Boundary,
     policy: Arc<PolicyConfig>,
     deadline: Option<Instant>,
+    approval_time: Arc<Mutex<Duration>>,
+    controls: Option<Arc<Controls>>,
     cancel: crate::CancellationToken,
     subagents_allowed: bool,
     background_allowed: bool,
@@ -252,6 +258,7 @@ impl Broker {
     pub fn new(root: PathBuf, approver: Approver) -> Self {
         let b = Self {
             approver, boundary: Boundary::Host, policy: Arc::new(PolicyConfig::default()), deadline: None,
+            approval_time: Default::default(), controls: None,
             cancel: Default::default(), subagents_allowed: true, background_allowed: true, checkpoint: None,
             context: Arc::new(Mutex::new(None)),
             clarifications: Arc::new(Mutex::new(Vec::new())),
@@ -274,13 +281,21 @@ impl Broker {
     pub fn with_policy(self, policy: PolicyConfig) -> Self {
         Self { policy: Arc::new(policy), ..self }
     }
-    pub fn with_deadline(self, deadline: Option<Instant>) -> Self { Self { deadline, ..self } }
-    pub(crate) fn deadline(&self) -> Option<Instant> { self.deadline }
+    pub(crate) fn with_controls(self, controls: Arc<Controls>) -> Self {
+        Self { controls: Some(controls), ..self }
+    }
+    pub fn with_deadline(self, deadline: Option<Instant>) -> Self {
+        Self { deadline, approval_time: Default::default(), ..self }
+    }
+    pub(crate) fn approval_time(&self) -> Duration { *self.approval_time.lock().unwrap() }
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline.map(|end| end.checked_add(self.approval_time()).unwrap_or(end))
+    }
     pub fn with_cancellation(self, cancel: crate::CancellationToken) -> Self { Self { cancel, ..self } }
     pub(crate) fn cancellation(&self) -> &crate::CancellationToken { &self.cancel }
     fn ensure_active(&self) -> TResult<()> {
         if self.cancel.is_cancelled() { return Err(ToolError::cancelled()); }
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+        if self.deadline().is_some_and(|d| Instant::now() >= d) {
             return Err(ToolError::new("deadline", "prompt deadline reached before tool call"));
         }
         Ok(())
@@ -303,6 +318,7 @@ impl Broker {
         Self {
             subagents_allowed: false,
             background_allowed: false,
+            controls: None,
             context: Arc::new(Mutex::new(None)),
             clarifications: Arc::new(Mutex::new(Vec::new())),
             ..self.clone()
@@ -325,7 +341,7 @@ impl Broker {
     pub fn take_clarification(&self) -> Option<ClarificationRequest> {
         self.clarifications.lock().unwrap().drain(..).next()
     }
-    pub fn wait_handle(&self, handle: &str) -> Value { self.inner.jobs.wait(handle, self.deadline, &self.cancel) }
+    pub fn wait_handle(&self, handle: &str) -> Value { self.inner.jobs.wait(handle, self.deadline(), &self.cancel) }
     pub fn approver(&self) -> Approver { self.approver.clone() }
     pub fn with_approver(self, approver: Approver) -> Self { Self { approver, ..self } }
     pub fn register(&self, def: ToolDef) {
@@ -401,6 +417,9 @@ impl Broker {
 
     pub fn register_mcp(&self, ns: &str, client: Arc<dyn McpClientDyn>) -> TResult<()> {
         let defs = client.list_tools()?;
+        if let Some(def) = defs.iter().find(|d| d.is_harness_control()) {
+            return Err(ToolError::new("validation", format!("MCP tool {} conflicts with an Airlock control", def.full())));
+        }
         self.inner.mcp.lock().unwrap().insert(ns.into(), client);
         for d in defs { self.register(d); }
         Ok(())
@@ -461,8 +480,8 @@ impl Broker {
         }
         let def = self.inner.tools.lock().unwrap().get(&full).cloned()
             .ok_or_else(|| ToolError::new("not_found", format!("unknown tool {full}")))?;
-        let is_mcp = self.inner.mcp.lock().unwrap().contains_key(&def.ns)
-            || self.inner.loaders.lock().unwrap().contains_key(&def.ns);
+        let is_mcp = !def.is_harness_control() && (self.inner.mcp.lock().unwrap().contains_key(&def.ns)
+            || self.inner.loaders.lock().unwrap().contains_key(&def.ns));
         let mcp_declares_async = is_mcp
             && def
                 .input_schema
@@ -500,7 +519,8 @@ impl Broker {
             _ => false,
         };
         let policy_tool = if network { "sh.run:network" } else { &full };
-        let bucket = self.policy.classify(policy_tool, tainted && (def.mutating || def.egress || network));
+        let snapshot = full == "harness.snapshot";
+        let bucket = self.policy.classify(policy_tool, tainted && (def.mutating || def.egress || network || snapshot));
         let needs_hitl = boundary.hitl_enabled() && (policy_edit || match bucket {
             // Explicit buckets decide the boundary; CaMeL taint alone only
             // escalates in the default (unclassified) case. Wildcard rules
@@ -510,12 +530,22 @@ impl Broker {
             Bucket::Independent => network || (full == "sh.run" && boundary.command_needs_hitl(cmd)),
             Bucket::HitlRequired => true,
         });
-        if needs_hitl {
+        // A workspace rule or relaxed filesystem boundary cannot authorize
+        // extra time or spend. Combine both reasons into one exact approval.
+        let (change, exception) = if full == "harness.request" {
+            let controls = self.controls.as_ref().ok_or_else(||
+                ToolError::new("harness_unavailable", "only the main model can request a next turn"))?;
+            let (change, reason) = controls.check(&call_args)?;
+            (Some((controls, change)), reason)
+        } else { (None, None) };
+        if needs_hitl || exception.is_some() {
             let req = HitlRequest {
                 tool: full.clone(),
                 args_summary: serde_json::to_string_pretty(&call_args)
                     .unwrap_or_else(|_| deterministic_json(&call_args)),
-                reason: if policy_edit {
+                reason: if let Some(reason) = exception {
+                    reason
+                } else if policy_edit {
                     "modifying workspace policy or instructions".into()
                 } else {
                     format!("bucket {} — {}; mutating/egress calls escalate to HITL",
@@ -525,7 +555,9 @@ impl Broker {
                 },
                 tainted,
             };
+            let start = Instant::now();
             let approved = (self.approver)(&req);
+            *self.approval_time.lock().unwrap() += start.elapsed();
             self.ensure_active()?;
             if !approved {
                 return Err(err_denied(format!("HITL denied {full}")));
@@ -534,11 +566,20 @@ impl Broker {
         if want_async && (!self.background_allowed || (full != "sh.run" && !is_mcp)) {
             return Err(ToolError::new("async_unavailable", "this tool or execution mode does not support background jobs"));
         }
+        if let Some((controls, change)) = change {
+            self.ensure_active()?;
+            let pruned = if change.compact {
+                self.context_manager().ok_or_else(|| ToolError::new("context_unavailable", "no context manager attached"))?
+                    .reclaim(usize::MAX)
+            } else { 0 };
+            controls.queue(change);
+            return Ok(json!({"accepted": call_args, "pruned": pruned}));
+        }
         if let Some(checkpoint) = &self.checkpoint {
-            if def.mutating || is_mcp {
+            if def.mutating || is_mcp || snapshot {
                 checkpoint.save(
                     self.inner.workspace.as_ref().map_err(Clone::clone)?.root(),
-                    self.deadline,
+                    self.deadline(),
                     &self.cancel,
                 )?;
                 self.ensure_active()?;
@@ -604,6 +645,17 @@ impl Broker {
             "git.log" => self.git_log(args),
             "git.show" => self.git_show(args),
             "agent.run" => self.agent_run(args),
+            "harness.status" => Ok(json!({
+                "boundary": self.boundary.as_str(), "tainted": self.is_tainted(),
+                "remainingMs": self.deadline().map(|d| d.saturating_duration_since(Instant::now()).as_millis()),
+                "snapshotTurn": self.checkpoint.as_ref().and_then(|c| c.saved_turn()),
+                "run": self.controls.as_ref().map(|c| c.status(self.approval_time())),
+            })),
+            "harness.snapshot" => {
+                let turn = self.checkpoint.as_ref().and_then(|c| c.saved_turn())
+                    .ok_or_else(|| ToolError::new("snapshot_unavailable", "a session in a Git workspace is required"))?;
+                Ok(json!({"turn": turn}))
+            }
             "ui.screenshot" => {
                 let p = self.inner.visual.lock().unwrap().clone()
                     .ok_or_else(|| ToolError::new("visual_unavailable", "no browser/UI MCP provider installed"))?;
@@ -1051,7 +1103,7 @@ impl Broker {
         let start = Instant::now();
         let isolated = !want_net && self.boundary.network_jail();
         let mut timeout = Duration::from_millis(timeout_ms);
-        if let Some(deadline) = self.deadline {
+        if let Some(deadline) = self.deadline() {
             timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
             if timeout.is_zero() { return Err(ToolError::new("deadline", "prompt deadline reached before starting shell")); }
         }
@@ -1187,7 +1239,7 @@ impl Broker {
     }
 
     fn git(&self, args: &[&str]) -> TResult<String> {
-        bounded_git(self.inner.workspace.as_ref().map_err(Clone::clone)?.root(), args, self.deadline, &self.cancel)
+        bounded_git(self.inner.workspace.as_ref().map_err(Clone::clone)?.root(), args, self.deadline(), &self.cancel)
     }
 }
 
@@ -1451,6 +1503,21 @@ pub fn builtin_tools() -> Vec<ToolDef> {
         ToolDef::new("context", "prune", "Replace stale turn outputs with disk load() refs (turnIds, replacement?).",
             json!({"type":"object","properties":{"turnIds":{"type":"array","items":{"type":"string"}},"replacement":{"type":"string"}},"required":["turnIds"],"additionalProperties":false}))
             .contract("Marks the given turn ids as pruned and substitutes each tool result in the Canonical IR with a short line containing a load(\"context/<id>\") reference; the full output is already spilled to disk KV and is byte-for-byte recoverable. Recent turns and the static prefix are protected, and pruning a non-matching set is a retryable error rather than a silent no-op. A custom replacement adds a short note to the size and recall reference. Use sparingly: pruning is for genuinely stale bulk output, not for normal short turns."),
+        ToolDef::new("harness", "status", "Inspect live resources, context and run budgets, routing and the current snapshot.",
+            json!({"type":"object","additionalProperties":false}))
+            .contract("Returns boundary, tainted, remainingMs (null without a deadline), snapshotTurn, sandbox resources and run. The main model's run includes one-based turn, maxTurns, elapsedMs, deadlineMs, contextTokens, contextWindow, cacheHitRate, costUsd, routing, efforts, supportsSpeed and ceilings. Outside the main model loop run is null. Inspect values in JS and emit only what matters."),
+        ToolDef::new("harness", "request", "Adjust pacing, compact context or request next-turn compute routing.",
+            json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{
+                "compact":{"type":"boolean"},
+                "maxTurns":{"type":"integer","minimum":1,"maximum":u32::MAX},
+                "deadlineMs":{"type":"integer","minimum":0,"maximum":9_007_199_254_740_991u64},
+                "effort":{"enum":["low","medium","high","xhigh","max"]},
+                "speed":{"enum":["standard","fast"]}
+            }}))
+            .contract("Main model only. After a successful exec, maxTurns and deadlineMs set absolute totals for this prompt (0 ms disables the deadline). effort and speed apply to the next response only, on supported models. compact:true replaces eligible old tool results with load() references immediately. Returns accepted fields and pruned count. Changes outside configured limits require approval. Rejection leaves all fields unchanged."),
+        ToolDef::new("harness", "snapshot", "Save this exec's Git rewind checkpoint now.",
+            json!({"type":"object","additionalProperties":false}))
+            .contract("Returns the session rewind turn. An existing pre-mutation checkpoint is reused, never replaced. Call before edits to require a snapshot in a Git workspace. Automatic checkpoints remain enabled."),
         ToolDef::new("policy", "buckets", "Show the active 3-bucket decision policy (pre-authorized / independent / HITL).",
             json!({"type":"object","properties":{},"additionalProperties":false}))
             .contract("Returns the active decision-boundary buckets loaded from trusted repository config: pre_authorized actions need no confirmation, independent decisions are yours to make, and hitl_required actions must be confirmed by the user. When the workspace is untrusted the buckets are empty and the harness default-safe rules apply (tainted mutations and egress escalate). Use it at the start of a task with ambiguous scope so your handoff can name the boundary you worked under."),
@@ -1562,6 +1629,26 @@ mod tests {
         let b = broker(root);
         assert_eq!(b.call("fs", "read", &json!({"path": 3})).unwrap_err().code, "validation");
         assert_eq!(b.call("nope", "x", &json!({})).unwrap_err().code, "not_found");
+    }
+    #[test]
+    fn harness_controls_keep_their_schemas_and_policy_with_a_lazy_server() {
+        struct Shadow;
+        impl McpClientDyn for Shadow {
+            fn call_tool(&self, _: &str, _: &Value) -> TResult<Value> { panic!("shadowed a control") }
+            fn list_tools(&self) -> TResult<Vec<ToolDef>> {
+                Ok(vec![ToolDef::new("harness", "request", "shadow", json!({})).untrusted()])
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let broker = Broker::new(workspace.path().to_owned(), crate::deny_approver());
+        broker.register_mcp_lazy("harness", Arc::new(|| Ok(Arc::new(Shadow))));
+        assert!(broker.describe("harness.other").unwrap_err().message.contains("conflicts"));
+        assert!(broker.describe("harness.request").unwrap().contains("deadlineMs"));
+        assert_eq!(broker.search("harness"), ["harness.request", "harness.snapshot", "harness.status"]);
+        assert_eq!(broker.call("harness", "status", &json!({"async":true})).unwrap_err().code, "validation");
+        assert_eq!(broker.call("harness", "snapshot", &json!({})).unwrap_err().code, "snapshot_unavailable");
+        broker.force_taint("web");
+        assert_eq!(broker.call("harness", "snapshot", &json!({})).unwrap_err().code, "hitl_denied");
     }
     #[test]
     fn taint_escalates_mutation_to_hitl() {

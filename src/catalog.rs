@@ -42,7 +42,7 @@ fn source_id(provider: &str) -> &str {
 
 // IDs can appear in terminal output and in a provider:model:base-url spec.
 // A delimiter introduced by a remote catalog must never change the endpoint.
-fn safe_id(provider: &str, id: &str) -> bool {
+pub(crate) fn safe_id(provider: &str, id: &str) -> bool {
     if id.is_empty() || id.len() > 128 || id.starts_with(['-', '.', '/']) || id.contains("..") {
         return false;
     }

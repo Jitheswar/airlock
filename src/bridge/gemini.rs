@@ -1,7 +1,7 @@
 //! Google Antigravity's headless JSON protocol. Keep global agents, hooks,
 //! tools and MCP servers out of the Airlock-specific CLI profile.
 use super::{io_error, parse_action, INSTRUCTIONS, SCHEMA};
-use crate::provider::{Completion, Usage, Vault};
+use crate::provider::{reported_model, Completion, Usage, Vault};
 use crate::{TResult, ToolError};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -90,13 +90,16 @@ pub(super) fn write_input(mut writer: impl Write, transcript: &str) -> std::io::
 pub(super) fn parse(output: &str) -> TResult<Completion> {
     let invalid = || ToolError::new("provider_parse", "expected one successful Gemini result");
     let mut result = None;
+    let mut model = None;
     for line in output.lines().filter(|line| !line.trim().is_empty()) {
         let event: Value = serde_json::from_str(line).map_err(|_| invalid())?;
         if result.is_some() {
             return Err(invalid());
         }
         match event["event"].as_str() {
-            Some("init") if event["init"]["permission_mode"] != "always-proceed" => {}
+            Some("init") if event["init"]["permission_mode"] != "always-proceed" => {
+                model = reported_model("gemini", &event["init"]);
+            }
             Some("step_update") => {
                 let step = &event["step_update"];
                 if step["step_type"] == "tool" || !step["subagent_info"].is_null() {
@@ -114,7 +117,9 @@ pub(super) fn parse(output: &str) -> TResult<Completion> {
                     estimated_cost: None,
                     failover: vec![],
                     truncated: false,
-                    model: String::new(),
+                    model: reported_model("gemini", msg).or_else(|| model.take()).unwrap_or_default(),
+                    effort: None,
+                    speed: Default::default(),
                 });
             }
             _ => return Err(invalid()),
@@ -141,6 +146,15 @@ fn usage(data: &Value) -> Option<Usage> {
 mod tests {
     use super::*;
     const RESULT: &str = r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"action":"reply","content":"ok"},"usage":{"input_tokens":120,"cache_read_tokens":36,"output_tokens":20,"thinking_tokens":50}}}"#;
+
+    #[test]
+    fn only_use_model_ids_from_provider_metadata() {
+        let stream = |id| format!(r#"{{"event":"init","init":{{"model":"{id}"}}}}
+{RESULT}"#);
+        assert_eq!(parse(&stream("gemini-4-neon")).unwrap().model, "gemini-4-neon");
+        assert!(parse(&stream("https://host/key")).unwrap().model.is_empty());
+        assert!(parse(RESULT).unwrap().model.is_empty());
+    }
 
     #[test]
     fn effort_and_explicit_variants_never_conflict() {

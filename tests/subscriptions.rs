@@ -239,6 +239,54 @@ exit 42
 
 #[cfg(unix)]
 #[test]
+fn subscription_harness_changes_one_invocation_and_keeps_vendor_defaults() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = root.join("codex");
+    std::fs::write(&cli, r#"#!/bin/sh
+if [ "$*" = "login status" ]; then echo 'Logged in using ChatGPT'; exit 0; fi
+cat >/dev/null
+case "$(cat "$TRACE")" in
+  '') printf '%s\n' '{"action":"exec","content":"await tools.harness.request({effort:\"low\"})"}' ;;
+  default|high) echo '{"action":"exec","content":"text((await tools.harness.status({})).run.effort)"}' ;;
+  *) echo '{"action":"reply","content":"done"}' ;;
+esac
+case "$*" in
+  *'model_reasoning_effort="low"'*) echo low ;;
+  *'model_reasoning_effort="high"'*) echo high ;;
+  *'model_reasoning_effort='*) echo unexpected ;;
+  *) echo default ;;
+esac >> "$TRACE"
+"#).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let trace = root.join("calls");
+    let path = std::env::join_paths([root, std::path::Path::new("/bin")]).unwrap();
+    for (session, flags, initial, second) in [
+        ("auto", vec![], "default", "low"),
+        ("tier", vec!["--tier", "heavy"], "high", "low"),
+        ("pin", vec!["--effort", "high"], "high", "high"),
+    ] {
+        std::fs::write(&trace, "").unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_airlock"))
+            .current_dir(root)
+            .env("PATH", &path)
+            .env("XDG_CONFIG_HOME", root)
+            .env("CODEX_HOME", root)
+            .env("TRACE", &trace)
+            .env_remove("AIRLOCK_TIER")
+            .args(flags)
+            .args(["--provider", "sub:codex", "--hitl", "deny", "run", "test", "--session", session])
+            .output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&trace).unwrap(), format!("{initial}\n{second}\n{initial}\n"), "{session}");
+        let store = airlock::kv::SessionStore::resume(root, session).unwrap();
+        assert_eq!(store.kv().get("context/t1").unwrap()["texts"][0], second);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn codex_uses_chatgpt_and_an_isolated_read_only_session() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();

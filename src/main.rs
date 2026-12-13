@@ -58,7 +58,7 @@ struct Cli {
     /// Use host policy or delegate isolation to an external container [env: AIRLOCK_BOUNDARY=]
     #[arg(long, global = true, value_name = "host|external", value_parser = parse_boundary)]
     boundary: Option<Boundary>,
-    /// Run commands as you with full file and network access and no approvals
+    /// Run commands as you with unrestricted files and network, skipping workspace approvals
     #[arg(long, global = true, conflicts_with = "boundary")]
     full_access: bool,
     /// Override the model tier (heavy, workhorse, bulk)
@@ -569,7 +569,7 @@ struct RunConfig {
     mcp_servers: std::collections::BTreeMap<String, airlock::mcp::McpServerConfig>,
 }
 
-const FULL_ACCESS_NOTICE: &str = "FULL ACCESS · commands run as you, with unrestricted files and network, without approvals";
+const FULL_ACCESS_NOTICE: &str = "FULL ACCESS · unrestricted files and network, no workspace approvals · run limits still apply";
 
 impl RunConfig {
     fn set_tier(&mut self, mode: &str) -> anyhow::Result<()> {
@@ -1088,17 +1088,16 @@ fn build_runner(root: &Path, cfg: &RunConfig, store: SessionStore, providers: &[
     let routing = airlock::routing::RoutingPolicy::for_profile(
         profile.prompt_profile, profile.default_effort, caps.may_switch_effort(), cfg.tier, cfg.speed,
     );
-    let effort = cfg.effort.or_else(|| {
-        let vendor = subscription?;
+    let subscription_effort = subscription.and_then(|vendor| {
         models::automatic_effort(&format!("sub:{}", vendor.id()), &profile, cfg.tier)
     });
     let steering = store.steering();
     Ok(Runner {
-        root: root.to_path_buf(), store, broker, chain,
+        root: root.to_path_buf(), store, broker, chain: chain.with_subscription_effort(subscription_effort),
         limits: SandboxLimits::default(), max_turns,
         deadline_ms: cfg.deadline_ms,
         ablation: airlock::profiles::Ablation {
-            effort,
+            effort: cfg.effort,
             // A deliberate pin overrides a profile that disabled thinking.
             thinking_mode: cfg.effort.map(|_| airlock::ir::ThinkingMode::Adaptive),
             ..Default::default()

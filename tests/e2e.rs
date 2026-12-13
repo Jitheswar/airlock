@@ -172,6 +172,49 @@ fn resource_meter_in_cli_exec_result() {
 }
 
 #[test]
+fn harness_status_and_manual_checkpoint_share_the_real_exec_limits_and_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(root).status().unwrap().success());
+    std::fs::write(root.join("file"), "before").unwrap();
+    let exec = |code: &str| {
+        let out = airlock_cli(root).args(["--hitl","deny","exec",code,"--session","checkpoint"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let result = exec(r#"
+        const s = await tools.harness.status({});
+        text(JSON.stringify(s));
+        try { await tools.harness.request({maxTurns:99}); } catch(e) { text(e.code); }
+        tools.harness.snapshot({});
+        image("AQID", "image/png");
+        text(JSON.stringify((await tools.harness.status({})).sandbox));
+    "#);
+    let s: Value = serde_json::from_str(result["texts"][0].as_str().unwrap()).unwrap();
+    let after: Value = serde_json::from_str(result["texts"][2].as_str().unwrap()).unwrap();
+    assert_eq!(s["boundary"], "host");
+    assert!(s["run"].is_null() && s["snapshotTurn"].is_null());
+    assert_eq!(s["sandbox"]["heapLimitBytes"], airlock::sandbox::SandboxLimits::default().heap_bytes);
+    for key in ["hostCallsLeft", "hostBytesLeft", "replyBytesLeft", "textBytesLeft", "mediaBytesLeft", "mediaItemsLeft"] {
+        assert!(after[key].as_u64().unwrap() < s["sandbox"][key].as_u64().unwrap(), "{key}");
+    }
+    assert_eq!(result["texts"][1], "harness_unavailable");
+    let store = airlock::kv::SessionStore::open(root, "checkpoint").unwrap();
+    assert!(store.snapshots().unwrap().is_empty());
+    let result = exec(r#"
+        text((await tools.harness.snapshot({})).turn);
+        text((await tools.harness.status({})).snapshotTurn);
+        await tools.fs.write({path:'file',content:'after'});
+        text((await tools.harness.snapshot({})).turn);
+    "#);
+    assert_eq!(result["texts"], json!(["0","0","0"]));
+    assert_eq!(result["done"], json!(["fs.write"]));
+    assert_eq!(store.read_all().unwrap().iter().filter(|e| e.kind == "snapshot").count(), 1);
+    airlock::session::git_rewind(root, &store, 0).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("file")).unwrap(), "before");
+}
+
+#[test]
 fn external_boundary_skips_internal_hitl() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();
@@ -664,6 +707,56 @@ fn provider_errors_keep_instructions_and_never_echo_the_response() {
         assert_eq!(events.last().unwrap().data["retryable"], matches!(id, "transient" | "billing"));
     }
     server.join().unwrap();
+}
+
+#[test]
+fn harness_exception_uses_one_cli_approval_and_one_native_route() {
+    let root = tempfile::tempdir().unwrap();
+    let mut prefix = Value::Null;
+    let (addr, server) = http_fixture(3, move |step, req| {
+        assert_eq!(req.body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(req.body["tools"][0]["name"], "exec");
+        if step == 0 {
+            prefix = req.body["instructions"].clone();
+            assert!(prefix.as_str().unwrap().contains("tools.harness.request"));
+        }
+        assert_eq!(req.body["instructions"], prefix);
+        assert_eq!(req.body["reasoning"]["effort"], ["low","xhigh","low"][step]);
+        assert_eq!(req.body.get("service_tier").and_then(Value::as_str), (step == 1).then_some("priority"));
+        let output = if step == 2 {
+            json!({"type":"message","content":[{"type":"output_text","text":"finished"}]})
+        } else {
+            let code = if step == 0 {
+                "await tools.harness.request({maxTurns:3,deadlineMs:90000,effort:'xhigh',speed:'fast'})"
+            } else {
+                "text(JSON.stringify((await tools.harness.status({})).run))"
+            };
+            json!({"type":"function_call","call_id":format!("call{step}"),"name":"exec","arguments":json!({"code":code}).to_string()})
+        };
+        (200, "application/json", json!({"status":"completed","output":[output]}).to_string())
+    });
+    let spec = format!("openai:gpt-6-fixture:http://{addr}/v1");
+    let mut child = airlock_cli(root.path())
+        .args(["--provider",&spec,"--effort","low","--speed","standard","--deadline-secs","60",
+            "--hitl","prompt","run","control","--session","approve","--max-turns","1"])
+        .env("OPENAI_API_KEY","fixture-token")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let result = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "finished");
+    let prompt = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(prompt.matches("[HITL] harness.request").count(), 1, "{prompt}");
+    assert!(prompt.contains("90000") && prompt.contains("xhigh") && prompt.contains("fast"));
+    let store = airlock::kv::SessionStore::open(root.path(), "approve").unwrap();
+    let result = store.kv().get("context/t1").unwrap();
+    let run: Value = serde_json::from_str(result["texts"][0].as_str().unwrap()).unwrap();
+    assert_eq!(run["deadlineMs"], 90000);
+    assert_eq!(run["ceilings"]["deadlineMs"], 60000);
+    assert_eq!(run["ceilings"]["maxTurns"], 1);
+    assert_eq!(run["effort"], "xhigh");
+    assert_eq!(run["speed"], "fast");
 }
 
 #[test]
