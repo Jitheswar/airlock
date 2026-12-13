@@ -511,6 +511,9 @@ pub(super) fn run(
                             if let Ok(profiles) = airlock::profiles::load_profiles_gated(root, s.is_trusted(root)) {
                                 cfg.profiles = profiles;
                             }
+                            if let Ok(mcp_servers) = airlock::mcp::load_mcp_servers(root, s.is_trusted(root)) {
+                                cfg.mcp_servers = mcp_servers;
+                            }
                             outln!(
                                 "{} trusted {} — repo-local config loaded\n{}",
                                 paint("32", "✓"),
@@ -535,6 +538,9 @@ pub(super) fn run(
                             }
                             if let Ok(profiles) = airlock::profiles::load_profiles_gated(root, s.is_trusted(root)) {
                                 cfg.profiles = profiles;
+                            }
+                            if let Ok(mcp_servers) = airlock::mcp::load_mcp_servers(root, s.is_trusted(root)) {
+                                cfg.mcp_servers = mcp_servers;
                             }
                             outln!("untrusted {}\n{}", target.display(), s.render());
                         }

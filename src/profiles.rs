@@ -293,7 +293,7 @@ fn read_models(table: &toml::Table, model: &str, profiles: &mut Profiles) -> Res
     Ok(())
 }
 
-fn config_paths(root: &Path, trusted: bool) -> Vec<(PathBuf, bool)> {
+pub(crate) fn config_paths(root: &Path, trusted: bool) -> Vec<(PathBuf, bool)> {
     let mut paths = vec![(crate::provider::Vault::default_dir().join("config.toml"), false)];
     if trusted {
         paths.push((root.join(".harness.toml"), false));

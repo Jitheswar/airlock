@@ -1749,11 +1749,15 @@ impl Workspace<'_> {
                     }
                 };
                 let trusted = TrustState::trust(&target)?;
+                let is_trusted = trusted.is_trusted(self.root);
                 let policy = airlock::policy::load_policy(self.root, &trusted)?;
-                let profiles = airlock::profiles::load_profiles_gated(self.root, true)
+                let profiles = airlock::profiles::load_profiles_gated(self.root, is_trusted)
+                    .map_err(anyhow::Error::msg)?;
+                let mcp_servers = airlock::mcp::load_mcp_servers(self.root, is_trusted)
                     .map_err(anyhow::Error::msg)?;
                 self.cfg.policy = policy;
                 self.cfg.profiles = profiles;
+                self.cfg.mcp_servers = mcp_servers;
                 screen.message("Trusted workspace", target.display().to_string());
             }
             "/login" => {

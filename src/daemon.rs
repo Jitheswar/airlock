@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::fs;
 use std::io::{self, Read as _};
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct Conn {
@@ -60,6 +61,15 @@ pub fn conn_approver() -> crate::tools::Approver {
 }
 
 const MAX_REQUEST: u64 = 1024 * 1024;
+const MAX_REPLY: u64 = 16 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+const MAX_BROKERS: usize = 32;
+const IDLE_SHUTDOWN: Duration = Duration::from_secs(1800);
+
+pub fn policy_digest(policy: &PolicyConfig) -> String {
+    let bytes = serde_json::to_vec(policy).unwrap_or_default();
+    crate::kv::content_hash(&bytes)
+}
 
 pub struct DaemonState {
     root: PathBuf,
@@ -67,7 +77,9 @@ pub struct DaemonState {
     hitl: String,
     approver: Approver,
     policy: PolicyConfig,
-    brokers: Mutex<HashMap<String, Broker>>,
+    policy_hash: String,
+    shutdown: AtomicBool,
+    brokers: Mutex<HashMap<String, (Broker, Instant)>>,
 }
 
 impl DaemonState {
@@ -77,22 +89,50 @@ impl DaemonState {
             "deny" => crate::deny_approver(),
             _ => conn_approver(),
         };
-        Self { root, boundary, hitl, approver, policy, brokers: Mutex::new(HashMap::new()) }
+        let policy_hash = policy_digest(&policy);
+        Self {
+            root,
+            boundary,
+            hitl,
+            approver,
+            policy,
+            policy_hash,
+            shutdown: AtomicBool::new(false),
+            brokers: Mutex::new(HashMap::new()),
+        }
     }
 
     fn broker(&self, session: &SessionStore) -> TResult<Broker> {
         let mut brokers = self.brokers.lock().unwrap();
-        if let Some(broker) = brokers.get(&session.id) { return Ok(broker.clone()); }
+        let now = Instant::now();
+        if let Some((broker, last_used)) = brokers.get_mut(&session.id) {
+            *last_used = now;
+            return Ok(broker.clone());
+        }
+        if brokers.len() >= MAX_BROKERS {
+            if let Some(oldest) = brokers
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                brokers.remove(&oldest);
+            }
+        }
         let broker = Broker::new(self.root.clone(), self.approver.clone())
             .with_boundary(self.boundary).with_policy(self.policy.clone());
-        brokers.insert(session.id.clone(), broker.clone());
+        brokers.insert(session.id.clone(), (broker.clone(), now));
         Ok(broker)
     }
 
     fn run(&self, method: &str, params: &Value) -> TResult<Value> {
         if method == "health" {
             return Ok(json!({"version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
-                "root": self.root, "boundary": self.boundary.as_str(), "hitl": self.hitl}));
+                "root": self.root, "boundary": self.boundary.as_str(), "hitl": self.hitl,
+                "policy_hash": self.policy_hash}));
+        }
+        if method == "shutdown" {
+            self.shutdown.store(true, Ordering::Release);
+            return Ok(json!({"stopping": true}));
         }
         let id = params["session"].as_str().unwrap_or("cli");
         sanitize_id(id)?;
@@ -174,22 +214,58 @@ pub fn serve(socket_path: &Path, state: Arc<DaemonState>) -> TResult<()> {
     fs::set_permissions(&staged_socket, fs::Permissions::from_mode(0o600)).map_err(fail)?;
     fs::rename(&staged_socket, socket_path).map_err(fail)?;
     drop(staging);
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(stream) => stream,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(fail(e)),
-        };
-        let state = state.clone();
-        std::thread::Builder::new().spawn(move || {
-            if let Err(e) = handle_conn(stream, state) { eprintln!("{e}"); }
-        }).map_err(fail)?;
+    listener.set_nonblocking(true).map_err(fail)?;
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let mut last_activity = Instant::now();
+    loop {
+        if state.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                last_activity = Instant::now();
+                if active_conns.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                    drop(stream);
+                    continue;
+                }
+                let state = state.clone();
+                let conns = active_conns.clone();
+                conns.fetch_add(1, Ordering::AcqRel);
+                if let Err(e) = std::thread::Builder::new().spawn(move || {
+                    struct ConnGuard(Arc<AtomicUsize>);
+                    impl Drop for ConnGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = ConnGuard(conns);
+                    if let Err(e) = handle_conn(stream, state) { eprintln!("{e}"); }
+                }) {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    eprintln!("daemon spawn connection worker: {e}");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {
+                if active_conns.load(Ordering::Acquire) == 0 && last_activity.elapsed() >= IDLE_SHUTDOWN {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(socket_path);
+                return Err(fail(e));
+            }
+        }
     }
+    let _ = fs::remove_file(socket_path);
     Ok(())
 }
 
 fn handle_conn(stream: UnixStream, state: Arc<DaemonState>) -> TResult<()> {
     stream.set_read_timeout(Some(Duration::from_secs(300)))
+        .map_err(|e| ToolError::new("daemon", e.to_string()))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| ToolError::new("daemon", e.to_string()))?;
     let writer_stream = stream.try_clone().map_err(|e| ToolError::new("daemon", e.to_string()))?;
     let conn = Arc::new(Conn {
@@ -240,7 +316,14 @@ pub fn client_request<F>(socket: &Path, req: &Value, mut decide: F) -> TResult<V
 where F: FnMut(&Value) -> bool {
     let stream = UnixStream::connect(socket)
         .map_err(|e| ToolError::retry("daemon", format!("connect {}: {e}", socket.display())))?;
-    let timeout = if req["method"] == "exec" { 330 } else { 5 };
+    let timeout = if req["method"] == "exec" {
+        req["params"]["deadline_ms"]
+            .as_u64()
+            .filter(|&ms| ms > 0)
+            .map_or(330, |ms| (ms / 1000).saturating_add(30).clamp(330, 3660))
+    } else {
+        5
+    };
     stream.set_read_timeout(Some(Duration::from_secs(timeout)))
         .map_err(|e| socket_error(socket, e))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))
@@ -251,8 +334,11 @@ where F: FnMut(&Value) -> bool {
     writer.flush().map_err(|e| ToolError::new("daemon", e.to_string()))?;
     loop {
         let mut line = String::new();
-        let n = reader.by_ref().take(MAX_REQUEST).read_line(&mut line).map_err(|e| ToolError::new("daemon", e.to_string()))?;
+        let n = reader.by_ref().take(MAX_REPLY).read_line(&mut line).map_err(|e| ToolError::new("daemon", e.to_string()))?;
         if n == 0 { return Err(ToolError::retry("daemon", "daemon closed connection")); }
+        if !line.ends_with('\n') {
+            return Err(ToolError::new("daemon", "daemon reply exceeds size limit or is unterminated"));
+        }
         let v: Value = serde_json::from_str(line.trim()).map_err(|e| ToolError::new("daemon", e.to_string()))?;
         if v.get("event").and_then(|e| e.as_str()) == Some("hitl") {
             let decision = decide(&v);
@@ -308,5 +394,24 @@ mod tests {
         let waited = client_request(&sock, &json!({"method":"wait","id":4,"params":{"session":"s","handle":handle}}), |_| false).unwrap();
         assert_eq!(waited["result"]["ok"], true, "{waited}");
         assert!(waited["result"]["value"]["stdout"].as_str().unwrap().contains("bg"));
+    }
+
+    #[test]
+    fn daemon_health_policy_hash_and_graceful_shutdown() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().to_owned();
+        let sock = root.join("g.sock");
+        let policy = PolicyConfig::default();
+        let expected_hash = policy_digest(&policy);
+        let state = Arc::new(DaemonState::new(root, Boundary::Host, "deny".into(), policy));
+        let sock2 = sock.clone();
+        let server = std::thread::spawn(move || serve(&sock2, state));
+        for _ in 0..100 { if sock.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        let health = client_request(&sock, &json!({"method":"health","id":1}), |_| false).unwrap();
+        assert_eq!(health["result"]["policy_hash"], expected_hash);
+        let shut = client_request(&sock, &json!({"method":"shutdown","id":2}), |_| false).unwrap();
+        assert_eq!(shut["result"]["stopping"], true);
+        server.join().unwrap().unwrap();
+        assert!(!sock.exists());
     }
 }

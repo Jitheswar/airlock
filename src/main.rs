@@ -556,6 +556,7 @@ struct RunConfig {
     speed: Speed,
     policy: PolicyConfig,
     profiles: airlock::profiles::Profiles,
+    mcp_servers: std::collections::BTreeMap<String, airlock::mcp::McpServerConfig>,
 }
 
 const FULL_ACCESS_NOTICE: &str = "FULL ACCESS · commands run as you, with unrestricted files and network, without approvals";
@@ -602,6 +603,7 @@ fn build_run_config(root: &Path, cli: &Cli, boundary: Boundary) -> anyhow::Resul
         speed: cli.speed,
         policy: airlock::policy::load_policy(root, &trust)?,
         profiles: airlock::profiles::load_profiles_gated(root, trusted).map_err(anyhow::Error::msg)?,
+        mcp_servers: airlock::mcp::load_mcp_servers(root, trusted).map_err(anyhow::Error::msg)?,
     })
 }
 
@@ -726,7 +728,14 @@ fn run() -> anyhow::Result<()> {
             if let Some(socket) = socket {
                 #[cfg(unix)]
                 {
-                    let id = session.as_deref().unwrap_or("cli");
+                    let resolved;
+                    let id = match session.as_deref() {
+                        Some(s) => s,
+                        None => {
+                            resolved = latest_session(&root)?.unwrap_or_else(|| "cli".to_owned());
+                            resolved.as_str()
+                        }
+                    };
                     let response = daemon::client_request(socket, &json!({"method":"steer","params":{"note":note,"session":id}}), |_| false)?;
                     if response["ok"] != true { anyhow::bail!("{}", response["error"]["message"]); }
                     outln!("Steering note queued for {id}.");
@@ -742,6 +751,7 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Exec { code, session, daemon: sock }) => {
+            let cfg = build_run_config(&root, &cli, boundary)?;
             if let Some(sock) = sock {
                 #[cfg(not(unix))]
                 {
@@ -750,7 +760,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 #[cfg(unix)]
                 {
-                    ensure_daemon(&root, &cli.hitl, boundary, sock)?;
+                    ensure_daemon(&root, &cli.hitl, boundary, &cfg.policy, sock)?;
                     let resp = daemon::client_request(sock, &json!({"method":"exec","params":{
                         "code":code,"session":session.as_deref().unwrap_or("cli"),
                         "deadline_ms": cli.deadline_secs.saturating_mul(1000),
@@ -765,7 +775,6 @@ fn run() -> anyhow::Result<()> {
                     return Ok(());
                 }
             }
-            let cfg = build_run_config(&root, &cli, boundary)?;
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => SessionStore::create(&root)? };
             let broker = Broker::new(root.clone(), airlock::approver_from_policy(&cli.hitl))
                 .with_boundary(cfg.boundary).with_policy(cfg.policy.clone());
@@ -861,9 +870,14 @@ fn run() -> anyhow::Result<()> {
             let cfg = build_run_config(&root, &cli, boundary)?;
             let store = match session { Some(id) => SessionStore::open(&root, id)?, None => SessionStore::create(&root)? };
             let approver = if cfg.hitl == "allow" { airlock::allow_approver() } else { airlock::deny_approver() };
-            let broker = Broker::new(root, approver).with_boundary(cfg.boundary).with_policy(cfg.policy);
+            let broker = Broker::new(root, approver)
+                .with_boundary(cfg.boundary)
+                .with_policy(cfg.policy)
+                .without_background();
+            let deadline_ms = cfg.deadline_ms;
             airlock::mcp::serve_stdio(move |code| {
-                Sandbox::run_in_session(broker.clone(), &store, SandboxLimits::default(), code)
+                let deadline = airlock::session::TurnClock::new(deadline_ms).deadline();
+                Sandbox::run_in_session(broker.clone().with_deadline(deadline), &store, SandboxLimits::default(), code)
             })?;
             Ok(())
         }
@@ -1035,6 +1049,7 @@ fn build_runner(root: &Path, cfg: &RunConfig, store: SessionStore, providers: &[
     let broker = Broker::new(root.to_path_buf(), approver)
         .with_boundary(cfg.boundary).with_policy(cfg.policy.clone())
         .with_cancellation(cfg.cancel.clone());
+    airlock::mcp::register_configured_servers(&broker, &cfg.mcp_servers, root);
     install_agent_runner(&broker, chain.fast_chain(), SandboxLimits::default(), store.kv());
     let profile = chain.primary_profile();
     let caps = chain.primary_caps();
@@ -1231,15 +1246,17 @@ fn run_turns(root: &Path, cfg: &RunConfig, store: SessionStore, prompt: &str, pr
 }
 
 #[cfg(unix)]
-fn ensure_daemon(root: &Path, hitl: &str, boundary: Boundary, socket: &Path) -> anyhow::Result<()> {
+fn ensure_daemon(root: &Path, hitl: &str, boundary: Boundary, policy: &PolicyConfig, socket: &Path) -> anyhow::Result<()> {
     use std::io::{Read as _, Seek as _};
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
+    let expected_policy = daemon::policy_digest(policy);
     let health = || -> anyhow::Result<()> {
         let response = daemon::client_request(socket, &json!({"method":"health"}), |_| false)?;
         let info = &response["result"];
-        if info["root"] != root.to_string_lossy().as_ref() || info["hitl"] != hitl || info["boundary"] != boundary.as_str() {
+        let stale_policy = info["policy_hash"].as_str().is_some_and(|h| h != expected_policy);
+        if info["root"] != root.to_string_lossy().as_ref() || info["hitl"] != hitl || info["boundary"] != boundary.as_str() || stale_policy {
             anyhow::bail!("daemon at {} uses a different workspace or policy. Choose another --daemon socket.", socket.display());
         }
         Ok(())
@@ -1261,6 +1278,10 @@ fn ensure_daemon(root: &Path, hitl: &str, boundary: Boundary, socket: &Path) -> 
     loop {
         if UnixStream::connect(socket).is_ok() { return health(); }
         if let Some(status) = child.try_wait()? {
+            // If another client won the startup race, attach to that daemon instead of failing.
+            if UnixStream::connect(socket).is_ok() {
+                return health();
+            }
             stderr.rewind()?;
             let mut reason = String::new();
             stderr.take(4096).read_to_string(&mut reason)?;

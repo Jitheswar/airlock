@@ -512,11 +512,11 @@ fn run_child(
 }
 
 #[cfg(windows)]
-struct WindowsJob(std::os::windows::io::OwnedHandle);
+pub(crate) struct WindowsJob(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
 impl WindowsJob {
-    fn create(child: &std::process::Child) -> io::Result<Self> {
+    pub(crate) fn create(child: &std::process::Child) -> io::Result<Self> {
         use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::*;
         // The returned handle uniquely owns the unnamed job.
