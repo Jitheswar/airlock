@@ -4,7 +4,7 @@
 
 ## Install, update and uninstall
 
-Installers verify SHA-256 checksums and smoke-test the downloaded executable before activating it. Prebuilt releases cover Linux and macOS (`x86_64`, `aarch64`) and Windows (`x86_64`).
+Run `sh install.sh` (or `.\install.ps1` on Windows) in a terminal for an interactive setup, install, and uninstall screen with keyboard navigation and live progress. Installers verify SHA-256 checksums and smoke-test the downloaded executable before activating it. Prebuilt releases cover Linux and macOS (`x86_64`, `aarch64`) and Windows (`x86_64`).
 
 | Task | Linux and macOS | Windows PowerShell |
 | --- | --- | --- |
@@ -51,11 +51,14 @@ Use `/model` or `/models` in a session (or `airlock models` in a shell):
 
 | In a session | CLI | Result |
 | --- | --- | --- |
-| `/models` | `airlock models` | Models for current provider |
+| `/models` | `airlock models` | Curated shortlist for active provider |
+| `/models all` | `airlock models --full` | All models for active provider |
 | `/models refresh` | `airlock models --refresh` | Refresh public catalog cache |
 | `/models refresh codex` | `airlock models --refresh codex` | Sync ChatGPT subscription models |
 | `/models refresh gemini` | `airlock models --refresh gemini` | Sync Antigravity Gemini models |
 | — | `airlock models --all` | Browse entire public catalog |
+
+The TUI `/model` picker opens with a compact shortlist (3–5 flagship, balanced, fast, favorite, and recent models) for your active provider. When multiple providers are configured, press `Tab` / `Shift+Tab` to switch provider tabs, type to search across the full catalog of the active provider, press `Ctrl+L` (or `F3`) to expand all models, and press `Ctrl+F` to star favorites (`★`).
 
 Open `/effort` to override reasoning effort (`auto`, `low`, `medium`, `high`, `xhigh`, `max`) or `/tier` (`auto`, `workhorse`, `heavy`, `bulk`). Request lower-latency endpoints with `--speed fast` where supported.
 

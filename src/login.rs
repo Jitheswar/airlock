@@ -156,7 +156,9 @@ pub fn subscription(vault: &Vault, spec: &str) -> anyhow::Result<()> {
     let vendor =
         subscription_of_spec(spec).ok_or_else(|| anyhow::anyhow!("Unknown subscription {spec}"))?;
     vendor.login()?;
-    Ok(vault.select_provider(spec)?)
+    vault.select_provider(spec)?;
+    models::record_connected(vault, spec);
+    Ok(())
 }
 
 pub fn connect(vault: &Vault, pid: &str) -> anyhow::Result<()> {
@@ -187,6 +189,7 @@ pub fn connect(vault: &Vault, pid: &str) -> anyhow::Result<()> {
     );
     let backend = vault.store(pid, key.trim())?;
     vault.select_provider(pid)?;
+    models::record_connected(vault, pid);
     outln!("✓ stored {pid} credential via {backend}");
     Ok(())
 }

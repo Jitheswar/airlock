@@ -62,7 +62,7 @@ airlock goal --max-rounds 6 --check "cargo test --locked" "Fix the flaky parser 
 | Command / Key | What it does |
 | --- | --- |
 | `/goal <objective>` | Start an autonomous multi-round loop (`/goal status`, `/goal stop`, `--check CMD`) |
-| `/model` (`/models`) | Pick a model or `/models refresh [public\|codex\|gemini]` |
+| `/model` (`/models`) | Curated tabbed model picker (`Tab` provider, `Ctrl+L` all, `Ctrl+F` ★), or `/models refresh [public\|codex\|gemini]` |
 | `/login` | Switch subscription or save an API key |
 | `/providers` | Show subscriptions, API key sources, and active default |
 | `/tier` / `/effort` | Set starting routing tier (`auto`, `heavy`, `workhorse`, `bulk`) or pin effort |

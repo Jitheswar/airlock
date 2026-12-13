@@ -108,6 +108,9 @@ enum Cmd {
         /// Browse the public catalog across all providers
         #[arg(long)]
         all: bool,
+        /// Show every model for the active provider instead of the curated shortlist
+        #[arg(long)]
+        full: bool,
     },
     /// Update Airlock or check for a new version
     Update {
@@ -626,14 +629,14 @@ fn run() -> anyhow::Result<()> {
             outln!("{}", airlock::update::run_update(*check)?);
             return Ok(());
         }
-        Some(Cmd::Models { all, refresh }) => {
+        Some(Cmd::Models { all, refresh, full }) => {
             if let Some(source) = refresh {
                 eprintln!("{}", source.run()?);
                 if let Some(vendor) = source.vendor() {
                     cli.providers = vec![format!("sub:{}", vendor.id())];
                 }
             }
-            models::print(&cli.providers, &vault, *all);
+            models::print(&cli.providers, &vault, *all, *full);
             return Ok(());
         }
         Some(Cmd::Providers { json }) => {
@@ -656,6 +659,7 @@ fn run() -> anyhow::Result<()> {
                 anyhow::ensure!(models::split(target).1.is_empty(), "Specify the subscription provider only.");
                 let was_active = vault.active_provider()?.as_deref() == Some(target);
                 vault.forget_provider(target)?;
+                models::remove_connected(&vault, target);
                 if was_active {
                     outln!("Forgot {target} as the default. {} manages account sign-out.", vendor.binary());
                 } else {
@@ -667,6 +671,7 @@ fn run() -> anyhow::Result<()> {
             let was_active = vault.active_provider()?.as_deref() == Some(target);
             vault.delete(target)?;
             vault.forget_provider(target)?;
+            models::remove_connected(&vault, target);
             if had_key || was_active {
                 outln!("removed {target} credential");
             } else {

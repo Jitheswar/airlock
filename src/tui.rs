@@ -1,3 +1,4 @@
+mod model_picker;
 mod render;
 mod usage;
 
@@ -149,6 +150,7 @@ struct Screen {
     refreshing: bool,
     selected: usize,
     picker: Option<Picker>,
+    model_picker: Option<model_picker::ModelPicker>,
     login: Option<String>,
     rewind: Option<u64>,
     workspace_name: String,
@@ -169,6 +171,9 @@ impl Screen {
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
         self.selected = 0;
+        if let Some(mp) = &mut self.model_picker {
+            mp.reset_selection();
+        }
     }
 
     fn insert_str(&mut self, text: &str) {
@@ -176,6 +181,9 @@ impl Screen {
         self.input.insert_str(self.cursor, text);
         self.cursor += text.len();
         self.selected = 0;
+        if let Some(mp) = &mut self.model_picker {
+            mp.reset_selection();
+        }
     }
 
     fn backspace(&mut self) {
@@ -190,6 +198,9 @@ impl Screen {
         self.input.drain(prev..self.cursor);
         self.cursor = prev;
         self.selected = 0;
+        if let Some(mp) = &mut self.model_picker {
+            mp.reset_selection();
+        }
     }
 
     fn delete_char(&mut self) {
@@ -203,6 +214,9 @@ impl Screen {
             .map_or(0, char::len_utf8);
         self.input.drain(self.cursor..self.cursor + next);
         self.selected = 0;
+        if let Some(mp) = &mut self.model_picker {
+            mp.reset_selection();
+        }
     }
 
     fn move_left(&mut self) {
@@ -266,12 +280,18 @@ impl Screen {
         self.input.drain(start..self.cursor);
         self.cursor = start;
         self.selected = 0;
+        if let Some(mp) = &mut self.model_picker {
+            mp.reset_selection();
+        }
     }
 
     fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
         self.selected = 0;
+        if let Some(mp) = &mut self.model_picker {
+            mp.reset_selection();
+        }
     }
 
     fn begin_turn(&mut self, cancel: airlock::CancellationToken) {
@@ -419,7 +439,7 @@ impl Screen {
     }
 
     fn choices(&self) -> Vec<(&str, &str)> {
-        if self.login.is_some() || self.rewind.is_some() {
+        if self.login.is_some() || self.rewind.is_some() || self.model_picker.is_some() {
             return Vec::new();
         }
         let filter = self.input.trim();
@@ -541,7 +561,18 @@ impl Screen {
         self.render_cache
             .sync(&self.entries, &self.response, theme, view.width);
         let choices = self.choices();
-        let rows = choices.len().min(usize::from(view.height)).min(12);
+        let model_rows = self
+            .model_picker
+            .as_ref()
+            .filter(|_| self.login.is_none() && self.rewind.is_none())
+            .map_or(0u16, |mp| {
+                mp.required_height(&self.input, view.height, view.width)
+            });
+        let rows = if model_rows > 0 {
+            usize::from(model_rows)
+        } else {
+            choices.len().min(usize::from(view.height)).min(12)
+        };
         let [history, menu] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(rows as u16)]).areas(view);
 
@@ -588,31 +619,39 @@ impl Screen {
         // Keep one row per choice. Wrapping a long description in the
         // transcript could push the selected item off a narrow screen.
         if rows > 0 {
-            let selected = self.selected.min(choices.len() - 1);
-            let first = (selected + 1).saturating_sub(rows);
-            let items: Vec<_> = choices
-                .iter()
-                .enumerate()
-                .skip(first)
-                .take(rows)
-                .map(|(index, (command, desc))| {
-                    let name = safe(command);
-                    let text = if desc.is_empty() {
-                        name
-                    } else if menu.width < 40 && command.starts_with("sub:") {
-                        let account = desc.split_whitespace().next().unwrap_or(&name);
-                        format!("{account}  subscription")
-                    } else {
-                        format!("{name}  {desc}")
-                    };
-                    if index == selected {
-                        Line::styled(format!("› {text}"), theme.accent)
-                    } else {
-                        Line::from(format!("  {text}"))
-                    }
-                })
-                .collect();
-            frame.render_widget(Paragraph::new(items), menu);
+            if let Some(mp) = self
+                .model_picker
+                .as_ref()
+                .filter(|_| self.login.is_none() && self.rewind.is_none())
+            {
+                mp.draw(frame, menu, &self.input, theme);
+            } else {
+                let selected = self.selected.min(choices.len() - 1);
+                let first = (selected + 1).saturating_sub(rows);
+                let items: Vec<_> = choices
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .take(rows)
+                    .map(|(index, (command, desc))| {
+                        let name = safe(command);
+                        let text = if desc.is_empty() {
+                            name
+                        } else if menu.width < 40 && command.starts_with("sub:") {
+                            let account = desc.split_whitespace().next().unwrap_or(&name);
+                            format!("{account}  subscription")
+                        } else {
+                            format!("{name}  {desc}")
+                        };
+                        if index == selected {
+                            Line::styled(format!("› {text}"), theme.accent)
+                        } else {
+                            Line::from(format!("  {text}"))
+                        }
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(items), menu);
+            }
         }
 
         if let Some((request, _)) = self.approvals.front() {
@@ -669,6 +708,9 @@ impl Screen {
             &picker_title
         } else if let Some(provider) = &self.login {
             picker_title = format!(" API key for {provider} ");
+            &picker_title
+        } else if let Some(mp) = &self.model_picker {
+            picker_title = mp.title(&self.input, input.width);
             &picker_title
         } else if let Some(picker) = &self.picker {
             picker_title = if picker.command == "/model" {
@@ -1087,6 +1129,55 @@ impl Screen {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !altgr;
         let alt = key.modifiers.contains(KeyModifiers::ALT) && !altgr;
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if let Some(mp) = &mut self.model_picker {
+            let filter = self.input.clone();
+            match key.code {
+                KeyCode::Tab => {
+                    mp.next_tab();
+                    return true;
+                }
+                KeyCode::BackTab => {
+                    mp.prev_tab();
+                    return true;
+                }
+                KeyCode::Right if !ctrl && !alt && self.input.is_empty() => {
+                    mp.next_tab();
+                    return true;
+                }
+                KeyCode::Left if !ctrl && !alt && self.input.is_empty() => {
+                    mp.prev_tab();
+                    return true;
+                }
+                KeyCode::Char('l' | 'L') if ctrl => {
+                    mp.toggle_show_all();
+                    return true;
+                }
+                KeyCode::F(3) => {
+                    mp.toggle_show_all();
+                    return true;
+                }
+                KeyCode::Up => {
+                    mp.move_up();
+                    return true;
+                }
+                KeyCode::Down => {
+                    let len = mp.visible_rows(&filter).len();
+                    mp.move_down(len);
+                    return true;
+                }
+                KeyCode::PageUp => {
+                    let len = mp.visible_rows(&filter).len();
+                    mp.page_up(len.clamp(1, 12));
+                    return true;
+                }
+                KeyCode::PageDown => {
+                    let len = mp.visible_rows(&filter).len();
+                    mp.page_down(len, len.clamp(1, 12));
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Enter if shift => self.insert_char('\n'),
             KeyCode::Char('j' | 'J') if ctrl => self.insert_char('\n'),
@@ -1130,6 +1221,7 @@ impl Screen {
             KeyCode::Esc => {
                 self.clear_input();
                 self.picker = None;
+                self.model_picker = None;
                 self.login = None;
             }
             _ => return false,
@@ -1289,9 +1381,20 @@ fn event_loop(
                 if ctrl && screen.approvals.is_empty() && screen.login.is_none() =>
             {
                 screen.picker = None;
+                screen.model_picker = None;
                 screen.selected = 0;
                 screen.input = "/".into();
                 screen.cursor = 1;
+            }
+            KeyCode::Char('f' | 'F')
+                if ctrl
+                    && screen.model_picker.is_some()
+                    && screen.approvals.is_empty()
+                    && screen.login.is_none() =>
+            {
+                if let Some(mp) = &mut screen.model_picker {
+                    mp.toggle_favorite(&screen.input, vault);
+                }
             }
             _ if screen.handle_approval_modal_key(key, end) => {}
             KeyCode::Esc if screen.editing_approval => screen.editing_approval = false,
@@ -1325,6 +1428,7 @@ fn event_loop(
                             .and_then(|_| vault.select_provider(&provider))
                         {
                             Ok(_) => {
+                                models::record_connected(vault, &provider);
                                 models::activate_login(&mut providers, &provider);
                                 if models::reset_unsupported(&mut cfg, &providers, vault) {
                                     screen.message("Effort", "Reset to auto for this model");
@@ -1352,6 +1456,35 @@ fn event_loop(
                         }
                     }
                     continue;
+                }
+                if let Some(mp) = &mut screen.model_picker {
+                    match mp.accept(&screen.input) {
+                        model_picker::AcceptOutcome::ExpandAll => {
+                            continue;
+                        }
+                        model_picker::AcceptOutcome::Command(cmd) => {
+                            screen.model_picker = None;
+                            screen.clear_input();
+                            if cmd.is_empty() {
+                                continue;
+                            }
+                            let mut workspace = Workspace {
+                                root,
+                                cfg: &mut cfg,
+                                providers: &mut providers,
+                                store: &mut store,
+                                vault,
+                            };
+                            match workspace.command(&mut screen, &cmd) {
+                                Ok(()) => {
+                                    screen.session_id.clone_from(&store.id);
+                                    model = model_label(&providers, vault, &cfg);
+                                }
+                                Err(err) => screen.message("Error", err.to_string()),
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let from_picker = screen.picker.is_some();
                 let input = screen.take_input();
@@ -1557,19 +1690,19 @@ impl Workspace<'_> {
             anyhow::bail!("Wait for the active turn to finish before running {cmd}.");
         }
         if arg.is_empty() {
+            if cmd == "/model" {
+                if let Some(mp) = model_picker::ModelPicker::open(self.providers, self.vault) {
+                    screen.model_picker = Some(mp);
+                } else {
+                    screen.message(
+                        "Models",
+                        "No models configured. Use /login to connect a provider.",
+                    );
+                }
+                return Ok(());
+            }
             let options = match cmd {
                 "/login" => login::choices(),
-                "/model" => {
-                    let choices = models::choices(self.providers, self.vault);
-                    if choices.is_empty() {
-                        screen.message(
-                            "Models",
-                            "No models configured. Use /login to connect a provider.",
-                        );
-                        return Ok(());
-                    }
-                    choices
-                }
                 "/access" => ["host", "full"].map(String::from).to_vec(),
                 "/tier" => ["auto", "heavy", "workhorse", "bulk"]
                     .map(String::from)
@@ -1614,8 +1747,20 @@ impl Workspace<'_> {
             }
         }
         match cmd {
+            "/model" if arg.eq_ignore_ascii_case("all") || arg == "--full" => {
+                if let Some(mut mp) = model_picker::ModelPicker::open(self.providers, self.vault) {
+                    mp.set_show_all(true);
+                    screen.model_picker = Some(mp);
+                } else {
+                    screen.message(
+                        "Models",
+                        "No models configured. Use /login to connect a provider.",
+                    );
+                }
+            }
             "/model" => {
                 let spec = models::select(arg, self.providers, self.vault)?;
+                models::record_selection(self.vault, &spec);
                 *self.providers = vec![spec];
                 if models::reset_unsupported(self.cfg, self.providers, self.vault) {
                     screen.message("Effort", "Reset to auto for this model");
@@ -2358,5 +2503,79 @@ mod tests {
         assert!(matches!(&loaded[0], Entry::Text("Queued steering", t) if t == "check tests too"));
         assert!(matches!(&loaded[1], Entry::Tool { label, detail } if label == "exec (fs.read) · Done" && detail.contains("[DONE] fs.read")));
         assert!(matches!(&loaded[2], Entry::Text("Airlock", t) if t.contains("changed:")));
+    }
+
+    #[test]
+    fn screen_model_command_opens_tabbed_picker_and_switches_providers() {
+        let root = tempfile::tempdir().unwrap();
+        let vault_dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(vault_dir.path().to_path_buf());
+        vault.store("openai", "key-openai").unwrap();
+        vault.store("anthropic", "key-anthropic").unwrap();
+        vault.store("gemini", "key-gemini").unwrap();
+        vault.store("openrouter", "key-or").unwrap();
+
+        let mut cfg = RunConfig {
+            cancel: Default::default(),
+            idle_cache: None,
+            hitl: "prompt".into(),
+            deadline_ms: 60_000,
+            boundary: Boundary::Host,
+            tier: None,
+            effort: None,
+            stream: false,
+            speed: Speed::Standard,
+            policy: PolicyConfig::default(),
+            profiles: airlock::profiles::Profiles::empty(),
+            mcp_servers: Default::default(),
+        };
+        let mut providers = vec!["openai".to_owned()];
+        let mut store = SessionStore::create(root.path()).unwrap();
+        let mut screen = Screen::default();
+
+        {
+            let mut ws = Workspace {
+                root: root.path(),
+                cfg: &mut cfg,
+                providers: &mut providers,
+                store: &mut store,
+                vault: &vault,
+            };
+            ws.command(&mut screen, "/model").unwrap();
+        }
+        assert!(screen.model_picker.is_some());
+
+        let mut terminal = Terminal::new(TestBackend::new(78, 12)).unwrap();
+        let frame = terminal
+            .draw(|frame| {
+                screen.draw(frame, "gpt-6.1-terra");
+            })
+            .unwrap();
+        let visible: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(visible.contains("[OpenAI]"), "{visible}");
+        assert!(visible.contains("Show all"), "{visible}");
+
+        // Tab switches provider tab; Ctrl+L toggles full list; Esc closes cleanly.
+        assert!(screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            0
+        ));
+        assert!(screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            0
+        ));
+        let frame = terminal
+            .draw(|frame| {
+                screen.draw(frame, "gpt-6.1-terra");
+            })
+            .unwrap();
+        let after_tab: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(after_tab.contains("[Anthropic]"), "{after_tab}");
+
+        assert!(screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            0
+        ));
+        assert!(screen.model_picker.is_none());
     }
 }

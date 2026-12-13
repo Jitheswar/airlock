@@ -127,7 +127,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     ensure_private_dir(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;

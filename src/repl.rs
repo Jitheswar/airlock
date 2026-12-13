@@ -148,7 +148,7 @@ struct SlashHelper {
 fn completion_items(root: &Path, providers: &[String], cmd: &str) -> Vec<String> {
     match cmd {
         "login" => login::choices(),
-        "model" | "models" => models::choices(providers, &Vault::new(Vault::default_dir())),
+        "model" | "models" => models::all_choices(providers, &Vault::new(Vault::default_dir())),
         "access" => vec!["host".into(), "full".into()],
         "tier" => ["auto", "heavy", "workhorse", "bulk"]
             .map(String::from)
@@ -443,11 +443,19 @@ pub(super) fn run(
                             "Current model {}",
                             status_label(&providers, vault, &cfg.profiles, cfg.effort, cfg.tier)
                         );
-                        models::print(&providers, vault, false);
+                        models::print(&providers, vault, false, false);
+                        outln!("Use /model <name> to switch.");
+                    } else if arg.eq_ignore_ascii_case("all") || arg == "--full" {
+                        outln!(
+                            "Current model {}",
+                            status_label(&providers, vault, &cfg.profiles, cfg.effort, cfg.tier)
+                        );
+                        models::print(&providers, vault, false, true);
                         outln!("Use /model <name> to switch.");
                     } else {
                         match models::select(arg, &providers, vault) {
                             Ok(spec) => {
+                                models::record_selection(vault, &spec);
                                 providers = vec![spec];
                                 if models::reset_unsupported(&mut cfg, &providers, vault) {
                                     outln!("Effort → auto");

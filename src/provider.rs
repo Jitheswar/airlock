@@ -540,6 +540,7 @@ pub struct Vault { dir: PathBuf }
 
 impl Vault {
     pub fn new(dir: PathBuf) -> Self { Self { dir } }
+    pub fn dir(&self) -> &std::path::Path { &self.dir }
     pub fn default_dir() -> PathBuf {
         if let Some(config) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(config).join("airlock");
