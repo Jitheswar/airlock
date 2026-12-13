@@ -27,6 +27,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
             asset: airlock-linux-x86_64.tar.gz
             bin: airlock
+            smoke: true
+            test_lib: true
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             asset: airlock-linux-aarch64.tar.gz
@@ -37,6 +39,7 @@ jobs:
             target: aarch64-apple-darwin
             asset: airlock-macos-aarch64.tar.gz
             bin: airlock
+            smoke: true
           - os: macos-latest
             target: x86_64-apple-darwin
             asset: airlock-macos-x86_64.tar.gz
@@ -45,6 +48,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             asset: airlock-windows-x86_64.zip
             bin: airlock.exe
+            smoke: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,6 +69,19 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
         run: cargo +stable build --release --locked --target ${{ matrix.target }}
+      - name: Run library tests
+        if: matrix.test_lib
+        shell: bash
+        run: cargo +stable test --locked --lib
+      - name: Smoke test release binary
+        if: matrix.smoke
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          actual=$("$bin" --version | tr -d '\r')
+          test "$actual" = "airlock $version" || { echo "Expected airlock $version, got '$actual'"; exit 1; }
+          "$bin" doctor --json >/dev/null
       - name: Package (tar.gz)
         if: matrix.bin == 'airlock'
         shell: bash

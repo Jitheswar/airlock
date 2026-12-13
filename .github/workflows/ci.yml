@@ -29,7 +29,22 @@ jobs:
         run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo +stable test --locked
+      - name: Check Unix installer
+        if: runner.os != 'Windows'
+        run: sh -n install.sh && sh install.sh --help >/dev/null
       - name: Test the PowerShell installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./tests/installer.ps1 -Binary ./target/debug/airlock.exe
+
+  msrv:
+    name: msrv (1.91.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust 1.91.0
+        run: rustup toolchain install 1.91.0 --profile minimal --no-self-update
+      - name: Check MSRV
+        run: cargo +1.91.0 check --locked --all-targets
