@@ -1,3 +1,4 @@
+mod render;
 mod usage;
 
 use super::*;
@@ -5,12 +6,78 @@ use airlock::session::{ResourceMeter, TurnNotice, TurnObserver};
 use airlock::tools::{Approver, HitlRequest};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use render::{safe, safe_paste, str_width, Theme, TranscriptCache};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+static TERMINATE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_terminate_signal(_: std::ffi::c_int) {
+    TERMINATE_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+mod unix_signal {
+    use super::AtomicBool;
+    use std::ffi::c_int;
+
+    const SIGHUP: c_int = 1;
+    const SIGTERM: c_int = 15;
+
+    extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
+    }
+
+    pub(super) struct SignalGuard {
+        prev_term: usize,
+        prev_hup: usize,
+    }
+
+    impl SignalGuard {
+        pub(super) fn install() -> Self {
+            super::TERMINATE_REQUESTED.store(false, super::Ordering::Release);
+            let handler = super::handle_terminate_signal as *const () as usize;
+            // SAFETY: signal handler only performs a lock-free atomic store.
+            let prev_term = unsafe { signal(SIGTERM, handler) };
+            let prev_hup = unsafe { signal(SIGHUP, handler) };
+            Self {
+                prev_term,
+                prev_hup,
+            }
+        }
+    }
+
+    impl Drop for SignalGuard {
+        fn drop(&mut self) {
+            unsafe {
+                signal(SIGTERM, self.prev_term);
+                signal(SIGHUP, self.prev_hup);
+            }
+        }
+    }
+
+    pub(super) fn flag() -> &'static AtomicBool {
+        &super::TERMINATE_REQUESTED
+    }
+}
+
+fn termination_requested() -> bool {
+    #[cfg(unix)]
+    {
+        unix_signal::flag().load(Ordering::Acquire)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
 
 enum Update {
     ResponseStarted,
@@ -33,13 +100,17 @@ enum Entry {
 const COMMANDS: &[(&str, &str)] = &[
     ("/goal", "Run an autonomous multi-round goal"),
     ("/model", "Choose a model"),
+    ("/models refresh", "Refresh the model catalog"),
     ("/login", "Subscription or API key"),
+    ("/providers", "Show providers and key status"),
     ("/access", "Change access for this process"),
     ("/tier", "Choose a starting effort"),
     ("/effort", "Choose reasoning effort"),
     ("/resume", "Open a saved session"),
+    ("/sessions", "List saved sessions"),
     ("/new", "Start a fresh session"),
     ("/rewind", "Restore a workspace snapshot"),
+    ("/diff", "Show git diffstat"),
     ("/status", "Show session and workspace status"),
     ("/trust", "Trust workspace configuration"),
     ("/clear", "Clear the transcript view"),
@@ -64,14 +135,15 @@ struct Screen {
     meter: Option<ResourceMeter>,
     entries: Vec<Entry>,
     input: String,
+    cursor: usize,
     active: Option<ActiveTurn>,
     goal_status: Option<String>,
     pause: Option<usage::Pause>,
     approvals: VecDeque<(HitlRequest, Sender<bool>)>,
     allowed: Vec<HitlRequest>,
-    approval_scroll: u16,
+    approval_scroll: usize,
     editing_approval: bool,
-    scroll: Option<u16>,
+    scroll: Option<usize>,
     expanded: bool,
     full_access: bool,
     refreshing: bool,
@@ -79,75 +151,129 @@ struct Screen {
     picker: Option<Picker>,
     login: Option<String>,
     rewind: Option<u64>,
-}
-
-fn safe(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || *c == '\n')
-        .collect()
-}
-
-fn markdown(text: &str) -> Vec<Line<'static>> {
-    let colored = std::env::var_os("NO_COLOR").is_none();
-    let mut fence = None;
-    let mut lines = Vec::new();
-    for line in safe(text).lines() {
-        let trimmed = line.trim_start();
-        if let Some(language) = trimmed.strip_prefix("```") {
-            if fence.is_some() {
-                fence = None;
-            } else {
-                fence = Some(language.trim() == "diff");
-                if !language.trim().is_empty() {
-                    lines.push(Line::styled(
-                        language.trim().to_owned(),
-                        Style::default().add_modifier(Modifier::DIM),
-                    ));
-                }
-            }
-            continue;
-        }
-        if let Some(diff) = fence {
-            let mut style = Style::default();
-            if colored {
-                use ratatui::style::Color;
-                style = match (diff, line.as_bytes().first()) {
-                    (true, Some(b'+')) => style.fg(Color::Green),
-                    (true, Some(b'-')) => style.fg(Color::Red),
-                    _ => style.fg(Color::Cyan),
-                };
-            }
-            lines.push(Line::styled(format!("  {line}"), style));
-        } else if let Some(title) = trimmed
-            .trim_start_matches('#')
-            .strip_prefix(' ')
-            .filter(|_| trimmed.starts_with('#'))
-        {
-            lines.push(Line::styled(
-                title.to_owned(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            let mut code = false;
-            let spans: Vec<_> = line
-                .split('`')
-                .map(|part| {
-                    let style = if code {
-                        Style::default().add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    };
-                    code = !code;
-                    Span::styled(part.to_owned(), style)
-                })
-                .collect();
-            lines.push(Line::from(spans));
-        }
-    }
-    lines
+    workspace_name: String,
+    session_id: String,
+    render_cache: TranscriptCache,
 }
 
 impl Screen {
+    fn clamp_cursor(&mut self) {
+        self.cursor = self.cursor.min(self.input.len());
+        while self.cursor > 0 && !self.input.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+    }
+
+    fn insert_char(&mut self, c: char) {
+        self.clamp_cursor();
+        self.input.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+        self.selected = 0;
+    }
+
+    fn insert_str(&mut self, text: &str) {
+        self.clamp_cursor();
+        self.input.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.selected = 0;
+    }
+
+    fn backspace(&mut self) {
+        self.clamp_cursor();
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.input[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+        self.input.drain(prev..self.cursor);
+        self.cursor = prev;
+        self.selected = 0;
+    }
+
+    fn delete_char(&mut self) {
+        self.clamp_cursor();
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        let next = self.input[self.cursor..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+        self.input.drain(self.cursor..self.cursor + next);
+        self.selected = 0;
+    }
+
+    fn move_left(&mut self) {
+        self.clamp_cursor();
+        if self.cursor == 0 {
+            return;
+        }
+        self.cursor = self.input[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+    }
+
+    fn move_right(&mut self) {
+        self.clamp_cursor();
+        if self.cursor < self.input.len() {
+            let next = self.input[self.cursor..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+            self.cursor += next;
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.input.len();
+    }
+
+    fn delete_word_back(&mut self) {
+        self.clamp_cursor();
+        if self.cursor == 0 {
+            return;
+        }
+        let mut start = self.cursor;
+        while start > 0 {
+            let prev = self.input[..start]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(idx, _)| idx);
+            if self.input[prev..start].chars().all(char::is_whitespace) {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        while start > 0 {
+            let prev = self.input[..start]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(idx, _)| idx);
+            if !self.input[prev..start].chars().all(char::is_whitespace) {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        self.input.drain(start..self.cursor);
+        self.cursor = start;
+        self.selected = 0;
+    }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.selected = 0;
+    }
+
     fn begin_turn(&mut self, cancel: airlock::CancellationToken) {
         self.active = Some(ActiveTurn {
             started: Instant::now(),
@@ -179,10 +305,14 @@ impl Screen {
 
     fn update(&mut self, update: Update) {
         match update {
-            Update::ResponseStarted => self.response.clear(),
+            Update::ResponseStarted => {
+                self.response.clear();
+                self.render_cache.reset_stream();
+            }
             Update::TextDelta(text) => self.response.push_str(&text),
             Update::Message(text) => {
                 self.response.clear();
+                self.render_cache.reset_stream();
                 if !text.trim().is_empty() {
                     self.message("Airlock", text);
                 }
@@ -192,6 +322,7 @@ impl Screen {
             Update::GoalProgress(status) => self.goal_status = Some(status),
             Update::UsageLimit(limit, reply) => {
                 self.response.clear();
+                self.render_cache.reset_stream();
                 if self.active.is_none() || self.stopping() || self.pause.is_some() {
                     let _ = reply.send(false);
                 } else {
@@ -224,8 +355,25 @@ impl Screen {
                 self.active = None;
                 self.goal_status = None;
                 self.response.clear();
+                self.render_cache.reset_stream();
                 match result {
-                    Ok(text) => self.message("Airlock", text),
+                    Ok(text) => {
+                        let trimmed = text.trim();
+                        match self.entries.last_mut() {
+                            Some(Entry::Text("Airlock", prev))
+                                if !prev.trim().is_empty() && trimmed == prev.trim() => {}
+                            Some(Entry::Text("Airlock", prev))
+                                if !prev.trim().is_empty() && text.starts_with(prev.as_str()) =>
+                            {
+                                *prev = text;
+                            }
+                            _ => {
+                                if !trimmed.is_empty() {
+                                    self.message("Airlock", text);
+                                }
+                            }
+                        }
+                    }
                     Err(error)
                         if error
                             .downcast_ref::<airlock::ToolError>()
@@ -265,9 +413,9 @@ impl Screen {
         {
             return;
         }
-        self.selected = 0;
         let cleaned = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.input.push_str(&safe(&cleaned));
+        let sanitized = safe_paste(&cleaned);
+        self.insert_str(&sanitized);
     }
 
     fn choices(&self) -> Vec<(&str, &str)> {
@@ -319,10 +467,11 @@ impl Screen {
                 .collect();
         }
         if filter.starts_with('/') && !filter.contains(char::is_whitespace) {
+            let query = if filter == "/models" { "/model" } else { filter };
             return COMMANDS
                 .iter()
                 .copied()
-                .filter(|(command, _)| command.starts_with(filter))
+                .filter(|(command, _)| command.starts_with(query))
                 .collect();
         }
         Vec::new()
@@ -334,59 +483,108 @@ impl Screen {
         let picked = choices
             .get(self.selected.min(choices.len().saturating_sub(1)))
             .map(|item| item.0.to_owned());
-        self.input.clear();
-        self.selected = 0;
+        self.clear_input();
         match self.picker.take() {
             Some(picker) => format!("{} {}", picker.command, picked.unwrap_or(text)),
             None => picked.unwrap_or(text),
         }
     }
 
-    fn draw(&self, frame: &mut ratatui::Frame<'_>, model: &str) -> u16 {
+    fn draw(&mut self, frame: &mut ratatui::Frame<'_>, model: &str) -> usize {
         if let Some(pause) = self.pause.as_ref().filter(|_| self.approvals.is_empty()) {
             pause.draw(frame, model, self.full_access);
             return 0;
         }
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let [view, input, footer] = Layout::vertical([
-            Constraint::Min(1),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .areas(frame.area());
+        let theme = Theme::current();
+        let area = frame.area();
+        let show_header = area.height >= 14;
+        let (view, input, footer) = if show_header {
+            let [header, view, input, footer] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+            let mut top = vec![Span::styled("◆ Airlock", theme.accent)];
+            if !self.workspace_name.is_empty() {
+                top.push(Span::styled(" · ", theme.dim));
+                top.push(Span::raw(safe(&self.workspace_name)));
+            }
+            if !self.session_id.is_empty() {
+                let short: String = self.session_id.chars().take(12).collect();
+                top.push(Span::styled(format!(" · #{short}"), theme.dim));
+            }
+            if self.full_access {
+                top.push(Span::styled(" · ", theme.dim));
+                top.push(Span::styled("[FULL ACCESS]", theme.error));
+            } else if self.goal_status.is_some() {
+                top.push(Span::styled(" · ", theme.dim));
+                top.push(Span::styled("[GOAL]", theme.goal));
+            }
+            if self.scroll.is_some() {
+                top.push(Span::styled(" · ", theme.dim));
+                top.push(Span::styled("↑ scrolled (End)", theme.warn));
+            }
+            frame.render_widget(Paragraph::new(Line::from(top)), header);
+            (view, input, footer)
+        } else {
+            let [view, input, footer] = Layout::vertical([
+                Constraint::Min(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+            (view, input, footer)
+        };
+
+        self.render_cache
+            .sync(&self.entries, &self.response, theme, view.width);
         let choices = self.choices();
         let rows = choices.len().min(usize::from(view.height)).min(12);
         let [history, menu] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(rows as u16)]).areas(view);
-        let mut lines = Vec::new();
-        if self.entries.is_empty() {
-            lines.push(Line::from(
-                "Ask Airlock about this workspace, or press Ctrl+P for commands.",
-            ));
-        }
-        for entry in &self.entries {
-            match entry {
-                Entry::Text(label, text) => {
-                    lines.push(Line::styled(*label, bold));
-                    if *label == "Airlock" {
-                        lines.extend(markdown(text));
-                    } else {
-                        lines.extend(safe(text).lines().map(|line| Line::from(line.to_owned())));
-                    }
-                    lines.push(Line::default());
-                }
-                Entry::Tool { label, detail } => {
-                    lines.push(Line::styled(safe(label), bold));
-                    if self.expanded {
-                        lines.extend(safe(detail).lines().map(|line| Line::from(line.to_owned())));
-                    }
-                }
+
+        let mut end = if self.entries.is_empty() && self.response.is_empty() {
+            if history.height >= 8 && history.width >= 38 {
+                let welcome = vec![
+                    Line::default(),
+                    Line::from(vec![
+                        Span::styled("◆ ", theme.accent),
+                        Span::styled("Airlock", theme.bold),
+                        Span::styled(" — Confined Coding Harness", theme.dim),
+                    ]),
+                    Line::default(),
+                    Line::raw("Ask about this workspace, or launch /goal <objective>."),
+                    Line::styled(
+                        "Enter send · Shift+Enter newline · Ctrl+P commands · F2 tool details",
+                        theme.dim,
+                    ),
+                ];
+                frame.render_widget(Paragraph::new(welcome).wrap(Wrap { trim: false }), history);
+            } else {
+                frame.render_widget(
+                    Paragraph::new("Ask Airlock about this workspace, or press Ctrl+P for commands.")
+                        .wrap(Wrap { trim: false }),
+                    history,
+                );
             }
-        }
-        if !self.response.is_empty() {
-            lines.push(Line::styled("Airlock", bold));
-            lines.extend(markdown(&self.response));
-        }
+            0usize
+        } else {
+            let total = self.render_cache.total_lines(self.expanded);
+            let end = total.saturating_sub(usize::from(history.height));
+            let offset = if rows > 0 {
+                end
+            } else {
+                self.scroll.unwrap_or(end).min(end)
+            };
+            let visible =
+                self.render_cache
+                    .slice_viewport(self.expanded, offset, usize::from(history.height));
+            frame.render_widget(Paragraph::new(visible), history);
+            end
+        };
+
         // Keep one row per choice. Wrapping a long description in the
         // transcript could push the selected item off a narrow screen.
         if rows > 0 {
@@ -408,7 +606,7 @@ impl Screen {
                         format!("{name}  {desc}")
                     };
                     if index == selected {
-                        Line::styled(format!("› {text}"), bold)
+                        Line::styled(format!("› {text}"), theme.accent)
                     } else {
                         Line::from(format!("  {text}"))
                     }
@@ -416,17 +614,7 @@ impl Screen {
                 .collect();
             frame.render_widget(Paragraph::new(items), menu);
         }
-        let transcript = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let end = transcript
-            .line_count(history.width)
-            .saturating_sub(usize::from(history.height));
-        let mut end = u16::try_from(end).unwrap_or(u16::MAX);
-        let offset = if rows > 0 {
-            end
-        } else {
-            self.scroll.unwrap_or(end).min(end)
-        };
-        frame.render_widget(transcript.scroll((offset, 0)), history);
+
         if let Some((request, _)) = self.approvals.front() {
             let [title, args, actions] = Layout::vertical([
                 Constraint::Length(1),
@@ -435,13 +623,20 @@ impl Screen {
             ])
             .areas(view);
             let badge = if request.tainted { " · tainted" } else { "" };
+            let queued = if self.approvals.len() > 1 {
+                format!(" (1/{})", self.approvals.len())
+            } else {
+                String::new()
+            };
             frame.render_widget(ratatui::widgets::Clear, view);
             frame.render_widget(
                 Paragraph::new(format!(
-                    "Approval required · {}{badge}",
-                    safe(&request.tool)
+                    "Approval required · {}{}{}",
+                    safe(&request.tool),
+                    badge,
+                    queued
                 ))
-                .style(bold),
+                .style(theme.warn),
                 title,
             );
             let details = Paragraph::new(format!(
@@ -453,17 +648,21 @@ impl Screen {
             let bottom = details
                 .line_count(args.width)
                 .saturating_sub(usize::from(args.height));
-            end = u16::try_from(bottom).unwrap_or(u16::MAX);
-            frame.render_widget(details.scroll((self.approval_scroll.min(end), 0)), args);
+            end = bottom;
+            let scroll_u16 = u16::try_from(self.approval_scroll.min(end)).unwrap_or(u16::MAX);
+            frame.render_widget(details.scroll((scroll_u16, 0)), args);
             let hints = if self.editing_approval {
                 "Enter send · Esc back"
+            } else if view.width >= 74 && end > 0 {
+                "Y approve   N deny   A allow for session   E steer · PgUp/Dn"
             } else if view.width >= 55 {
                 "Y approve   N deny   A allow for session   E steer"
             } else {
                 "Y yes  N no  A allow  E steer"
             };
-            frame.render_widget(Paragraph::new(hints).style(bold), actions);
+            frame.render_widget(Paragraph::new(hints).style(theme.bold), actions);
         }
+
         let picker_title;
         let title = if let Some(turn) = self.rewind {
             picker_title = format!(" Restore turn {turn}? Y restore · N back ");
@@ -481,27 +680,60 @@ impl Screen {
         } else if self.editing_approval {
             " Steer instead "
         } else if self.stopping() {
-            " Stopping… "
+            " Stopping… Ctrl+C again force exits "
         } else if self.active.is_some() {
             " Steer · Ctrl+C stop "
         } else {
             " Prompt "
         };
-        let input_line = if self.login.is_some() {
-            "•".repeat(self.input.chars().count())
+
+        self.clamp_cursor();
+        let (input_display, cursor_col) = if self.login.is_some() {
+            let total_chars = self.input.chars().count();
+            let before_chars = self.input[..self.cursor].chars().count();
+            ("•".repeat(total_chars), before_chars)
         } else {
-            safe(&self.input).replace('\n', " ↵ ")
+            let full = safe(&self.input).replace('\n', " ↵ ");
+            let prefix = safe(&self.input[..self.cursor]).replace('\n', " ↵ ");
+            let col = str_width(&prefix);
+            (full, col)
         };
-        let input_line = Line::from(input_line);
-        let offset = input_line
-            .width()
-            .saturating_sub(usize::from(input.width.saturating_sub(3)));
+        let inner_w = usize::from(input.width.saturating_sub(2)).max(1);
+        let h_scroll = cursor_col.saturating_sub(inner_w.saturating_sub(1));
+        let border_style = if !theme.colored {
+            Style::default()
+        } else if self.full_access {
+            theme.error
+        } else if self.editing_approval || self.active.is_some() {
+            theme.warn
+        } else {
+            theme.accent
+        };
         frame.render_widget(
-            Paragraph::new(input_line)
-                .scroll((0, offset.try_into().unwrap_or(u16::MAX)))
-                .block(Block::bordered().title(title)),
+            Paragraph::new(Line::from(input_display))
+                .scroll((0, u16::try_from(h_scroll).unwrap_or(u16::MAX)))
+                .block(
+                    Block::bordered()
+                        .border_type(BorderType::Rounded)
+                        .border_style(border_style)
+                        .title(title),
+                ),
             input,
         );
+        if self.pause.is_none()
+            && self.rewind.is_none()
+            && (self.approvals.is_empty() || self.editing_approval)
+            && input.height >= 3
+            && input.width >= 3
+        {
+            let cx = input
+                .x
+                .saturating_add(1)
+                .saturating_add(u16::try_from(cursor_col.saturating_sub(h_scroll)).unwrap_or(0))
+                .min(input.x + input.width.saturating_sub(2));
+            frame.set_cursor_position((cx, input.y + 1));
+        }
+
         let activity = match &self.active {
             None => "Ready".to_owned(),
             Some(_) if self.stopping() => "Stopping…".to_owned(),
@@ -527,10 +759,17 @@ impl Screen {
         let width = usize::from(footer.width);
         let mut status = Line::default();
         if self.full_access {
-            status.push_span(Span::styled("FULL ACCESS · ", bold));
+            status.push_span(Span::styled("FULL ACCESS · ", theme.error));
         }
-        let model = Span::styled(safe(model), bold);
-        let activity = Span::raw(activity);
+        let model = Span::styled(safe(model), theme.bold);
+        let activity_style = if self.stopping() {
+            theme.warn
+        } else if self.goal_status.is_some() {
+            theme.goal
+        } else {
+            Style::default()
+        };
+        let activity = Span::styled(activity, activity_style);
         if status.width() + model.width() + 3 + activity.width() <= width {
             status.push_span(model);
             status.push_span(" · ");
@@ -680,17 +919,63 @@ fn enter_terminal() -> std::io::Result<()> {
 }
 
 fn leave_terminal() -> std::io::Result<()> {
-    let paste = crossterm::execute!(
+    let mut first_err = None;
+    let mut capture = |res: std::io::Result<()>| {
+        if let Err(err) = res {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    };
+    capture(crossterm::execute!(
         std::io::stdout(),
         event::DisableBracketedPaste,
-        crossterm::cursor::Show
-    );
-    ratatui::try_restore()?;
-    paste
+        crossterm::cursor::Show,
+        crossterm::terminal::LeaveAlternateScreen,
+    ));
+    capture(crossterm::terminal::disable_raw_mode());
+    first_err.map_or(Ok(()), Err)
+}
+
+struct ActiveTerminalFlag(std::sync::Arc<AtomicBool>);
+
+impl Drop for ActiveTerminalFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn model_label(providers: &[String], vault: &Vault, cfg: &RunConfig) -> String {
     repl::status_label(providers, vault, &cfg.profiles, cfg.effort, cfg.tier)
+}
+
+fn format_providers_summary(vault: &Vault) -> String {
+    let mut lines = vec!["Subscriptions:".to_owned()];
+    for cli in VENDORS {
+        let state = if cli.executable().is_some() {
+            "installed"
+        } else {
+            "not installed"
+        };
+        lines.push(format!("  sub:{:<10} {} · {state}", cli.id(), cli.label()));
+    }
+    lines.push("API keys:".to_owned());
+    for p in provider::catalogue() {
+        let state = if std::env::var(p.env_var).is_ok_and(|key| !key.trim().is_empty()) {
+            "environment".to_owned()
+        } else {
+            match vault.get(p.id) {
+                Ok(Some(_)) => "stored".to_owned(),
+                Ok(None) => "missing".to_owned(),
+                Err(e) => format!("unavailable ({e})"),
+            }
+        };
+        lines.push(format!("  {:<12} {state}", p.id));
+    }
+    if let Ok(Some(active)) = vault.active_provider() {
+        lines.push(format!("Default: {active}"));
+    }
+    lines.join("\n")
 }
 
 pub(super) fn run(
@@ -702,9 +987,17 @@ pub(super) fn run(
 ) -> anyhow::Result<()> {
     let store = open_default_session(root, fresh)?;
     let model = model_label(providers, vault, cfg);
+    #[cfg(unix)]
+    let _signals = unix_signal::SignalGuard::install();
+    let tui_active = std::sync::Arc::new(AtomicBool::new(true));
+    let _guard = ActiveTerminalFlag(tui_active.clone());
+    let hook_active = tui_active.clone();
+    let main_thread = std::thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = leave_terminal();
+        if hook_active.load(Ordering::Acquire) && std::thread::current().id() == main_thread {
+            let _ = leave_terminal();
+        }
         previous(info);
     }));
     let mut cfg = cfg.clone();
@@ -723,8 +1016,138 @@ pub(super) fn run(
             vault,
         )
     })();
-    leave_terminal()?;
-    result
+    tui_active.store(false, Ordering::Release);
+    let leave_res = leave_terminal();
+    result?;
+    leave_res?;
+    Ok(())
+}
+
+fn is_altgr(modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL) && modifiers.contains(KeyModifiers::ALT)
+}
+
+impl Screen {
+    fn handle_rewind_key(&mut self, key: crossterm::event::KeyEvent, root: &Path, store: &SessionStore) -> Option<bool> {
+        let turn = self.rewind?;
+        let altgr = is_altgr(key.modifiers);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !altgr;
+        match key.code {
+            KeyCode::Char('y' | 'Y') if !ctrl && key.kind == KeyEventKind::Press => {
+                self.rewind = None;
+                match git_rewind(root, store, turn) {
+                    Ok(_) => {
+                        self.scroll = None;
+                        self.allowed.clear();
+                        self.message("Rewind", format!("Restored workspace to turn {turn}"));
+                    }
+                    Err(error) => self.message("Error", error.to_string()),
+                }
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl => self.rewind = None,
+            KeyCode::Char('c' | 'C') if ctrl => return Some(true),
+            _ => {}
+        }
+        Some(false)
+    }
+
+    fn handle_approval_modal_key(&mut self, key: crossterm::event::KeyEvent, end: usize) -> bool {
+        if self.approvals.is_empty() || self.editing_approval {
+            return false;
+        }
+        let altgr = is_altgr(key.modifiers);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !altgr;
+        let alt = key.modifiers.contains(KeyModifiers::ALT) && !altgr;
+        match key.code {
+            KeyCode::Char('y' | 'Y') if !ctrl && !alt && key.kind == KeyEventKind::Press => {
+                self.resolve_approval(true, false);
+            }
+            KeyCode::Char('n' | 'N') if !ctrl && !alt && key.kind == KeyEventKind::Press => {
+                self.resolve_approval(false, false);
+            }
+            KeyCode::Char('a' | 'A') if !ctrl && !alt && key.kind == KeyEventKind::Press => {
+                self.resolve_approval(true, true);
+            }
+            KeyCode::Char('e' | 'E') if !ctrl && !alt && key.kind == KeyEventKind::Press => {
+                self.editing_approval = true;
+            }
+            KeyCode::PageUp => {
+                self.approval_scroll = self.approval_scroll.min(end).saturating_sub(3);
+            }
+            KeyCode::PageDown => {
+                self.approval_scroll = self.approval_scroll.saturating_add(3).min(end);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_composer_key(&mut self, key: crossterm::event::KeyEvent, end: usize) -> bool {
+        let altgr = is_altgr(key.modifiers);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !altgr;
+        let alt = key.modifiers.contains(KeyModifiers::ALT) && !altgr;
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Enter if shift => self.insert_char('\n'),
+            KeyCode::Char('j' | 'J') if ctrl => self.insert_char('\n'),
+            KeyCode::Char('a' | 'A') if ctrl => self.move_home(),
+            KeyCode::Char('e' | 'E') if ctrl => self.move_end(),
+            KeyCode::Char('w' | 'W') if ctrl => self.delete_word_back(),
+            KeyCode::Char('u' | 'U') if ctrl => self.clear_input(),
+            KeyCode::Left if !ctrl && !alt => self.move_left(),
+            KeyCode::Right if !ctrl && !alt => self.move_right(),
+            KeyCode::Home if !ctrl && !alt => self.move_home(),
+            KeyCode::Delete if !ctrl && !alt => self.delete_char(),
+            KeyCode::Up if !self.choices().is_empty() => {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            KeyCode::Down if !self.choices().is_empty() => {
+                self.selected = (self.selected + 1).min(self.choices().len() - 1);
+            }
+            KeyCode::PageUp if !self.choices().is_empty() => {
+                let page = self.choices().len().clamp(1, 12);
+                self.selected = self.selected.saturating_sub(page);
+            }
+            KeyCode::PageDown if !self.choices().is_empty() => {
+                let len = self.choices().len();
+                let page = len.clamp(1, 12);
+                self.selected = (self.selected + page).min(len - 1);
+            }
+            KeyCode::Char(c) if !ctrl && !alt => self.insert_char(c),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::PageUp => {
+                self.scroll = Some(self.scroll.unwrap_or(end).saturating_sub(8));
+            }
+            KeyCode::PageDown => {
+                self.scroll = self
+                    .scroll
+                    .map(|scroll| scroll.saturating_add(8))
+                    .filter(|scroll| *scroll < end);
+            }
+            KeyCode::End if !self.input.is_empty() => self.move_end(),
+            KeyCode::End => self.scroll = None,
+            KeyCode::F(2) => self.expanded = !self.expanded,
+            KeyCode::Esc => {
+                self.clear_input();
+                self.picker = None;
+                self.login = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn finish_worker(worker: Option<std::thread::JoinHandle<()>>, cancel: &airlock::CancellationToken) {
+    cancel.cancel();
+    let Some(handle) = worker else { return };
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
 }
 
 fn event_loop(
@@ -736,19 +1159,32 @@ fn event_loop(
     mut model: String,
     vault: &Vault,
 ) -> anyhow::Result<()> {
+    let workspace_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("workspace")
+        .to_owned();
     let mut screen = Screen {
         full_access: cfg.boundary == Boundary::FullAccess,
         entries: transcript(&store)?,
+        workspace_name,
+        session_id: store.id.clone(),
         ..Screen::default()
     };
     let (tx, rx) = mpsc::channel();
     let mut worker = None::<std::thread::JoinHandle<()>>;
     let session_cancel = cfg.cancel.clone();
     let _cancel_on_exit = session_cancel.clone().drop_guard();
-    let mut end = 0;
+    let mut end = 0usize;
     let mut dirty = true;
     let mut elapsed = None;
     loop {
+        if termination_requested() {
+            screen.cancel_turn();
+            finish_worker(worker.take(), &session_cancel);
+            return Ok(());
+        }
         for update in rx.try_iter() {
             if matches!(update, Update::ModelsRefreshed(Ok(_)))
                 && models::reset_unsupported(&mut cfg, &providers, vault)
@@ -791,10 +1227,15 @@ fn event_loop(
             elapsed = now;
             dirty = false;
         }
-        let interval = screen
-            .pause
-            .as_ref()
-            .map_or(Duration::from_millis(75), usage::Pause::poll_interval);
+        let interval = if let Some(pause) = &screen.pause {
+            pause.poll_interval()
+        } else if screen.active.is_some() || screen.refreshing {
+            Duration::from_millis(60)
+        } else if cfg.idle_cache.is_some() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(500)
+        };
         if !event::poll(interval)? {
             if screen.active.is_none() && cfg.idle_cache.as_ref().is_some_and(|cache| !cache.poll())
             {
@@ -813,6 +1254,7 @@ fn event_loop(
             }
         }
         let key = match event {
+            Event::Resize(_, _) => continue,
             Event::Paste(text) => {
                 screen.paste(&text);
                 continue;
@@ -824,58 +1266,34 @@ fn event_loop(
             screen.wait_key(key);
             continue;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if let Some(turn) = screen.rewind {
-            match key.code {
-                KeyCode::Char('y') if !ctrl && key.kind == KeyEventKind::Press => {
-                    screen.rewind = None;
-                    match git_rewind(root, &store, turn) {
-                        Ok(_) => {
-                            screen.scroll = None;
-                            screen.allowed.clear();
-                            screen.message("Rewind", format!("Restored workspace to turn {turn}"));
-                        }
-                        Err(error) => screen.message("Error", error.to_string()),
-                    }
-                }
-                KeyCode::Char('n') | KeyCode::Esc => screen.rewind = None,
-                KeyCode::Char('c') if ctrl => return Ok(()),
-                _ => {}
+        if let Some(should_exit) = screen.handle_rewind_key(key, root, &store) {
+            if should_exit {
+                finish_worker(worker.take(), &session_cancel);
+                return Ok(());
             }
             continue;
         }
+        let altgr = is_altgr(key.modifiers);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !altgr;
         match key.code {
-            KeyCode::Char('c') if ctrl && key.kind == KeyEventKind::Press => {
-                if screen.active.is_none() {
+            KeyCode::Char('c' | 'C') if ctrl && key.kind == KeyEventKind::Press => {
+                if screen.active.is_none() || screen.stopping() {
+                    finish_worker(worker.take(), &session_cancel);
                     return Ok(());
                 }
                 screen.cancel_turn();
+                screen.message("Airlock", "Stopping… press Ctrl+C again to force exit.");
             }
             KeyCode::Enter if screen.stopping() => {}
-            KeyCode::Char('p') if ctrl && screen.approvals.is_empty() && screen.login.is_none() => {
+            KeyCode::Char('p' | 'P')
+                if ctrl && screen.approvals.is_empty() && screen.login.is_none() =>
+            {
                 screen.picker = None;
                 screen.selected = 0;
                 screen.input = "/".into();
+                screen.cursor = 1;
             }
-            KeyCode::Char('y' | 'n' | 'a' | 'e')
-                if !ctrl
-                    && key.kind == KeyEventKind::Press
-                    && !screen.approvals.is_empty()
-                    && !screen.editing_approval =>
-            {
-                match key.code {
-                    KeyCode::Char('e') => screen.editing_approval = true,
-                    KeyCode::Char('a') => screen.resolve_approval(true, true),
-                    KeyCode::Char('y') => screen.resolve_approval(true, false),
-                    _ => screen.resolve_approval(false, false),
-                }
-            }
-            KeyCode::PageUp if !screen.approvals.is_empty() => {
-                screen.approval_scroll = screen.approval_scroll.min(end).saturating_sub(3);
-            }
-            KeyCode::PageDown if !screen.approvals.is_empty() => {
-                screen.approval_scroll = screen.approval_scroll.saturating_add(3).min(end);
-            }
+            _ if screen.handle_approval_modal_key(key, end) => {}
             KeyCode::Esc if screen.editing_approval => screen.editing_approval = false,
             KeyCode::Enter if screen.editing_approval => {
                 let note = screen.input.trim();
@@ -883,6 +1301,7 @@ fn event_loop(
                     match store.steering().submit_text(note) {
                         Ok(()) => {
                             let note = std::mem::take(&mut screen.input);
+                            screen.cursor = 0;
                             screen.message("Queued steering", note);
                             screen.resolve_approval(false, false);
                         }
@@ -891,38 +1310,11 @@ fn event_loop(
                 }
             }
             KeyCode::Enter if !screen.approvals.is_empty() => {}
-            KeyCode::Up if !screen.choices().is_empty() => {
-                screen.selected = screen.selected.saturating_sub(1);
-            }
-            KeyCode::Down if !screen.choices().is_empty() => {
-                screen.selected = (screen.selected + 1).min(screen.choices().len() - 1);
-            }
-            KeyCode::Char(c) if !ctrl => {
-                screen.selected = 0;
-                screen.input.push(c);
-            }
-            KeyCode::Backspace => {
-                screen.input.pop();
-                screen.selected = 0;
-            }
-            KeyCode::PageUp => screen.scroll = Some(screen.scroll.unwrap_or(end).saturating_sub(8)),
-            KeyCode::PageDown => {
-                screen.scroll = screen
-                    .scroll
-                    .map(|scroll| scroll.saturating_add(8))
-                    .filter(|scroll| *scroll < end);
-            }
-            KeyCode::End => screen.scroll = None,
-            KeyCode::F(2) => screen.expanded = !screen.expanded,
-            KeyCode::Esc => {
-                screen.input.clear();
-                screen.picker = None;
-                screen.login = None;
-                screen.selected = 0;
-            }
+            _ if screen.handle_composer_key(key, end) => {}
             KeyCode::Enter => {
                 if let Some(provider) = screen.login.take() {
                     let key = std::mem::take(&mut screen.input);
+                    screen.cursor = 0;
                     if key.trim().is_empty() {
                         screen.message("Login", "No key entered");
                     } else if key.trim().chars().any(char::is_control) {
@@ -938,7 +1330,22 @@ fn event_loop(
                                     screen.message("Effort", "Reset to auto for this model");
                                 }
                                 screen.allowed.clear();
-                                screen.message("Login", format!("Saved credential for {provider}"));
+                                let env_note = provider::provider_info(&provider)
+                                    .filter(|info| {
+                                        std::env::var(info.env_var)
+                                            .is_ok_and(|val| !val.trim().is_empty())
+                                    })
+                                    .map(|info| {
+                                        format!(
+                                            " (note: {} is set in this shell and takes precedence)",
+                                            info.env_var
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                screen.message(
+                                    "Login",
+                                    format!("Saved credential for {provider}{env_note}"),
+                                );
                                 model = model_label(&providers, vault, &cfg);
                             }
                             Err(error) => screen.message("Error", error.to_string()),
@@ -951,12 +1358,42 @@ fn event_loop(
                 let input = input.trim();
                 match input {
                     "" => {}
-                    "/quit" if screen.active.is_none() => return Ok(()),
+                    "/quit" | "/q" | "/exit" if screen.active.is_none() => {
+                        finish_worker(worker.take(), &session_cancel);
+                        return Ok(());
+                    }
                     "/clear" => {
                         screen.entries.clear();
+                        screen.render_cache.clear();
                         screen.scroll = None;
                     }
-                    "/" | "/help" => screen.input = "/".into(),
+                    "/" | "/help" => {
+                        screen.input = "/".into();
+                        screen.cursor = 1;
+                    }
+                    text if text.starts_with("//") && screen.active.is_none() => {
+                        let escaped = &text[1..];
+                        screen.message("You", escaped);
+                        cfg.cancel = session_cancel.child_token();
+                        cfg.idle_cache =
+                            provider::IdleCache::from_env(&cfg.cancel, store.steering());
+                        screen.begin_turn(cfg.cancel.clone());
+                        worker = Some(start_turn(
+                            root.to_path_buf(),
+                            cfg.clone(),
+                            store.clone(),
+                            escaped.to_owned(),
+                            providers.to_vec(),
+                            tx.clone(),
+                        ));
+                    }
+                    text if text.starts_with("//") => {
+                        let escaped = &text[1..];
+                        match store.steering().submit_text(escaped) {
+                            Ok(()) => screen.message("Queued steering", escaped),
+                            Err(error) => screen.message("Error", error.to_string()),
+                        }
+                    }
                     text if text.starts_with('/') => {
                         if text == "/goal" || text.starts_with("/goal ") {
                             let arg = text.strip_prefix("/goal").unwrap_or("").trim();
@@ -1018,7 +1455,13 @@ fn event_loop(
                                     );
                                     let sender = tx.clone();
                                     std::thread::spawn(move || {
-                                        let _ = sender.send(Update::ModelsRefreshed(source.run()));
+                                        let outcome = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| source.run()),
+                                        )
+                                        .unwrap_or_else(|_| {
+                                            Err(anyhow::anyhow!("model refresh worker panicked"))
+                                        });
+                                        let _ = sender.send(Update::ModelsRefreshed(outcome));
                                     });
                                 }
                             }
@@ -1065,6 +1508,7 @@ fn event_loop(
                         };
                         match workspace.command(&mut screen, text) {
                             Ok(()) => {
+                                screen.session_id.clone_from(&store.id);
                                 model = model_label(&providers, vault, &cfg);
                             }
                             Err(err) => screen.message("Error", err.to_string()),
@@ -1226,8 +1670,48 @@ impl Workspace<'_> {
                 screen.message("Rewind", "No snapshots for this session")
             }
             "/rewind" => {
-                screen.rewind = Some(arg.parse()?);
-                screen.input.clear();
+                let turn: u64 = arg.parse().map_err(|_| {
+                    anyhow::anyhow!("Expected a snapshot turn number, e.g. /rewind 1")
+                })?;
+                let snaps = self.store.snapshots()?;
+                anyhow::ensure!(
+                    snaps.contains_key(&turn),
+                    "No snapshot found for turn {turn}."
+                );
+                screen.rewind = Some(turn);
+                screen.clear_input();
+            }
+            "/sessions" => {
+                let sessions = airlock::kv::list_sessions(self.root)?;
+                let body = if sessions.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    sessions.join("\n")
+                };
+                screen.message("Sessions", body);
+            }
+            "/providers" => {
+                screen.message("Providers", format_providers_summary(self.vault));
+            }
+            "/diff" => {
+                let diff = airlock::tools::run_git(
+                    self.root,
+                    &[
+                        "diff",
+                        "--stat",
+                        "--no-ext-diff",
+                        "--",
+                        ".",
+                        ":(exclude).airlock",
+                    ],
+                )
+                .unwrap_or_else(|error| error.message);
+                let out = if diff.trim().is_empty() {
+                    "Working tree clean.".to_owned()
+                } else {
+                    diff.trim().to_owned()
+                };
+                screen.message("Diff", out);
             }
             "/status" => {
                 let state = airlock::tools::run_git(
@@ -1254,13 +1738,23 @@ impl Workspace<'_> {
                 );
             }
             "/trust" => {
-                let trusted = TrustState::trust(self.root)?;
+                let target = if arg.is_empty() {
+                    self.root.to_path_buf()
+                } else {
+                    let path = Path::new(arg);
+                    if path.is_relative() {
+                        self.root.join(path)
+                    } else {
+                        path.to_path_buf()
+                    }
+                };
+                let trusted = TrustState::trust(&target)?;
                 let policy = airlock::policy::load_policy(self.root, &trusted)?;
                 let profiles = airlock::profiles::load_profiles_gated(self.root, true)
                     .map_err(anyhow::Error::msg)?;
                 self.cfg.policy = policy;
                 self.cfg.profiles = profiles;
-                screen.message("Trusted workspace", self.root.display().to_string());
+                screen.message("Trusted workspace", target.display().to_string());
             }
             "/login" => {
                 let arg = arg.strip_prefix("api:").unwrap_or(arg);
@@ -1280,31 +1774,86 @@ fn transcript(store: &SessionStore) -> anyhow::Result<Vec<Entry>> {
     Ok(store
         .read_all()?
         .into_iter()
-        .filter_map(|event| {
-            let (label, text) = match event.kind.as_str() {
-                "user" => ("You", event.data["text"].as_str()?.to_owned()),
-                "cancelled" => ("Airlock", CANCELLED.to_owned()),
-                "goal_start" => (
-                    "Goal",
-                    event.data["objective"].as_str()?.to_owned(),
+        .filter_map(|event| match event.kind.as_str() {
+            "user" => {
+                let text = event.data["text"].as_str()?.to_owned();
+                (!text.trim().is_empty()).then_some(Entry::Text("You", text))
+            }
+            "cancelled" => Some(Entry::Text("Airlock", CANCELLED.to_owned())),
+            "goal_start" => {
+                let obj = event.data["objective"].as_str()?.to_owned();
+                (!obj.trim().is_empty()).then_some(Entry::Text("Goal", obj))
+            }
+            "goal_end" => Some(Entry::Text(
+                "Goal",
+                format!(
+                    "{} ({}/{} rounds): {}",
+                    event.data["state"].as_str().unwrap_or("finished"),
+                    event.data["rounds_used"].as_u64().unwrap_or(0),
+                    event.data["max_rounds"].as_u64().unwrap_or(0),
+                    event.data["reason"].as_str().unwrap_or(""),
                 ),
-                "goal_end" => (
-                    "Goal",
-                    format!(
-                        "{} ({}/{} rounds): {}",
-                        event.data["state"].as_str().unwrap_or("finished"),
-                        event.data["rounds_used"].as_u64().unwrap_or(0),
-                        event.data["max_rounds"].as_u64().unwrap_or(0),
-                        event.data["reason"].as_str().unwrap_or(""),
-                    ),
-                ),
-                "assistant" => (
-                    "Airlock",
-                    airlock::ir::Msg::from_value(&event.data["msg"])?.text_only(),
-                ),
-                _ => return None,
-            };
-            (!text.trim().is_empty()).then_some(Entry::Text(label, text))
+            )),
+            "steering" => {
+                let text = event.data["text"].as_str()?.to_owned();
+                (!text.trim().is_empty()).then_some(Entry::Text("Queued steering", text))
+            }
+            "rewind" => {
+                let turn = event.data["turn"].as_u64().unwrap_or(0);
+                Some(Entry::Text(
+                    "Rewind",
+                    format!("Restored workspace to turn {turn}"),
+                ))
+            }
+            "clarify" => {
+                let q = event.data["question"].as_str().unwrap_or("");
+                (!q.trim().is_empty())
+                    .then_some(Entry::Text("Airlock", format!("[awaiting clarification] {q}")))
+            }
+            "handoff" => serde_json::from_value::<airlock::handoff::Handoff>(event.data)
+                .ok()
+                .map(|h| Entry::Text("Airlock", h.render())),
+            "tool" => {
+                let status = if event.data["is_error"].as_bool() == Some(true) {
+                    "Failed"
+                } else {
+                    "Done"
+                };
+                let calls = event.data["result"]["calls"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let label = if calls.is_empty() {
+                    format!("exec · {status}")
+                } else {
+                    format!("exec ({calls}) · {status}")
+                };
+                let code = event.data["code"].as_str().unwrap_or("");
+                let ledger: Vec<String> = event.data["result"]["ledger"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let detail = if ledger.is_empty() {
+                    code.to_owned()
+                } else if code.is_empty() {
+                    ledger.join("\n")
+                } else {
+                    format!("{code}\n{}", ledger.join("\n"))
+                };
+                Some(Entry::Tool { label, detail })
+            }
+            "assistant" => {
+                let text = airlock::ir::Msg::from_value(&event.data["msg"])?.text_only();
+                (!text.trim().is_empty()).then_some(Entry::Text("Airlock", text))
+            }
+            _ => None,
         })
         .collect())
 }
@@ -1603,5 +2152,207 @@ mod tests {
             [Entry::Text("Goal", start), Entry::Text("Goal", end)]
                 if start == "ship tests" && end.contains("completed (2/4 rounds): verified")
         ));
+    }
+
+    #[test]
+    fn cached_renderer_supports_large_usize_scroll_and_incremental_stream() {
+        let mut screen = Screen::default();
+        for i in 0..70_000usize {
+            if i % 1000 == 0 {
+                screen.message("Airlock", format!("Batch {i}\n{}", "line\n".repeat(998)));
+            }
+        }
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        let mut max_offset = 0;
+        terminal
+            .draw(|frame| {
+                max_offset = screen.draw(frame, "model");
+            })
+            .unwrap();
+        assert!(max_offset > usize::from(u16::MAX), "expected >65535 lines, got {max_offset}");
+        screen.scroll = Some(max_offset);
+        let frame = terminal
+            .draw(|frame| {
+                screen.draw(frame, "model");
+            })
+            .unwrap();
+        let bottom: String = frame.buffer.content[5 * 40..6 * 40]
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(bottom.contains("line") || bottom.trim().is_empty(), "{bottom}");
+
+        screen.entries.clear();
+        screen.render_cache.clear();
+        screen.scroll = None;
+        screen.update(Update::TextDelta("First ".into()));
+        screen.update(Update::TextDelta("line\nSecond ".into()));
+        screen.update(Update::TextDelta("line".into()));
+        let frame = terminal
+            .draw(|frame| {
+                screen.draw(frame, "model");
+            })
+            .unwrap();
+        let visible: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(visible.contains("First line") && visible.contains("Second line"), "{visible}");
+    }
+
+    #[test]
+    fn safe_strips_ansi_and_bidi_while_paste_preserves_tabs() {
+        let dirty = "a\tb\x1b[31mred\x1b[0m\u{202E}spoof\x1b]0;osc\x07";
+        assert_eq!(safe_paste(dirty), "a\tbredspoof");
+        assert_eq!(safe(dirty), "a    bredspoof");
+
+        let mut screen = Screen::default();
+        screen.paste("col1\tcol2\n");
+        assert_eq!(screen.input, "col1\tcol2\n");
+
+        let theme = Theme {
+            colored: false,
+            accent: Style::default(),
+            user: Style::default(),
+            assistant: Style::default(),
+            goal: Style::default(),
+            info: Style::default(),
+            warn: Style::default(),
+            error: Style::default(),
+            dim: Style::default(),
+            bold: Style::default(),
+        };
+        let md = render::markdown("Run `date\n# Heading\n- bullet", theme, 40);
+        let rendered: Vec<String> = md.iter().map(|l| l.to_string()).collect();
+        assert_eq!(rendered[0], "Run `date");
+        assert_eq!(rendered[1], "Heading");
+        assert_eq!(rendered[2], "• bullet");
+    }
+
+    #[test]
+    fn approval_modal_accepts_uppercase_and_blocks_leaked_input() {
+        let mut screen = Screen::default();
+        let (reply, answer) = mpsc::channel();
+        screen.update(Update::Approval(
+            HitlRequest {
+                tool: "sh.run".into(),
+                args_summary: "{}".into(),
+                reason: "network".into(),
+                tainted: false,
+            },
+            reply,
+        ));
+        assert!(screen.handle_approval_modal_key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+            0
+        ));
+        assert!(screen.handle_approval_modal_key(
+            crossterm::event::KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            0
+        ));
+        assert!(screen.input.is_empty());
+        assert!(screen.handle_approval_modal_key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            0
+        ));
+        assert!(answer.recv().unwrap());
+        assert!(screen.approvals.is_empty());
+    }
+
+    #[test]
+    fn composer_cursor_editing_and_altgr_input() {
+        let mut screen = Screen::default();
+        for c in "hello wrld".chars() {
+            assert!(screen.handle_composer_key(
+                crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                0
+            ));
+        }
+        for _ in 0..3 {
+            screen.handle_composer_key(
+                crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+                0,
+            );
+        }
+        screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            0,
+        );
+        assert_eq!(screen.input, "hello world");
+
+        // Windows AltGr reports CONTROL | ALT when typing `{`.
+        screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            0,
+        );
+        screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(
+                KeyCode::Char('{'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            0,
+        );
+        assert_eq!(screen.input, "hello world{");
+
+        screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            0,
+        );
+        assert_eq!(screen.input, "hello ");
+
+        screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            0,
+        );
+        screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+            0,
+        );
+        assert_eq!(screen.input, "ello ");
+
+        screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            0,
+        );
+        assert_eq!(screen.input, "\nello ");
+
+        screen.handle_composer_key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            0,
+        );
+        assert!(screen.input.is_empty());
+        assert_eq!(screen.cursor, 0);
+    }
+
+    #[test]
+    fn resumed_transcript_restores_tools_steering_and_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(root.path()).unwrap();
+        store
+            .append("steering", serde_json::json!({"text": "check tests too"}))
+            .unwrap();
+        store
+            .append(
+                "tool",
+                serde_json::json!({
+                    "code": "await tools.fs.read({path:'src/lib.rs'});",
+                    "is_error": false,
+                    "result": { "calls": ["fs.read"], "ledger": ["[DONE] fs.read"] }
+                }),
+            )
+            .unwrap();
+        store
+            .append(
+                "handoff",
+                serde_json::to_value(airlock::handoff::Handoff::new(
+                    &["src/lib.rs"],
+                    &["cargo test"],
+                    &[],
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let loaded = transcript(&store).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert!(matches!(&loaded[0], Entry::Text("Queued steering", t) if t == "check tests too"));
+        assert!(matches!(&loaded[1], Entry::Tool { label, detail } if label == "exec (fs.read) · Done" && detail.contains("[DONE] fs.read")));
+        assert!(matches!(&loaded[2], Entry::Text("Airlock", t) if t.contains("changed:")));
     }
 }

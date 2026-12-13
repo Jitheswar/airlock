@@ -188,24 +188,27 @@ impl Screen {
         if key.kind != KeyEventKind::Press {
             return;
         }
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        if matches!(key.code, KeyCode::Esc)
+            || (matches!(key.code, KeyCode::Char('c' | 'C'))
+                && key.modifiers.contains(KeyModifiers::CONTROL))
         {
             self.cancel_turn();
             return;
         }
-        if !key.modifiers.is_empty() {
+        if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
             return;
         }
         let Some(pause) = &mut self.pause else { return };
         let editing = pause.limit.reset_at.is_none() && pause.scheduled.is_none();
         match key.code {
+            KeyCode::Char(' ') if editing => {}
             KeyCode::Char(' ') | KeyCode::Enter => pause.toggle(Utc::now()),
-            KeyCode::Char(c @ ('0'..='9' | 's' | 'm' | 'h' | 'd'))
-                if editing && pause.delay.len() < 8 =>
-            {
-                pause.delay.push(c);
-                pause.invalid = false;
+            KeyCode::Char(c) if editing && pause.delay.len() < 8 => {
+                let lower = c.to_ascii_lowercase();
+                if matches!(lower, '0'..='9' | 's' | 'm' | 'h' | 'd') {
+                    pause.delay.push(lower);
+                    pause.invalid = false;
+                }
             }
             KeyCode::Backspace if editing => {
                 pause.delay.pop();
@@ -285,9 +288,11 @@ mod tests {
         let (mut screen, answer) = paused(None);
         screen.wait_key(press(KeyCode::Enter));
         assert!(!screen.retry_if_ready(Utc::now() + TimeDelta::weeks(1)));
-        for key in ['2', '0', 'm'] {
-            screen.wait_key(press(KeyCode::Char(key)));
-        }
+        // AZERTY/Czech digits use Shift modifier, and Space while editing does not toggle.
+        screen.wait_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::SHIFT));
+        screen.wait_key(press(KeyCode::Char(' ')));
+        screen.wait_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::SHIFT));
+        screen.wait_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT));
         screen.wait_key(press(KeyCode::Enter));
         assert!(!screen.retry_if_ready(Utc::now() + TimeDelta::minutes(19)));
         screen.wait_key(press(KeyCode::Esc));
