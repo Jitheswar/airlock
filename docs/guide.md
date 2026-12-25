@@ -205,4 +205,4 @@ airlock bench --session <id> --live --compare-profiles --check "cargo test --loc
 | `AIRLOCK_RELEASE_API_URL` | Override release metadata URL for `airlock update` |
 | `NO_COLOR` | Disable ANSI colors in TUI, CLI, and installers |
 
-Airlock is licensed under the [MIT License](../LICENSE).
+Airlock is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE), a source-available license.
